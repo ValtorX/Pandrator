@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import event, func, select
 
 from pandrator.web import models as m
-from pandrator.web import speech_boundaries
+from pandrator.web import performance_entries, plan_blocks, speech_boundaries
 from pandrator.web.assembly_silences import render_part_silences
 from pandrator.web.generation_controls import save_generation_controls
 from pandrator.web.generation_review import PROJECTABLE_SEGMENT_FIELDS
@@ -62,7 +62,7 @@ def _set_segment(
     text: str | None = None,
 ) -> None:
     with case["services"]["database"].session() as session:
-        row = session.get(m.GenerationSegment, segment_id)
+        row = plan_blocks.block_by_id(session, segment_id)
         row.silence_after_ms = silence_after_ms
         if speech_plan is not None:
             row.speech_plan_json = speech_plan
@@ -132,7 +132,7 @@ def test_selected_run_takes_pause_lengths_from_current_settings(case):
     assert pinned["silence_after_ms"] == legacy["silence_after_ms"] == 700
 
     with services["database"].session() as session:
-        assert session.get(m.GenerationSegment, sid).silence_after_ms == 700
+        assert plan_blocks.block_by_id(session, sid).silence_after_ms == 700
         assert session.get(m.GenerationRun, legacy_run_id).settings_snapshot_json == legacy_snapshot
         assert session.get(m.GenerationRun, frozen_run_id).settings_snapshot_json == frozen
     sid_zero, sid_dialogue = case["segment_ids"][:2]
@@ -200,7 +200,7 @@ def test_legacy_selected_markup_without_frozen_characters_uses_stored_pause(case
     assert item["silence_after_ms"] == 700
     with case["services"]["database"].session() as session:
         assert session.get(m.GenerationRun, run_id).settings_snapshot_json == legacy_snapshot
-        assert session.get(m.GenerationSegment, sid).silence_after_ms == 700
+        assert plan_blocks.block_by_id(session, sid).silence_after_ms == 700
 
 
 def test_page_terminal_pause_uses_next_voice_floor_and_is_not_suppressed(case):
@@ -219,7 +219,11 @@ def test_page_terminal_pause_uses_next_voice_floor_and_is_not_suppressed(case):
 
     def capture(_connection, _cursor, statement, _parameters, _context, _many):
         normalized = " ".join(statement.lower().split())
-        if "from generation_segments" in normalized and "count(" not in normalized:
+        if (
+            "generation_revision_blocks" in normalized
+            and "generation_segments" in normalized
+            and "count(" not in normalized
+        ):
             statements.append(normalized)
 
     event.listen(case["services"]["database"].engine, "before_cursor_execute", capture)
@@ -297,7 +301,7 @@ def test_page_terminal_pause_uses_next_voice_floor_and_is_not_suppressed(case):
 
     with case["services"]["database"].session() as session:
         session.get(m.SessionRecord, case["session_id"]).workflow_kind = "audiobook"
-        session.get(m.GenerationSegment, sid_last).node_kind = "subtitle_cue"
+        plan_blocks.block_by_id(session, sid_last).node_kind = "subtitle_cue"
     subtitle_item = case["services"]["generation"].list_segments(
         case["session_id"],
         segment_ids=[sid_last],
@@ -399,7 +403,7 @@ def test_marked_take_silences_are_safe_and_legacy_parts_add_no_silence(case):
 
 def _mark_chapter_marker(case, segment_id: str) -> None:
     with case["services"]["database"].session() as session:
-        session.get(m.GenerationSegment, segment_id).node_kind = "chapter_marker"
+        plan_blocks.block_by_id(session, segment_id).node_kind = "chapter_marker"
     for sid in case["segment_ids"]:
         _set_segment(case, sid, silence_after_ms=700, speech_plan={})
 
@@ -505,7 +509,7 @@ def _resolve(case, run_snapshot: dict, audio: dict, segments=None, run_id=None) 
     with case["services"]["database"].session() as session:
         rows = None
         if segments is not None:
-            rows = [session.get(m.GenerationSegment, sid) for sid in segments]
+            rows = [plan_blocks.block_by_id(session, sid) for sid in segments]
         return resolve_run_boundaries(
             session, case["revision_id"], run_snapshot, audio, segments=rows, run_id=run_id
         )
@@ -529,7 +533,7 @@ def _complete_with_takes(case, run_id: str) -> None:
             path, kind="audio", role="generation_take", session_id=case["session_id"]
         )
         with services["database"].session() as session:
-            session.get(m.GenerationSegment, sid).status = "completed"
+            plan_blocks.block_by_id(session, sid).status = "completed"
             session.add(
                 m.AudioTake(
                     generation_segment_id=sid,
@@ -580,7 +584,13 @@ def _production_state(case) -> dict:
             for take in session.scalars(select(m.AudioTake))
         )
         plans = sorted(
-            (plan.id, plan.plan_revision_id, plan.status, plan.version, repr(plan.manual_annotations_json))
+            (
+                plan.id,
+                plan.plan_revision_id,
+                plan.status,
+                plan.version,
+                repr(performance_entries.units(session, plan)),
+            )
             for plan in session.scalars(select(m.PerformancePlan))
         )
         runs = sorted(
@@ -645,13 +655,13 @@ def _scene_book(case) -> dict:
     """Scene end, heading that opens the next scene, then ordinary blocks, all stored at 700."""
     book = _book(case, segments=SCENE_BOOK)
     with book["services"]["database"].session() as session:
-        first = session.get(m.GenerationSegment, book["segment_ids"][0])
+        first = plan_blocks.block_by_id(session, book["segment_ids"][0])
         first.speech_plan_json = {
             **(first.speech_plan_json or {}),
             "speech_xml": f'<segment id="{first.id}" boundary_after="scene">{first.text}</segment>',
         }
         for sid in book["segment_ids"]:
-            session.get(m.GenerationSegment, sid).silence_after_ms = 700
+            plan_blocks.block_by_id(session, sid).silence_after_ms = 700
     return book
 
 
@@ -741,7 +751,7 @@ def test_scene_pause_change_reaches_the_reassembly_of_the_same_run(case):
 def test_unchanged_settings_resolve_to_the_pauses_the_run_froze(case):
     book = _book(case)
     with book["services"]["database"].session() as session:
-        rows = [session.get(m.GenerationSegment, sid) for sid in book["segment_ids"]]
+        rows = [plan_blocks.block_by_id(session, sid) for sid in book["segment_ids"]]
         rows[0].voice = "one"
         rows[1].voice = "two"
         rows[3].speech_plan_json = {**rows[3].speech_plan_json, "silence_override_ms": 4321}
@@ -774,7 +784,7 @@ def test_voice_change_minimum_raised_after_the_run_started(case):
     book = _book(case, segments=[{"text": f"Block {n}.", "paragraph": "yes"} for n in range(3)])
     with book["services"]["database"].session() as session:
         for sid, voice in zip(book["segment_ids"], ["one", "two", "two"], strict=True):
-            session.get(m.GenerationSegment, sid).voice = voice
+            plan_blocks.block_by_id(session, sid).voice = voice
     resolved, _ = book["services"]["workspace_settings"].resolve(
         book["session_id"], sections=["tts", "audio"]
     )
@@ -799,7 +809,7 @@ def test_frozen_voices_need_no_cast_rendering(case, monkeypatch):
     book = _book(case, segments=[{"text": f"Block {n}.", "paragraph": "yes"} for n in range(3)])
     with book["services"]["database"].session() as session:
         for sid, voice in zip(book["segment_ids"], ["one", "two", "two"], strict=True):
-            session.get(m.GenerationSegment, sid).voice = voice
+            plan_blocks.block_by_id(session, sid).voice = voice
     snapshot = {
         "audio": {"paragraph_silence_ms": 700, "voice_change_silence_ms": 900},
         "tts": {"performance_enabled": False},
@@ -819,7 +829,7 @@ def test_manual_pause_survives_any_setting_change(case):
     book = _book(case)
     with book["services"]["database"].session() as session:
         for sid in book["segment_ids"][:2]:
-            row = session.get(m.GenerationSegment, sid)
+            row = plan_blocks.block_by_id(session, sid)
             row.speech_plan_json = {**row.speech_plan_json, "silence_override_ms": 400}
             row.voice = "one" if sid == book["segment_ids"][0] else "two"
     snapshot = {"audio": {"paragraph_silence_ms": 700}, "tts": {"performance_enabled": False}}
@@ -846,7 +856,7 @@ def test_limited_run_gets_chapter_and_current_pauses_outside_it(case):
     )
     snapshot = {"audio": {"paragraph_silence_ms": 700}, "tts": {"performance_enabled": False}}
     with book["services"]["database"].session() as session:
-        limited = [session.get(m.GenerationSegment, sid) for sid in book["segment_ids"][:2]]
+        limited = [plan_blocks.block_by_id(session, sid) for sid in book["segment_ids"][:2]]
         freeze_boundaries(session, book["revision_id"], snapshot, segments=limited)
     assert set(snapshot["speech_boundaries"]) == set(book["segment_ids"][:2])
     run_id = _add_run(book, snapshot, sequence_number=912)
@@ -868,9 +878,9 @@ def test_unresolvable_markup_outside_the_run_is_read_markup_free(case):
     with book["services"]["database"].session() as session:
         freeze_boundaries(
             session, book["revision_id"], snapshot,
-            segments=[session.get(m.GenerationSegment, sid_in)],
+            segments=[plan_blocks.block_by_id(session, sid_in)],
         )
-        row = session.get(m.GenerationSegment, sid_out)
+        row = plan_blocks.block_by_id(session, sid_out)
         row.speech_plan_json = {
             **row.speech_plan_json,
             "speech_xml": (
@@ -892,7 +902,7 @@ def test_text_changed_after_the_run_started_still_refuses_assembly(case):
     book = _book(case, segments=[{"text": f"Block {n}.", "paragraph": "yes"} for n in range(2)])
     sid = book["segment_ids"][0]
     with book["services"]["database"].session() as session:
-        row = session.get(m.GenerationSegment, sid)
+        row = plan_blocks.block_by_id(session, sid)
         row.speech_plan_json = {
             **row.speech_plan_json,
             "speech_xml": f'<segment id="{sid}" boundary_after="paragraph">{row.text}</segment>',
@@ -901,11 +911,11 @@ def test_text_changed_after_the_run_started_still_refuses_assembly(case):
     with book["services"]["database"].session() as session:
         freeze_boundaries(session, book["revision_id"], snapshot)
     with book["services"]["database"].session() as session:
-        session.get(m.GenerationSegment, sid).text = "Changed after the run started."
+        plan_blocks.block_by_id(session, sid).text = "Changed after the run started."
     resolved = _resolve(book, snapshot, {"paragraph_silence_ms": 1400, "voice_change_silence_ms": 900})
     assert resolved[sid]["text_hash"] == snapshot["speech_boundaries"][sid]["text_hash"]
     with book["services"]["database"].session() as session:
-        row = session.get(m.GenerationSegment, sid)
+        row = plan_blocks.block_by_id(session, sid)
         with pytest.raises(ValueError, match="Speech text changed"):
             assembly_pause(row, {"speech_boundaries": resolved})
 
@@ -921,7 +931,8 @@ def test_resolution_reads_only_the_needed_columns_and_the_successor_kinds(case):
 
     def capture(_connection, _cursor, statement, _parameters, _context, _many):
         normalized = " ".join(statement.lower().split())
-        if "from generation_segments" in normalized:
+        # A block is the join of its revision listing and its content row.
+        if "from generation_revision_blocks" in normalized:
             statements.append(normalized)
 
     engine = book["services"]["database"].engine
@@ -998,7 +1009,7 @@ def _cast_book(case, cast: dict | None = None) -> dict:
             characters=CAST_CHARACTERS, cast=cast or CAST_VOICES,
         )
         for sid, speaker in zip(book["segment_ids"], ["c-one", "c-two", "c-two"], strict=True):
-            row = session.get(m.GenerationSegment, sid)
+            row = plan_blocks.block_by_id(session, sid)
             row.speech_plan_json = {
                 **row.speech_plan_json,
                 "speech_xml": (
@@ -1054,9 +1065,9 @@ def _count_freezes(monkeypatch) -> dict[str, list[str]]:
     real_plan = performance_plans.freeze_performance_snapshot
     real_cast = generation_cast_runtime.freeze_cast_snapshot
 
-    def counted_plan(session, revision_id, snapshot):
+    def counted_plan(session, revision_id, snapshot, *args, **kwargs):
         calls["plan"].append(revision_id)
-        return real_plan(session, revision_id, snapshot)
+        return real_plan(session, revision_id, snapshot, *args, **kwargs)
 
     def counted_cast(session, revision_id, snapshot, settings, *args, **kwargs):
         calls["cast"].append(revision_id)
@@ -1147,7 +1158,12 @@ def test_no_run_cast_refusal_keeps_the_playlist_and_stops_the_assembly(case, cap
         book["services"]["generation"].start(book["session_id"])
     with caplog.at_level("WARNING", logger="pandrator.web.speech_boundaries"):
         assert _pauses(book) == [250, 250, 250]
-    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    warnings = [
+        record
+        for record in caplog.records
+        # Only this module's: a slow write under load logs its own warning.
+        if record.levelname == "WARNING" and record.name == "pandrator.web.speech_boundaries"
+    ]
     assert len(warnings) == 1
     assert book["revision_id"] in warnings[0].getMessage()
     assert "assigned to xtts" in warnings[0].getMessage()
@@ -1188,7 +1204,12 @@ def test_no_run_playlist_falls_back_on_any_cast_refusal(case, monkeypatch, caplo
         monkeypatch.setattr(speech_boundaries, "_block_voices", refuse_with_cast)
     with caplog.at_level("WARNING", logger="pandrator.web.speech_boundaries"):
         assert _pauses(book) == [250, 250, 250]
-    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    warnings = [
+        record
+        for record in caplog.records
+        # Only this module's: a slow write under load logs its own warning.
+        if record.levelname == "WARNING" and record.name == "pandrator.web.speech_boundaries"
+    ]
     assert len(warnings) == 1 and book["revision_id"] in warnings[0].getMessage()
     with pytest.raises(refusal):
         book["services"]["generation"].create_assembly(book["session_id"])
@@ -1210,7 +1231,7 @@ def test_a_block_whose_voices_cannot_be_rendered_gets_no_minimum(case):
 def _stale_markup(case, sid: str) -> None:
     """Markup whose text no longer matches the block's: not a speaker error."""
     with case["services"]["database"].session() as session:
-        row = session.get(m.GenerationSegment, sid)
+        row = plan_blocks.block_by_id(session, sid)
         row.speech_plan_json = {
             **row.speech_plan_json,
             "speech_xml": f'<segment id="{sid}" boundary_after="continuation">Other words.</segment>',
@@ -1224,7 +1245,7 @@ def test_markup_errors_outside_a_limited_run_leave_the_block_markup_free(case):
     with book["services"]["database"].session() as session:
         freeze_boundaries(
             session, book["revision_id"], snapshot,
-            segments=[session.get(m.GenerationSegment, sid_in)],
+            segments=[plan_blocks.block_by_id(session, sid_in)],
         )
     _stale_markup(book, sid_stale)
     resolved = _resolve(book, snapshot, {"paragraph_silence_ms": 1400})
@@ -1255,7 +1276,7 @@ def test_column_read_and_row_read_give_the_same_blocks(case):
         {"pause_kind": "paragraph", "silence_override_ms": 4321},
     ]
     with book["services"]["database"].session() as session:
-        rows = [session.get(m.GenerationSegment, sid) for sid in book["segment_ids"]]
+        rows = [plan_blocks.block_by_id(session, sid) for sid in book["segment_ids"]]
         for row, plan in zip(rows, plans, strict=True):
             row.speech_plan_json = plan
         rows[0].speech_plan_json = {
@@ -1292,7 +1313,7 @@ def _voiced_book(case) -> tuple[dict, dict]:
     book = _book(case, segments=[{"text": f"Block {n}.", "paragraph": "yes"} for n in range(3)])
     with book["services"]["database"].session() as session:
         for sid, voice in zip(book["segment_ids"], ["one", "two", "two"], strict=True):
-            session.get(m.GenerationSegment, sid).voice = voice
+            plan_blocks.block_by_id(session, sid).voice = voice
     snapshot = {
         "audio": {"paragraph_silence_ms": 700, "voice_change_silence_ms": 0},
         "tts": {"performance_enabled": False},
@@ -1342,7 +1363,7 @@ def test_rendered_voices_are_kept_per_run(case, monkeypatch):
     assert not any("voices" in entry for entry in snapshot["speech_boundaries"].values())
     # A changed voice override is a new key.
     with book["services"]["database"].session() as session:
-        session.get(m.GenerationSegment, book["segment_ids"][1]).voice = "one"
+        plan_blocks.block_by_id(session, book["segment_ids"][1]).voice = "one"
     assert _silences(book, _resolve(book, snapshot, MINIMUM_ON, run_id="run-a")) == [700, 1500, 700]
     assert len(calls) == 13
 

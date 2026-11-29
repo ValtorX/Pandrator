@@ -20,6 +20,7 @@ from pydub.generators import Sine
 from sqlalchemy import select
 
 from pandrator.logic.audio_processor import _save_metadata_and_cover
+from pandrator.web import plan_blocks
 from pandrator.web.artifacts import ArtifactService
 from pandrator.web.audio_assembly import compose_audio, export_audio
 from pandrator.web.database import Database
@@ -263,7 +264,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
     def test_continuation_markup_removes_stored_pause_in_real_wav(self):
         ids = self._plan_with_takes()
         with self.database.session() as session:
-            row = session.get(GenerationSegment, ids[0])
+            row = plan_blocks.block_by_id(session, ids[0])
             row.speech_plan_json = {"speech_xml": f'<segment id="{row.id}" boundary_after="continuation">{row.text}</segment>'}
             row.silence_after_ms = 700
         # The first block is a chapter marker; this test is about the markup, not the title pause.
@@ -282,7 +283,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
 
         ids = self._plan_with_takes()
         with self.database.session() as session:
-            row = session.get(GenerationSegment, ids[0])
+            row = plan_blocks.block_by_id(session, ids[0])
             row.speech_plan_json = {"speech_xml": f'<segment id="{row.id}" boundary_after="continuation">{row.text}</segment>'}
             snapshot = {}
             freeze_boundaries(session, row.plan_revision_id, snapshot)
@@ -352,7 +353,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
                 path, kind="audio", role="generation_take", session_id=self.record.id
             )
             with self.database.session() as session:
-                segment = session.get(GenerationSegment, segment_id)
+                segment = plan_blocks.block_by_id(session, segment_id)
                 segment.status = "completed"
                 session.add(
                     AudioTake(
@@ -406,7 +407,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
             ]
         )
         with self.database.session() as session:
-            row = session.get(GenerationSegment, ids[0])
+            row = plan_blocks.block_by_id(session, ids[0])
             row.speech_plan_json = {
                 "speech_xml": f'<segment id="{row.id}" boundary_after="scene">{row.text}</segment>'
             }
@@ -777,7 +778,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
             self.assertGreaterEqual(len(manifest), 2)
             # The first block's manual pause changes, so the pause assembly
             # would give there no longer matches the stored manifest.
-            first = session.get(GenerationSegment, str(manifest[0]["segment_id"]))
+            first = plan_blocks.block_by_id(session, str(manifest[0]["segment_id"]))
             first.speech_plan_json = {
                 **dict(first.speech_plan_json or {}),
                 "silence_override_ms": int(manifest[0].get("silence_after_ms") or 0) + 250,
@@ -837,7 +838,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
 
         with self.database.session() as session:
             stored = [
-                session.get(GenerationSegment, segment_id)
+                plan_blocks.block_by_id(session, segment_id)
                 for segment_id, _text, _revision in original
             ]
             self.assertEqual(
@@ -946,7 +947,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
         self.assertEqual(64, len(snapshot["settings_hash"]))
 
         with self.database.session() as session:
-            segment = session.get(GenerationSegment, segment_ids[0])
+            segment = plan_blocks.block_by_id(session, segment_ids[0])
             revision = segment.revision
         self.generation.update_segment(
             segment_ids[0], revision, {"silence_after_ms": 250}
@@ -1059,7 +1060,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
                 ]},
             )
             with self.database.session() as session:
-                segment = session.get(GenerationSegment, segment_id)
+                segment = plan_blocks.block_by_id(session, segment_id)
                 segment.status = "completed"
                 session.add(
                     AudioTake(
@@ -1179,7 +1180,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
                 session_id=self.record.id,
             )
             with self.database.session() as session:
-                segment = session.get(GenerationSegment, segment_id)
+                segment = plan_blocks.block_by_id(session, segment_id)
                 segment.status = "completed"
                 session.add(
                     AudioTake(
@@ -1300,7 +1301,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
                 path, kind="audio", role="generation_take", session_id=self.record.id
             )
             with self.database.session() as session:
-                segment = session.get(GenerationSegment, segment_id)
+                segment = plan_blocks.block_by_id(session, segment_id)
                 segment.status = "completed"
                 session.add(
                     AudioTake(
@@ -1449,7 +1450,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
                 path, kind="audio", role="generation_take", session_id=self.record.id
             )
             with self.database.session() as session:
-                segment = session.get(GenerationSegment, segment_id)
+                segment = plan_blocks.block_by_id(session, segment_id)
                 segment.status = "completed"
                 session.add(
                     AudioTake(
@@ -1777,7 +1778,7 @@ class DurableOutputAssemblyTests(unittest.TestCase):
             threading.Event(),
         )
         with self.database.session() as session:
-            segment = session.get(GenerationSegment, segment_ids[1])
+            segment = plan_blocks.block_by_id(session, segment_ids[1])
             revision = segment.revision
             take = session.scalar(
                 select(AudioTake).where(AudioTake.generation_segment_id == segment.id)

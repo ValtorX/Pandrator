@@ -8,6 +8,7 @@ import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 from sqlalchemy import Connection, null, table, text
@@ -17,6 +18,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from pandrator.runtime import DataPaths
+from pandrator.web import models as m
 from pandrator.web.database import upgrade_database
 
 _TEMPLATE_DIRECTORY = tempfile.TemporaryDirectory(prefix="pandrator-web-test-schema-")
@@ -183,3 +185,32 @@ def drop_project_link_tables(connection: Connection) -> None:
     """
     for name in PROJECT_LINK_TABLES:
         connection.exec_driver_sql(f'DROP TABLE IF EXISTS "{name}"')
+
+
+def narrow_stored_run(database, run_id: str, block_ids) -> dict:
+    """Cut a stored run's per-block freezes to ``block_ids``, as a narrowed run.
+
+    The cast ``segments`` and the performance ``annotations`` keep only those
+    blocks, and each map names its scope, where the snapshot has them. Returns
+    the snapshot as it was stored, so a test can put it back.
+    """
+    kept = {str(value) for value in block_ids}
+    with database.immediate_session() as session:
+        run = session.get_one(m.GenerationRun, run_id)
+        original = deepcopy(run.settings_snapshot_json)
+        cut = deepcopy(original)
+        for key, entries in (
+            ("generation_control_snapshot", "segments"),
+            ("performance_snapshot", "annotations"),
+        ):
+            frozen = cut.get(key)
+            if not isinstance(frozen, dict):
+                continue
+            frozen[entries] = {
+                block: value
+                for block, value in (frozen.get(entries) or {}).items()
+                if block in kept
+            }
+            frozen["scope"] = sorted(kept)
+        run.settings_snapshot_json = cut
+    return original

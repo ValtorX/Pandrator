@@ -6,26 +6,83 @@ resolved again from those facts and the current settings when the run is assembl
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Container, Iterable, Mapping, Sequence
+from collections.abc import Collection, Container, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import func, select
 
-from pandrator.logic.speech_markup import ParsedSpeechMarkup, parse_speech_markup
+from pandrator.logic.speech_markup import ParsedSpeechMarkup
 from pandrator.logic.speech_performance import content_hash
 
 from . import models as m
 from .access.contracts import AccessDenied, WorkspaceNotFound
-from .generation_cast_runtime import remap_markup
+from .generation_cast_runtime import remapped_markup
 from .generation_controls import get_generation_controls
+from .settings_policy import stable_hash
+
+if TYPE_CHECKING:
+    from .generation_rendering import ParsedMarkupMemo
 
 logger = logging.getLogger(__name__)
+
+
+# Raise when remapped_markup or effective_speech_boundary would give another
+# boundary for the same markup, block, text and characters.
+BOUNDARY_RULES_VERSION = 1
+
+
+def boundary_key(xml: str, block_id: str, text: str, characters_key: str) -> str:
+    """What a block's markup boundary depends on, as a short hash."""
+    payload = json.dumps(
+        [BOUNDARY_RULES_VERSION, xml, block_id, text, characters_key],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def latest_run_boundaries(
+    session, session_id: str
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """A session's latest run's key map and pause map, if it holds both.
+
+    Both values are read with ``json_extract`` so that the run's snapshot is
+    never loaded and decoded whole. The latest run of the session is the only
+    one looked at, whatever its revision, operation or status: a block's key
+    names the block and everything its boundary depends on, and blocks are
+    shared between revisions. ``None`` when there is no run, either value is
+    absent, or either is not a JSON object.
+    """
+    row = session.execute(
+        select(
+            func.json_extract(
+                m.GenerationRun.settings_snapshot_json, "$.speech_boundary_keys"
+            ),
+            func.json_extract(
+                m.GenerationRun.settings_snapshot_json, "$.speech_boundaries"
+            ),
+        )
+        .where(m.GenerationRun.session_id == session_id)
+        .order_by(m.GenerationRun.sequence_number.desc())
+        .limit(1)
+    ).first()
+    if row is None or row[0] is None or row[1] is None:
+        return None
+    try:
+        keys, boundaries = json.loads(row[0]), json.loads(row[1])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(keys, dict) or not isinstance(boundaries, dict):
+        return None
+    return keys, boundaries
 
 
 def effective_speech_boundary(parsed: ParsedSpeechMarkup) -> str | None:
@@ -344,12 +401,28 @@ def _voice_id(voice_key: Any) -> str:
     return content_hash(voice_key)[:16]
 
 
+@dataclass(slots=True)
+class _RenderCaches:
+    """What rendering one snapshot's blocks shares, built once for every block.
+
+    One service catalogue, one parse memo for the blocks' markup, the controls
+    already validated, and the semantic context windows, which are built on the
+    first block that needs them.
+    """
+
+    service_config: dict = field(default_factory=dict)
+    parsed_markup: dict = field(default_factory=dict)
+    validated_controls: dict[str, tuple[object, Any]] = field(default_factory=dict)
+    contexts: dict[str, dict[str, str]] | None = None
+
+
 def _block_voices(
-    snapshot: dict, block: BoundaryBlock, review_ids: Container[str], cache: dict
+    snapshot: dict, block: BoundaryBlock, review_ids: Container[str], caches: _RenderCaches
 ) -> list[str]:
     """The voices a block starts and ends with, rendered from a run's frozen cast."""
     from .generation_cast_runtime import segment_render_parts
     from .generation_performance_snapshot import (
+        frozen_semantic_contexts,
         performance_runtime_settings,
         segment_performance_settings,
     )
@@ -363,11 +436,22 @@ def _block_voices(
         # Its speaker plan entry no longer fits and is not frozen; only
         # its voices matter here, and those come from the cast freeze.
         settings["performance_enabled"] = False
+    if caches.contexts is None and str(settings.get("tts_context_mode") or "off") != "off":
+        # Every block would otherwise rebuild every block's windows.
+        caches.contexts = frozen_semantic_contexts(snapshot)
     settings = segment_performance_settings(
-        settings, snapshot, block.id, block.text, _service_config_cache=cache,
+        settings, snapshot, block.id, block.text,
+        contexts=caches.contexts if caches.contexts is not None else {},
+        _service_config_cache=caches.service_config,
     )
     parts = segment_render_parts(
-        settings, snapshot, block.id, block.text, _service_config_cache=cache,
+        settings, snapshot, block.id, block.text,
+        _service_config_cache=caches.service_config,
+        # The snapshot is shared by every block and only read here, as in the
+        # identity pass.
+        _read_only_controls=True,
+        _validated_controls=caches.validated_controls,
+        _parsed_markup=caches.parsed_markup,
     )
     return [_voice_id(parts[0]["voice_key"]), _voice_id(parts[-1]["voice_key"])]
 
@@ -388,12 +472,12 @@ def _cached_block_voices(
     snapshot: dict,
     block: BoundaryBlock,
     review_ids: Container[str],
-    cache: dict,
+    caches: _RenderCaches,
 ) -> list[str] | None:
     """A block's end voices for a run, rendered once per process; None when they cannot be."""
     if run_id is None:
         try:
-            return _block_voices(snapshot, block, review_ids, cache)
+            return _block_voices(snapshot, block, review_ids, caches)
         except ValueError:
             return None
     key: _VoiceKey = (
@@ -410,7 +494,7 @@ def _cached_block_voices(
             cached = _voice_cache[key]
             return None if cached is None else list(cached)
     try:
-        first, last = _block_voices(snapshot, block, review_ids, cache)
+        first, last = _block_voices(snapshot, block, review_ids, caches)
         value: tuple[str, str] | None = (first, last)
     except ValueError:
         value = None
@@ -452,16 +536,13 @@ def _block_markup(block: BoundaryBlock, annotations: Mapping) -> str | None:
 
 
 def _markup_boundary(
-    block: BoundaryBlock, xml: str, characters: Any
+    block: BoundaryBlock,
+    xml: str,
+    characters: Any,
+    memo: ParsedMarkupMemo | None = None,
 ) -> tuple[str | None, str]:
     """The boundary a block's speech markup ends on, and the text hash that guards it."""
-    xml = remap_markup(xml, block.id, block.text, characters)
-    parsed = parse_speech_markup(
-        xml,
-        expected_segment_id=block.id,
-        expected_text=block.text,
-        characters=characters,
-    )
+    parsed = remapped_markup(xml, block.id, block.text, characters, _parsed_markup=memo)
     return effective_speech_boundary(parsed), content_hash(block.text)
 
 
@@ -483,8 +564,38 @@ def freeze_boundaries(
     snapshot: dict,
     *,
     segments: Iterable[m.GenerationSegment] | None = None,
+    strict_ids: Collection[str] | None = None,
+    _parsed_markup: ParsedMarkupMemo | None = None,
+    store_keys: bool = False,
+    _known: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
 ) -> None:
-    """Record each block's boundary, pause and (when resolved) end voices in ``snapshot``."""
+    """Record each block's boundary, pause and (when resolved) end voices in ``snapshot``.
+
+    ``strict_ids=None`` keeps every row strict, as a whole-book freeze needs.
+    A collection makes every row outside it lenient: its unreadable markup is
+    frozen as if it had no boundary and its unresolved voices are left out, so
+    a block the run does not render cannot refuse the start.
+    ``_parsed_markup`` reuses a caller's parse of a block's markup, only for
+    the same XML, block, text and equal characters; without one the freeze
+    keeps its own memo.
+
+    ``store_keys`` writes ``snapshot["speech_boundary_keys"]`` beside the pause
+    map: for every row whose markup was parsed without an error, or whose
+    boundary was reused from an earlier map, its ID mapped to the
+    ``boundary_key`` of what its boundary depends on. It is what lets a later
+    start take the boundary a block already had instead of parsing its markup,
+    and only a start reads it (``latest_run_boundaries``, then ``_known``
+    below); an assembly takes the pause map alone. Without ``store_keys`` any
+    key map is removed from the snapshot: no snapshot holds keys older than
+    the pause map beside them, whichever caller wrote that map.
+
+    ``_known`` is an earlier run's key map and pause map. A row is reused when
+    it is lenient, the run has no voice-change pause, its current key equals
+    the earlier key for its ID and the earlier map has an entry for it; then
+    its boundary is the earlier entry's, and nothing about its markup is
+    parsed. The pause is still computed for every row from this run's
+    settings.
+    """
     record = _audiobook_record(session, revision_id)
     if record is None:
         return
@@ -499,12 +610,22 @@ def freeze_boundaries(
     # A review block has no frozen entry, so its own markup is read; like the
     # cast freeze, read it with the current characters, loaded once if needed.
     current_characters: list[dict] | None = None
+    current_characters_key = ""
+    characters_key = stable_hash(characters)
     result: dict[str, dict[str, Any]] = {}
     voices: dict[str, list[str]] = {}
-    # One catalogue for this freeze; cast spans would otherwise each rebuild it.
-    service_config_cache: dict = {}
+    # One catalogue, parse memo and context build for this freeze; cast spans
+    # would otherwise each rebuild them.
+    caches = _RenderCaches(
+        parsed_markup=_parsed_markup if _parsed_markup is not None else {}
+    )
     audio = snapshot.get("audio") or {}
     voice_gap = _setting_ms(audio, "voice_change_silence_ms")
+    strict_wanted = None if strict_ids is None else set(strict_ids)
+    # The key map covers the rows this freeze parsed or reused, and an earlier
+    # run's maps are only read when a caller hands them over.
+    known_keys, known_boundaries = _known if _known is not None else ({}, {})
+    keys: dict[str, str] = {}
     rows = (
         list(segments)
         if segments is not None
@@ -522,27 +643,68 @@ def freeze_boundaries(
     blocks = [BoundaryBlock.from_row(row) for row in rows]
     before_marker = _before_marker_ids(session, revision_id, blocks, audio)
     for block in blocks:
+        strict = strict_wanted is None or block.id in strict_wanted
         xml = _block_markup(block, annotations)
-        boundary, text_hash = None, None
+        boundary = None
+        text_hash = content_hash(block.text) if xml else None
         if xml:
             markup_characters = characters
+            markup_key = characters_key
             if block.id in review_ids:
                 if current_characters is None:
                     current_characters = list(
                         get_generation_controls(session, record.id)["characters"]
                     )
+                    current_characters_key = stable_hash(current_characters)
                 markup_characters = current_characters
-            boundary, text_hash = _markup_boundary(block, xml, markup_characters)
+                markup_key = current_characters_key
+            key = boundary_key(xml, block.id, block.text, markup_key)
+            earlier = None
+            if (
+                _known is not None
+                and not strict
+                and not voice_gap
+                and known_keys.get(block.id) == key
+            ):
+                earlier = known_boundaries.get(block.id)
+            if isinstance(earlier, Mapping):
+                # The boundary this run would parse is the earlier run's: the
+                # pause below is still this run's own.
+                boundary = earlier.get("boundary_after")
+                keys[block.id] = key
+            else:
+                try:
+                    boundary, _text_hash = _markup_boundary(
+                        block, xml, markup_characters, caches.parsed_markup
+                    )
+                except ValueError:
+                    if strict:
+                        raise
+                    # Its own markup cannot be read: frozen as if it had none, so
+                    # its pause kind or stored pause decides, never a refusal.
+                    boundary = None
+                else:
+                    keys[block.id] = key
         entry = _boundary_entry(
             block, boundary, text_hash, before_marker=before_marker, audio=audio
         )
         if voice_gap and block.node_kind != "subtitle_cue":
-            voices[block.id] = entry["voices"] = _block_voices(
-                snapshot, block, review_ids, service_config_cache
-            )
+            try:
+                block_voices = _block_voices(snapshot, block, review_ids, caches)
+            except ValueError:
+                if strict:
+                    raise
+                # No voices entry, so no voice-change gap is judged on either
+                # side of this block.
+            else:
+                voices[block.id] = entry["voices"] = block_voices
         result[block.id] = entry
     _raise_voice_changes(result, blocks, voices, voice_gap)
     snapshot["speech_boundaries"] = result
+    if store_keys:
+        snapshot["speech_boundary_keys"] = keys
+    else:
+        snapshot.pop("speech_boundary_keys", None)
 
 
 def freeze_current_boundaries(
@@ -578,7 +740,13 @@ def freeze_current_boundaries(
         if adopted_plan:
             from .performance_plans import freeze_performance_snapshot
 
-            freeze_performance_snapshot(session, revision_id, snapshot)
+            # Only the given rows' entries are read, so only those are frozen.
+            freeze_performance_snapshot(
+                session,
+                revision_id,
+                snapshot,
+                block_ids=None if rows is None else [row.id for row in rows],
+            )
     if tts.get("casting_enabled") and _setting_ms(snapshot["audio"], "voice_change_silence_ms"):
         try:
             _freeze_with_current_cast(session, revision_id, snapshot, tts, rows)
@@ -678,7 +846,7 @@ def resolve_run_boundaries(
     voice_gap = _setting_ms(audio, "voice_change_silence_ms")
     before_marker = _before_marker_ids(session, revision_id, blocks, audio)
     render_snapshot = dict(run_snapshot)
-    service_config_cache: dict = {}
+    caches = _RenderCaches()
     result: dict[str, dict[str, Any]] = {}
     voices: dict[str, list[str]] = {}
     for block in blocks:
@@ -693,7 +861,9 @@ def resolve_run_boundaries(
             xml = _block_markup(block, annotations)
             if xml:
                 try:
-                    boundary, text_hash = _markup_boundary(block, xml, characters)
+                    boundary, text_hash = _markup_boundary(
+                        block, xml, characters, caches.parsed_markup
+                    )
                 except ValueError as error:
                     # A limited run never read this block, so markup it cannot
                     # resolve (a removed speaker, a stale plan) leaves it markup-free.
@@ -709,7 +879,7 @@ def resolve_run_boundaries(
             voices[block.id] = entry["voices"] = [str(value) for value in known_voices]
         elif voice_gap and block.node_kind != "subtitle_cue":
             rendered = _cached_block_voices(
-                run_id, render_snapshot, block, review_ids, service_config_cache
+                run_id, render_snapshot, block, review_ids, caches
             )
             # None: its voices cannot be rendered from the run (text changed since,
             # which assembly refuses on its own), so no voice-change minimum here.

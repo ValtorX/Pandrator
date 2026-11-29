@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Table, func, insert, select, update
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from pandrator.logic.dubbing.repair_markers import EARLY_REPAIR_MARKER_KEY, REGROUP_MARKER_KEY
 
+from . import block_successors, plan_blocks
 from .access.contracts import ProjectAction
 from .access.current_session_policy import require_current_session_access
 from .access.generation_resource_policy import (
@@ -23,6 +23,7 @@ from .access.generation_resource_policy import (
 )
 from .access.voice_policy import require_current_voice_library_read
 from .database import Database
+from .frozen_scope import RUN_REQUEST_KEYS
 from .generation_history_reads import GenerationHistoryReader
 from .generation_scheduling import (
     canonical_regeneration_root,
@@ -34,7 +35,6 @@ from .generation_scheduling import (
 from .generation_segment_reads import GenerationSegmentReader, updated_segment_payload
 from .generation_topology import GenerationTopologyService, TopologyBatch
 from .jobs import JobQueue
-from .model_base import new_id
 from .models import (
     Artifact,
     AudioTake,
@@ -48,6 +48,7 @@ from .models import (
     SessionRecord,
     SpeechPlanReview,
     Voice,
+    generation_run_takes_table,
     utcnow,
 )
 from .outcome_plans import OutcomePlanService as OutcomePlanService
@@ -56,6 +57,8 @@ from .outcome_plans import resolve_pipeline as resolve_pipeline
 
 # Compatibility exports; new callers import from the domain owners.
 from .output_assembly_lifecycle import mark_output_assemblies_stale as mark_output_assemblies_stale
+from .performance_plans import adopted_plan_fits, follow_block_edits
+from .plan_revision_operations import written_by_an_edit
 from .project_segment_settings import PreparedSegmentSpeechWrite
 from .project_segment_speech import retained_voice_projection
 from .project_settings_policy import validate_project_speech_preferences
@@ -84,7 +87,11 @@ from .source_library import SourceLibraryService as SourceLibraryService
 
 # Public compatibility re-export used by source-cleaning dispatch.
 from .source_resolution import resolve_primary_source as resolve_primary_source
+from .speech_plan_workspace import SEGMENT_CHANGED_MESSAGE, SEGMENTS_CHANGED_MESSAGE
 from .workspace_settings import WorkspaceSettingsService as WorkspaceSettingsService
+
+if TYPE_CHECKING:
+    from .generation_rendering import ParsedMarkupMemo
 
 # Changes whenever assembly output changes for the same settings; it is part of
 # the stored assembly snapshot, so earlier assemblies no longer match. Bumping
@@ -673,6 +680,16 @@ class GenerationService(GenerationHistoryReader):
     def _updated_segment_payload(segment: GenerationSegment) -> dict[str, Any]:
         return updated_segment_payload(segment)
 
+    @staticmethod
+    def _changes_block_content(changes: dict[str, Any]) -> bool:
+        """Whether an edit writes a block's content, not only its run state.
+
+        ``marked`` is run state and ``removed`` a column of the revision's list
+        row, so neither makes the write a copy-on-write one.
+        """
+
+        return not set(changes) <= {"marked", "removed"}
+
     def _apply_segment_changes(
         self,
         session,
@@ -927,11 +944,20 @@ class GenerationService(GenerationHistoryReader):
         return self._updated_segment_payload(segment)
 
     def update_segment(
-        self, segment_id: str, expected_revision: int, changes: dict[str, Any]
+        self,
+        segment_id: str,
+        expected_revision: int,
+        changes: dict[str, Any],
+        *,
+        viewed_revision_id: str | None = None,
     ) -> dict[str, Any]:
         with self.database.immediate_session() as session:
             return self.update_segment_in_session(
-                session, segment_id, expected_revision, changes
+                session,
+                segment_id,
+                expected_revision,
+                changes,
+                viewed_revision_id=viewed_revision_id,
             )
 
     def update_segment_in_session(
@@ -941,32 +967,58 @@ class GenerationService(GenerationHistoryReader):
         expected_revision: int,
         changes: dict[str, Any],
         *,
+        viewed_revision_id: str | None = None,
         _speech_write: PreparedSegmentSpeechWrite | None = None,
     ) -> dict[str, Any]:
-        """Update one segment without committing a caller-owned transaction."""
-        session_id = require_generation_content_write(session, "segment", segment_id)
-        segment = session.scalar(
-            select(GenerationSegment)
-            .join(
-                GenerationPlanRevision,
-                GenerationPlanRevision.id == GenerationSegment.plan_revision_id,
-            )
-            .join(GenerationPlan, GenerationPlan.id == GenerationPlanRevision.plan_id)
-            .where(GenerationSegment.id == segment_id, GenerationPlan.session_id == session_id)
-        )
+        """Update one segment without committing a caller-owned transaction.
+
+        ``viewed_revision_id`` is the plan revision the caller is looking at.
+        The block is then the one that revision lists, whichever revision a
+        bare ID would resolve to, so the rules for an older plan apply to an
+        edit made from a view of one. A block that revision no longer lists
+        was replaced there since the caller read it.
+        """
+        require_generation_content_write(session, "segment", segment_id)
+        segment = plan_blocks.block_by_id(session, segment_id)
         if segment is None:
             raise KeyError(segment_id)
+        if (
+            viewed_revision_id is not None
+            and segment.plan_revision_id != viewed_revision_id
+        ):
+            segment = plan_blocks.block_in_revision(
+                session, viewed_revision_id, segment_id
+            )
+            if segment is None:
+                raise RevisionConflict(SEGMENT_CHANGED_MESSAGE)
         if segment.revision != expected_revision:
-            raise RevisionConflict("The generation segment changed in another client.")
+            raise RevisionConflict(SEGMENT_CHANGED_MESSAGE)
         from .speech_plan_workspace import prepare_segment_edit_targets
 
         original_id = segment.id
+        listed_by = segment.plan_revision_id
         if _speech_write is not None:
             _speech_write.validate_updates(
                 session, [{"id": original_id, "revision": expected_revision, "changes": changes}]
             )
         targets = prepare_segment_edit_targets(
             self, session, {original_id: segment}, [{"id": original_id, "changes": changes}]
+        )
+        writes_content = self._changes_block_content(changes)
+        if writes_content:
+            # Another revision may list this block; its content is written on a
+            # successor this revision alone lists.
+            targets = {
+                key: block_successors.own_block(session, value)
+                for key, value in targets.items()
+            }
+        # Whether the plan fitted is read before the write: the edit changes
+        # the revision's signature, and only a plan that fitted just before the
+        # edit follows the blocks it changed.
+        fitted_before = (
+            adopted_plan_fits(session, targets[original_id].plan_revision_id)
+            if writes_content
+            else None
         )
         references = (
             _speech_write.publish_for_targets(session, targets) if _speech_write is not None else {}
@@ -981,15 +1033,32 @@ class GenerationService(GenerationHistoryReader):
         retained = references.get(original_id)
         if retained is not None:
             result["retained_voice"] = retained_voice_projection(retained)
+        if fitted_before is not None:
+            session.flush()
+            follow_block_edits(
+                session,
+                targets[original_id].plan_revision_id,
+                [targets[original_id].id],
+                fitted_before=fitted_before,
+            )
         if result["id"] != original_id:
+            # A new ID in the same revision is a successor in place; in another
+            # revision it is the block's copy in an edit copy of the plan.
             result["previous_segment_id"] = original_id
+            result["previous_plan_revision_id"] = listed_by
         return result
 
     def update_segments(
-        self, session_id: str, updates: list[dict[str, Any]]
+        self,
+        session_id: str,
+        updates: list[dict[str, Any]],
+        *,
+        viewed_revision_id: str | None = None,
     ) -> dict[str, Any]:
         with self.database.immediate_session() as session:
-            return self.update_segments_in_session(session, session_id, updates)
+            return self.update_segments_in_session(
+                session, session_id, updates, viewed_revision_id=viewed_revision_id
+            )
 
     def update_segments_in_session(
         self,
@@ -997,6 +1066,7 @@ class GenerationService(GenerationHistoryReader):
         session_id: str,
         updates: list[dict[str, Any]],
         *,
+        viewed_revision_id: str | None = None,
         _speech_write: PreparedSegmentSpeechWrite | None = None,
     ) -> dict[str, Any]:
         require_generation_content_write(session, "session", session_id)
@@ -1012,20 +1082,7 @@ class GenerationService(GenerationHistoryReader):
 
         if session.get(SessionRecord, session_id) is None:
             raise KeyError(session_id)
-        segments = {
-            segment.id: segment
-            for segment in session.scalars(
-                select(GenerationSegment)
-                .join(
-                    GenerationPlanRevision,
-                    GenerationPlanRevision.id == GenerationSegment.plan_revision_id,
-                )
-                .join(GenerationPlan, GenerationPlan.id == GenerationPlanRevision.plan_id)
-                .where(
-                    GenerationSegment.id.in_(segment_ids), GenerationPlan.session_id == session_id
-                )
-            ).all()
-        }
+        segments = plan_blocks.blocks_by_id(session, segment_ids)
         if len(segments) != len(segment_ids):
             missing = next(segment_id for segment_id in segment_ids if segment_id not in segments)
             raise KeyError(missing)
@@ -1050,19 +1107,56 @@ class GenerationService(GenerationHistoryReader):
             plan = plans.get(revision.plan_id) if revision is not None else None
             if plan is None or plan.session_id != session_id:
                 raise KeyError(segment_id)
+        if viewed_revision_id is not None and any(
+            segment.plan_revision_id != viewed_revision_id
+            for segment in segments.values()
+        ):
+            # The blocks are the ones the viewed revision lists. One it no
+            # longer lists was replaced there, so nothing of the batch is
+            # written.
+            segments = plan_blocks.blocks_in_revision(
+                session, viewed_revision_id, segment_ids
+            )
+            if len(segments) != len(segment_ids):
+                raise RevisionConflict(SEGMENTS_CHANGED_MESSAGE)
 
         for item in updates:
             segment = segments[str(item["id"])]
             if segment.revision != int(item["revision"]):
-                raise RevisionConflict(
-                    "One or more generation segments changed in another client; no replacements were applied."
-                )
+                raise RevisionConflict(SEGMENTS_CHANGED_MESSAGE)
 
         from .speech_plan_workspace import prepare_segment_edit_targets
 
+        listed_by = {key: segment.plan_revision_id for key, segment in segments.items()}
         if _speech_write is not None:
             _speech_write.validate_updates(session, updates)
         segments = prepare_segment_edit_targets(self, session, segments, updates)
+        # Another revision may list these blocks; their content is written on
+        # successors this revision alone lists, one batch per revision.
+        replaced = [
+            str(item["id"])
+            for item in updates
+            if self._changes_block_content(dict(item["changes"]))
+        ]
+        by_revision: dict[str, list[str]] = {}
+        for block_id in replaced:
+            by_revision.setdefault(segments[block_id].plan_revision_id, []).append(block_id)
+        for revision_id, block_ids in by_revision.items():
+            succeeded = block_successors.own_blocks(session, revision_id, block_ids)
+            if not succeeded:
+                continue
+            successors = plan_blocks.blocks_in_revision(
+                session, revision_id, succeeded.values()
+            )
+            for old_id, successor_id in succeeded.items():
+                segments[old_id] = successors[successor_id]
+        # Whether each revision's plan fitted is read before the write: the
+        # edit changes that revision's signature, and only a plan that fitted
+        # just before the edit follows the blocks it changed.
+        fitted_before = {
+            revision_id: adopted_plan_fits(session, revision_id)
+            for revision_id in by_revision
+        }
         references = (
             _speech_write.publish_for_targets(session, segments)
             if _speech_write is not None
@@ -1113,6 +1207,22 @@ class GenerationService(GenerationHistoryReader):
                 result["retained_voice"] = retained_voice_projection(retained)
             if result["id"] != str(request_item["id"]):
                 result["previous_segment_id"] = str(request_item["id"])
+                result["previous_plan_revision_id"] = listed_by[str(request_item["id"])]
+        edited_by_revision: dict[str, list[str]] = {}
+        for block_id in replaced:
+            segment = segments[block_id]
+            edited_by_revision.setdefault(segment.plan_revision_id, []).append(
+                segment.id
+            )
+        if edited_by_revision:
+            session.flush()
+        for revision_id, block_ids in edited_by_revision.items():
+            follow_block_edits(
+                session,
+                revision_id,
+                block_ids,
+                fitted_before=fitted_before[revision_id],
+            )
         if assembly_changed:
             mark_output_assemblies_stale(session, session_id)
         session.flush()
@@ -1125,7 +1235,6 @@ class GenerationService(GenerationHistoryReader):
     _speech_plan_ids = staticmethod(GenerationTopologyService._speech_plan_ids)
     _companion_offset = staticmethod(GenerationTopologyService._companion_offset)
     _merge_provenance = GenerationTopologyService._merge_provenance
-    _clone_available_takes = staticmethod(GenerationTopologyService._clone_available_takes)
     _clone_available_takes_batch = staticmethod(GenerationTopologyService._clone_available_takes_batch)
     _recompute_alignment_groups = staticmethod(GenerationTopologyService._recompute_alignment_groups)
     _recompute_alignment_group_values = staticmethod(GenerationTopologyService._recompute_alignment_group_values)
@@ -1179,7 +1288,7 @@ class GenerationService(GenerationHistoryReader):
     ) -> dict[str, Any]:
         """Select a take without committing a caller-owned transaction."""
         require_generation_content_write(session, "segment", segment_id)
-        segment = session.get(GenerationSegment, segment_id)
+        segment = plan_blocks.block_by_id(session, segment_id)
         take = session.get(AudioTake, take_id) if take_id else None
         if segment is None or (take_id is not None and (take is None or take.generation_segment_id != segment_id)):
             raise KeyError(take_id)
@@ -1312,17 +1421,10 @@ class GenerationService(GenerationHistoryReader):
             current = session.get(GenerationPlanRevision, current_id) if current_id else None
             settings_revision_id = speech_plan_revision_id or current_id
             if requested_segment_ids and not speech_plan_revision_id:
-                selected_rows = list(
-                    session.execute(
-                        select(
-                            GenerationSegment.id,
-                            GenerationSegment.plan_revision_id,
-                        ).where(GenerationSegment.id.in_(requested_segment_ids))
-                    ).all()
-                )
-                selected_revisions = {value for _segment_id, value in selected_rows}
+                listed = plan_blocks.listing_revisions(session, requested_segment_ids)
+                selected_revisions = set(listed.values())
                 if (
-                    len(selected_rows) != len(set(requested_segment_ids))
+                    len(listed) != len(set(requested_segment_ids))
                     or len(selected_revisions) != 1
                 ):
                     raise ValueError(
@@ -1399,7 +1501,7 @@ class GenerationService(GenerationHistoryReader):
                 )
                 prepared_source["settings_source_snapshot"] = source_snapshot
                 prepared_source["settings_source_identity"] = source_identity
-            reviewed = bool(current and (session.get(SpeechPlanReview, current.id) or current.operation_json or (current.settings_json or {}).get("_prepared_for_review") or session.scalar(
+            reviewed = bool(current and (session.get(SpeechPlanReview, current.id) or written_by_an_edit(current.operation_json) or (current.settings_json or {}).get("_prepared_for_review") or session.scalar(
                 select(GenerationSegment.id).where(GenerationSegment.plan_revision_id == current_id, GenerationSegment.revision > 1).limit(1)
             )))
             if speech_plan_revision_id and speech_plan_revision_id != current_id:
@@ -1424,11 +1526,15 @@ class GenerationService(GenerationHistoryReader):
             self.plan_refresher(session_id, resolved_for_new[0])
             resolved_for_new = (resolved_for_new[0], stable_hash(resolved_for_new[0]))
         reusable_take_ids: dict[str, str] = {}
+        reusable_take_identities: dict[str, str] = {}
         preserved_take_ids: dict[str, str] = {}
         selection_hash: str | None = None
         selection_mode = "all"
         selection_state: dict[str, Any] | None = None
         selection_settings_hash: str | None = None
+        selection_guard: str | None = None
+        from .generation_start_preparation import SNAPSHOT_GUARD_CONFLICT, snapshot_guard
+
         with self.database.session() as session:
             require_current_session_access(session, session_id, ProjectAction.RUN)
             plan = session.scalar(select(GenerationPlan).where(GenerationPlan.session_id == session_id))
@@ -1454,6 +1560,12 @@ class GenerationService(GenerationHistoryReader):
                 from .generation_selection import compute_selection, resolve_mode
 
                 selection_mode = resolve_mode(stale_only=stale_only, missing_only=missing_only)
+                if automatic and selection_mode == "stale" and bound_revision_id is not None:
+                    # Taken before the judgement it protects: this session
+                    # holds no read snapshot, so an edit can land while the
+                    # selection reads, and the freeze session reads the cast
+                    # and the voices later still.
+                    selection_guard = snapshot_guard(session, session_id, bound_revision_id)
                 selection = compute_selection(session, bound_revision_id, resolved_for_new[0], selection_mode)
                 selection_hash = selection["selection_hash"]
                 selection_state = selection["row_state"]
@@ -1466,6 +1578,9 @@ class GenerationService(GenerationHistoryReader):
                     requested_segment_ids.extend(selection["generate_segment_ids"])
                     if selection_mode == "stale":
                         reusable_take_ids = dict(selection["preserve_take_ids"])
+                        reusable_take_identities = dict(
+                            selection["preserve_identity_fingerprints"]
+                        )
                     else:
                         preserved_take_ids = dict(selection["preserve_take_ids"])
                 elif selection["total_count"] == 0:
@@ -1493,7 +1608,9 @@ class GenerationService(GenerationHistoryReader):
             "selection_state": selection_state,
             "selection_settings_hash": selection_settings_hash,
             "reusable_take_ids": reusable_take_ids,
+            "reusable_take_identities": reusable_take_identities,
             "preserved_take_ids": preserved_take_ids,
+            "selection_snapshot_guard": selection_guard,
         }
         from pandrator.runtime import DataPaths
 
@@ -1508,9 +1625,9 @@ class GenerationService(GenerationHistoryReader):
             GenerationSpeechPreparation,
             PreparedNarratorSelection,
         )
-        from .generation_start_preparation import snapshot_guard
         from .project_speech_reference_capture import _current_owner
-        from .speech_plan_workspace import freeze_speech_snapshot
+        from .speech_boundaries import latest_run_boundaries
+        from .speech_plan_workspace import freeze_speech_snapshot, plan_signature
 
         speech_preparation = None
         try:
@@ -1519,7 +1636,23 @@ class GenerationService(GenerationHistoryReader):
                 snapshot = self._start_snapshot(prepared, source_run)
                 prepared["snapshot_source_run_id"] = source_run.id if source_run else None
                 prepared["snapshot_input_hash"] = stable_hash(snapshot)
-                prepared["snapshot_guard"] = snapshot_guard(session, session_id, revision_id)
+                # One read of the revision's signature for this preparation:
+                # the guard carries it, and the freeze uses it for the
+                # snapshot's own signature and the speaker plan's fit check.
+                # The guard under the writer reads its own again, which is the
+                # check that an edit landing after this read is refused.
+                shared_plan_signature = plan_signature(session, revision_id)
+                prepared["snapshot_guard"] = snapshot_guard(
+                    session, session_id, revision_id, shared_plan_signature
+                )
+                if (
+                    prepared["selection_snapshot_guard"] is not None
+                    and prepared["selection_snapshot_guard"] != prepared["snapshot_guard"]
+                ):
+                    # The selection judged the kept takes after its guard and
+                    # before this session read the cast and the voices; nothing
+                    # else compares the two.
+                    raise RevisionConflict(SNAPSHOT_GUARD_CONFLICT)
                 snapshot["speech_plan_revision_id"] = revision_id
                 def carrier(current: Session) -> GenerationSpeechPreparation:
                     nonlocal speech_preparation
@@ -1569,28 +1702,56 @@ class GenerationService(GenerationHistoryReader):
                         if retained and not has_selected_voice_override(snapshot):
                             carried_cast = candidate
 
-                if operation != "rvc" and not allow_without_speaker_plan:
-                    # Before the freeze, so a refused start does no heavy work.
+                if operation != "rvc" and allow_without_speaker_plan:
+                    # Remember, for the start that creates the run, which
+                    # lineage plan this revision was acknowledged without.
                     from .generation_performance_snapshot import performance_runtime_settings
-                    from .performance_plans import refuse_missing_speaker_plan
+                    from .performance_plans import missing_speaker_plan
 
-                    refuse_missing_speaker_plan(
+                    waiver = missing_speaker_plan(
                         session, revision_id, performance_runtime_settings(snapshot)
                     )
+                    prepared["speaker_plan_waiver"] = (
+                        waiver["plan_id"] if waiver is not None else None
+                    )
+                # One parse per block for the whole start: the freeze and the
+                # identity pass share the records.
+                parsed_markup: ParsedMarkupMemo = {}
+                # A start of some blocks takes the boundaries the session's
+                # latest run found for the blocks it keeps, when their markup
+                # and characters are unchanged. One run is looked at, never a
+                # search back through the history; without a key map there,
+                # every block is parsed.
+                known_boundaries = (
+                    latest_run_boundaries(session, session_id)
+                    if requested_segment_ids
+                    else None
+                )
                 freeze_speech_snapshot(
                     session,
                     revision_id,
                     snapshot,
                     explicit=bool(speech_plan_revision_id),
+                    allow_without_speaker_plan=(
+                        allow_without_speaker_plan or operation == "rvc"
+                    ),
                     segment_ids=requested_segment_ids or None,
                     cast_segment_ids=(requested_segment_ids or None) if retain_speech_inputs else None,
                     _missing_audible_selection=(missing_audible_selection if retain_speech_inputs else None),
                     _carried_cast_snapshot=carried_cast,
                     _missing_narrator_selection=(missing_narrator_selection if retain_speech_inputs else None),
+                    _parsed_markup=parsed_markup,
+                    _known_boundaries=known_boundaries,
+                    _plan_signature=shared_plan_signature,
                 )
+                # The job compares the identities of the blocks it renders (a
+                # resume of it requests the same blocks), and no other reader
+                # of a stored run indexes a block the run did not render.
                 snapshot["generation_audio_identities"] = plan_audio_identities(
                     session, revision_id, snapshot,
+                    segment_ids=requested_segment_ids or None,
                     _pending_proof=speech_preparation.pending_proof if speech_preparation is not None else None,
+                    _parsed_markup=parsed_markup,
                 )
                 prepared["frozen_snapshot"] = snapshot
                 if speech_preparation is not None:
@@ -1656,9 +1817,7 @@ class GenerationService(GenerationHistoryReader):
         )
         try:
             with self.database.immediate_session() as session:
-                result = self.start_in_session(session, session_id, prepared=prepared)
-            copy_preserved_takes_after_start(self.database, prepared, result)
-            return result
+                return self.start_in_session(session, session_id, prepared=prepared)
         finally:
             self.cleanup_prepared_start(prepared)
 
@@ -1888,17 +2047,10 @@ class GenerationService(GenerationHistoryReader):
             plan_revision_id = bound_revision_id
         if requested_segment_ids:
             unique_requested_ids = set(requested_segment_ids)
-            requested_rows = list(
-                session.execute(
-                    select(
-                        GenerationSegment.id,
-                        GenerationSegment.plan_revision_id,
-                    ).where(GenerationSegment.id.in_(requested_segment_ids))
-                ).all()
-            )
-            requested_revisions = {value for _id, value in requested_rows}
+            listed = plan_blocks.listing_revisions(session, requested_segment_ids)
+            requested_revisions = set(listed.values())
             if (
-                len(requested_rows) != len(unique_requested_ids)
+                len(listed) != len(unique_requested_ids)
                 or len(requested_revisions) != 1
             ):
                 raise ValueError(
@@ -2036,25 +2188,7 @@ class GenerationService(GenerationHistoryReader):
         )
         if settings_source_mode in {"run", "matching_run", "legacy_run"}:
             snapshot = deepcopy(prepared.get("settings_source_snapshot") or {})
-            for key in (
-                "selected_segment_override",
-                "speech_plan_revision_id",
-                "speech_plan_frozen",
-                "speech_plan_signature",
-                "speech_boundaries",
-                "generation_audio_identities",
-                "generation_selection_guards",
-                "generation_request_segment_ids",
-                "generation_selection_hash",
-                "generation_selection_mode",
-                "selection_hash",
-                "selection_mode",
-                "selection_settings_hash",
-                "expected_selection_hash",
-                "interrupted_generation_run_id",
-                "stale_only",
-                "missing_only",
-            ):
+            for key in RUN_REQUEST_KEYS:
                 snapshot.pop(key, None)
             snapshot = _merge(snapshot, run_override)
         elif source_run is not None and settings_source_mode != "current":
@@ -2099,6 +2233,12 @@ class GenerationService(GenerationHistoryReader):
                 or stable_hash(snapshot) != prepared["snapshot_input_hash"]
                 or snapshot_guard(session, session_id, plan_revision_id) != prepared["snapshot_guard"]):
             raise RevisionConflict(SNAPSHOT_GUARD_CONFLICT)
+        if prepared.get("speaker_plan_waiver"):
+            # Only a start that creates a run stores the choice: a preview or a
+            # refused start never reaches this.
+            from .performance_plans import waive_speaker_plan
+
+            waive_speaker_plan(session, plan_revision_id, prepared["speaker_plan_waiver"])
         if prepared.get("selection_state") is not None:
             # Lightweight write-stage guard: recheck captured row/take/run
             # state and fresh resolved settings without recompiling per-row
@@ -2193,9 +2333,18 @@ class GenerationService(GenerationHistoryReader):
         )
         session.add(run)
         session.flush()
-        # A missing-only or stale-only run's copies of its preserved takes are
-        # made after this transaction commits (``copy_preserved_takes``), never
-        # here, so they do not lengthen this writer hold.
+        preserved_items = dict(prepared.get("reusable_take_ids") or {})
+        preserved_items.update(dict(prepared.get("preserved_take_ids") or {}))
+        if preserved_items:
+            _list_preserved_takes(
+                session,
+                run_id=run.id,
+                plan_revision_id=plan_revision_id,
+                preserved_items=preserved_items,
+                row_state=prepared.get("selection_state"),
+                missing_only=bool(prepared.get("missing_only")),
+                judged=prepared.get("reusable_take_identities") or {},
+            )
         job_payload = {
             "generation_run_id": run.id,
             "speech_plan_revision_id": plan_revision_id,
@@ -2612,6 +2761,59 @@ class GenerationService(GenerationHistoryReader):
             run.updated_at = utcnow()
         return {"id": run.id, "job_id": job_id, "status": run.status}
 
+    @staticmethod
+    def _takes_later_revisions_list(session: Session, takes: list[AudioTake]) -> set[str]:
+        """The usable takes on blocks that a revision newer than their run's lists."""
+
+        usable = [
+            take
+            for take in takes
+            if take.status in ("completed", "stale") and take.artifact_id
+        ]
+        if not usable:
+            return set()
+        run_numbers = dict(
+            session.execute(
+                select(GenerationRun.id, GenerationPlanRevision.revision_number)
+                .join(
+                    GenerationPlanRevision,
+                    GenerationPlanRevision.id == GenerationRun.plan_revision_id,
+                )
+                .where(
+                    GenerationRun.id.in_({take.generation_run_id for take in usable})
+                )
+            )
+            .tuples()
+            .all()
+        )
+        newest = plan_blocks.newest_listing_numbers(
+            session, {take.generation_segment_id for take in usable}
+        )
+        return {
+            take.id
+            for take in usable
+            if take.generation_run_id in run_numbers
+            and newest.get(take.generation_segment_id, -1)
+            > run_numbers[take.generation_run_id]
+        }
+
+    @staticmethod
+    def _takes_other_runs_list(session: Session, run_ids: list[str]) -> set[str]:
+        """The takes these runs produced that a run outside them lists."""
+
+        if not run_ids:
+            return set()
+        return set(
+            session.scalars(
+                select(generation_run_takes_table.c.take_id)
+                .join(AudioTake, AudioTake.id == generation_run_takes_table.c.take_id)
+                .where(
+                    AudioTake.generation_run_id.in_(run_ids),
+                    generation_run_takes_table.c.run_id.not_in(run_ids),
+                )
+            )
+        )
+
     def delete_run(self, run_id: str) -> dict[str, Any]:
         paths_to_remove: list[Path] = []
         with self.database.immediate_session() as session:
@@ -2671,6 +2873,20 @@ class GenerationService(GenerationHistoryReader):
                     select(AudioTake).where(AudioTake.generation_run_id.in_(run_ids))
                 ).all()
             )
+            # A revision made after a run lists the blocks it leaves alone,
+            # takes and all, so such a take is now that plan's audio too. And a
+            # run that keeps a block's audio lists the take that made it, so a
+            # take another run lists is that run's audio. Either way it stays,
+            # without a run, as the copy a derived revision used to get.
+            carried = self._takes_later_revisions_list(session, takes)
+            carried |= self._takes_other_runs_list(session, run_ids)
+            for take in takes:
+                if take.id in carried:
+                    take.generation_run_id = None
+            carried_artifact_ids = {
+                take.artifact_id for take in takes if take.id in carried
+            }
+            takes = [take for take in takes if take.id not in carried]
             assemblies = list(
                 session.scalars(
                     select(OutputAssembly).where(
@@ -2683,6 +2899,7 @@ class GenerationService(GenerationHistoryReader):
             artifact_ids.update(
                 item.artifact_id for item in assemblies if item.artifact_id
             )
+            artifact_ids.difference_update(carried_artifact_ids)
             # Repair versions clone takes and share their audio artifacts. A
             # later independent run may still use one of those same files.
             if artifact_ids:
@@ -2888,7 +3105,8 @@ class GenerationService(GenerationHistoryReader):
             raise ValueError("Create generation segments before assembling audio.")
         from .speech_boundaries import freeze_current_boundaries, resolve_run_boundaries
         if run:
-            # The run's boundary facts with the current pause settings.
+            # The run's boundary facts with the current pause settings. A block
+            # a run started before 0.16 did not freeze is read from its markup.
             snapshot["speech_boundaries"] = resolve_run_boundaries(
                 session, plan_revision_id, run.settings_snapshot_json or {},
                 snapshot.get("audio") or {}, run_id=run.id,
@@ -2978,398 +3196,107 @@ class ResourceClaimService:
         )
 
 
-_CLONE_CHUNK = 500
-
-_LOGGER = logging.getLogger(__name__)
+_ARTIFACT_READ_CHUNK = 500
 
 
-def copy_preserved_takes(
-    database: Database,
-    run_id: str,
-    preserved_items: Mapping[str, str] | None,
-    *,
-    prove: Callable[[Session], Any] | None = None,
-    snapshot: Mapping[str, Any] | None = None,
-) -> int:
-    """Give a missing-only or stale-only run its copies of the takes it preserves.
-
-    The run is committed first; this runs after that commit, in short write
-    transactions of at most ``_CLONE_CHUNK`` segments each, so the copies never
-    lengthen the start's own writer hold. ``preserved_items`` maps each
-    preserved segment to its take, as ``prepare_start`` selected it. ``None``
-    derives the same map from the run's stored snapshot (see
-    ``_derive_preserved_items``): that is how the ``generation.run`` job
-    completes copies that a crash or a failure after the commit left unmade.
-    ``snapshot`` is the run's decoded snapshot when the caller already holds it;
-    otherwise the keys needed are extracted in SQL.
-
-    Copying is idempotent: each write transaction first reads the takes the run
-    already owns in its chunk and skips those segments, so whoever copies first
-    (the start, the job, a resumed job or a second worker) makes each copy once.
-    Each copy keeps today's columns and checks: the source is still a completed
-    take of its segment with a live artifact, the segment is completed, and a
-    stale-only source is still reusable against the run's stored identity. A
-    segment that fails a check is not copied. The copy is active only when its
-    source still is, so a take selected after the commit stays selected, as it
-    would have had the copy come first. ``prove`` (the job's lease proof) runs
-    at the start of each write transaction. Returns the number of copies made.
-    """
-    with database.session() as session:
-        context = _preserved_copy_context(
-            session, run_id, snapshot, derive=preserved_items is None
-        )
-        if context is None:
-            return 0
-        plan_revision_id, missing_only, identities, request_ids, guards = context
-        items = (
-            _derive_preserved_items(session, run_id, plan_revision_id, request_ids, guards)
-            if preserved_items is None
-            else {str(segment_id): str(take_id) for segment_id, take_id in preserved_items.items()}
-        )
-        owned = _run_owned_segments(session, run_id, list(items))
-        pending = [(segment_id, take_id) for segment_id, take_id in items.items()
-                   if segment_id not in owned]
-        # Read outside the writer which chunks could copy anything, so a chunk
-        # with nothing to copy (copies already made, or every source gone)
-        # opens no write transaction. The writer checks again.
-        chunks: list[list[tuple[str, str]]] = []
-        skipped = 0
-        for offset in range(0, len(pending), _CLONE_CHUNK):
-            chunk = pending[offset : offset + _CLONE_CHUNK]
-            copies, _active, chunk_skipped = _copyable_preserved_takes(
-                session, run_id, plan_revision_id, chunk, missing_only, identities
-            )
-            if copies:
-                chunks.append(chunk)
-            else:
-                skipped += chunk_skipped
-    copied = 0
-    for chunk in chunks:
-        with database.immediate_session() as session:
-            if prove is not None:
-                prove(session)
-            copies, active_sources, chunk_skipped = _copyable_preserved_takes(
-                session, run_id, plan_revision_id, chunk, missing_only, identities
-            )
-            skipped += chunk_skipped
-            if not copies:
-                continue
-            if active_sources:
-                session.execute(
-                    update(AudioTake)
-                    .where(AudioTake.id.in_(active_sources))
-                    .values(is_active=False)
-                )
-            # A Core executemany: the ORM's bulk path costs more per row than
-            # SQLite does, and no ORM object stands for a copy.
-            session.execute(insert(cast(Table, AudioTake.__table__)), copies)
-            copied += len(copies)
-    if skipped:
-        # The run finalizes as partial without these; say why.
-        _LOGGER.warning(
-            "Generation run %s left %d preserved segments uncopied: their take "
-            "failed, lost its audio or is no longer reusable since the start.",
-            run_id,
-            skipped,
-        )
-    return copied
-
-
-def copy_preserved_takes_after_start(
-    database: Database, prepared: Mapping[str, Any], result: Mapping[str, Any] | None,
-) -> None:
-    """Copy a just-committed start's preserved takes; a failure is left to its job.
-
-    The ``generation.run`` job completes any copy still missing before it
-    generates, so an error here is logged and never fails the committed start.
-    """
-    preserved_items = dict(prepared.get("reusable_take_ids") or {})
-    preserved_items.update(dict(prepared.get("preserved_take_ids") or {}))
-    run_id = str((result or {}).get("id") or "")
-    if not preserved_items or not run_id:
-        return
-    try:
-        copy_preserved_takes(database, run_id, preserved_items)
-    except Exception:  # The start is committed; any copy error is the job's to retry.
-        _LOGGER.exception(
-            "Copying %d preserved takes after the start of generation run %s failed; "
-            "its generation job copies them.",
-            len(preserved_items),
-            run_id,
-        )
-
-
-def _preserved_copy_context(
-    session: Session, run_id: str, snapshot: Mapping[str, Any] | None, *, derive: bool,
-) -> tuple[str, bool, Mapping[str, Any], list[str], Mapping[str, Any]] | None:
-    """The run's revision and the snapshot keys a copy needs, or ``None``.
-
-    Only a run whose snapshot is missing-only or stale-only preserves takes.
-    Without ``snapshot`` the keys are extracted in SQL, so the stored snapshot
-    (megabytes on a long book) is never fetched or decoded whole.
-
-    A missing-only or stale-only start is always a ``generate`` with no source
-    run. A regenerate of selected segments merges its source run's snapshot,
-    flags included, so a run with a source run or another operation never
-    preserves, whatever its snapshot says.
-    """
-    run = session.execute(
-        select(
-            GenerationRun.plan_revision_id,
-            GenerationRun.operation,
-            GenerationRun.source_generation_run_id,
-        ).where(GenerationRun.id == run_id)
-    ).one_or_none()
-    if (run is None or run.plan_revision_id is None or run.operation != "generate"
-            or run.source_generation_run_id is not None):
-        return None
-    plan_revision_id = run.plan_revision_id
-    extracted: dict[str, Any]
-    if snapshot is None:
-        column = GenerationRun.settings_snapshot_json
-        # JSON ``true`` extracts as SQL 1, so read the flags as booleans.
-        flags = session.execute(
-            select(
-                column["missing_only"].as_boolean(), column["stale_only"].as_boolean()
-            ).where(GenerationRun.id == run_id)
-        ).one()
-        missing_only, stale_only = flags[0] is True, flags[1] is True
-        if not missing_only and not stale_only:
-            return None
-        keys = (
-            ([] if missing_only else ["generation_audio_identities"])
-            + (["generation_request_segment_ids", "generation_selection_guards"] if derive else [])
-        )
-        extracted = {}
-        if keys:
-            row = session.execute(
-                select(*(column[key] for key in keys)).where(GenerationRun.id == run_id)
-            ).one()
-            extracted = dict(zip(keys, row, strict=True))
-    else:
-        missing_only = snapshot.get("missing_only") is True
-        if not missing_only and snapshot.get("stale_only") is not True:
-            return None
-        extracted = dict(snapshot)
-    identities = extracted.get("generation_audio_identities")
-    request_ids = extracted.get("generation_request_segment_ids")
-    guards = extracted.get("generation_selection_guards")
-    return (
-        str(plan_revision_id),
-        missing_only,
-        identities if isinstance(identities, Mapping) else {},
-        [str(item) for item in request_ids] if isinstance(request_ids, list) else [],
-        guards if isinstance(guards, Mapping) else {},
-    )
-
-
-def _run_owned_segments(session: Session, run_id: str, segment_ids: list[str]) -> set[str]:
-    owned: set[str] = set()
-    for offset in range(0, len(segment_ids), _CLONE_CHUNK):
-        owned.update(session.scalars(
-            select(AudioTake.generation_segment_id).where(
-                AudioTake.generation_run_id == run_id,
-                AudioTake.generation_segment_id.in_(segment_ids[offset : offset + _CLONE_CHUNK]),
-            )
-        ))
-    return owned
-
-
-def _derive_preserved_items(
+def _list_preserved_takes(
     session: Session,
+    *,
     run_id: str,
     plan_revision_id: str,
-    request_ids: list[str],
-    guards: Mapping[str, Any],
-) -> dict[str, str]:
-    """Rebuild the preserved map ``prepare_start`` held from the run's snapshot.
+    preserved_items: dict[str, str],
+    row_state: dict[str, Any] | None,
+    missing_only: bool,
+    judged: dict[str, str],
+) -> None:
+    """List each preserved take as this run's audio, in one bulk insert.
 
-    The run preserved every non-removed segment it does not generate
-    (``generation_request_segment_ids``), each with the take that the start's
-    ``generation_selection_guards`` names by artifact and revision; only the
-    segments it does not own a take on yet are mapped. Selecting a take since
-    then bumps the revision of every take on its segment, so a take matches on
-    the guard's artifact, live and completed. Among several (a take and its
-    earlier copies share one artifact), the one whose revision still equals the
-    guard's comes first, then the ``_resolve_takes`` candidate (the newest active
-    completed take with a live artifact), then the newest.
+    A stale-only or missing-only start renders a few blocks and keeps the audio
+    of the rest. It used to write a copy of every kept take into the new run, a
+    take row per kept block with the block's selection moved onto it: 5,000 rows
+    on a fully rendered book, seen by every revision that lists the blocks. The
+    run lists the takes instead, one row per kept block naming the take it
+    keeps, so a kept block's takes stop growing with every such start and the
+    selected take stays the one it was (plan 17.1, 17.2 rule 2). No take is
+    inserted, activated or deactivated.
 
-    Only the guard's audio is ever copied. A guard keeps the last active take it
-    saw, which on a segment with several active takes can be a failed or deleted
-    one; such a segment, like one whose preserved audio was deleted since the
-    start (``delete_run`` removes takes and artifacts outright and reactivates an
-    older take), is left uncopied and counted in a warning, as the prepared map
-    would leave a source it can no longer copy. Takes this run owns are never
-    sources, and neither is a take created after the run: the job derives on
-    every attempt, so a resume days later must not copy (and deactivate) a take
-    a later run made.
+    One read of the revision's active takes, made here after everything earlier in
+    the write transaction (interrupting a run, publishing the speech preparation,
+    inheriting edit-copy audio), gives the fresh values the checks use: each
+    take's segment, status, activity and artifact, and its segment's status.
+    ``row_state``, captured before the start and rechecked by the caller at the
+    start of this writer, supplies which take was active per segment and each
+    artifact's state; stale-only also reads the artifacts' identity metadata
+    here. The same conflict checks as the per-take copy this replaced fail the
+    start when any of them no longer holds.
+
+    The stale-only start judges the keeps nowhere else: ``judged`` holds, per
+    kept block, the fingerprint of the identity the selection found on that
+    take when it decided to keep it. A take whose stored identity is not that
+    one any more has changed, and the start is refused.
     """
-    from .generation_selection import _resolve_takes
-
-    started = session.scalar(select(GenerationRun.created_at).where(GenerationRun.id == run_id))
-    if started is None:
-        return {}
-    requested = set(request_ids)
-    wanted: dict[str, Mapping[str, Any]] = {}
-    for segment_id in session.scalars(
-        select(GenerationSegment.id).where(
-            GenerationSegment.plan_revision_id == plan_revision_id,
-            GenerationSegment.removed.is_(False),
-        ).order_by(GenerationSegment.ordinal)
-    ):
-        if segment_id not in requested:
-            guard = guards.get(segment_id)
-            wanted[segment_id] = guard if isinstance(guard, Mapping) else {}
-    # A segment the run already owns a take on needs no source: a resumed run
-    # whose copies exist reads no take here.
-    owned = _run_owned_segments(session, run_id, list(wanted))
-    segment_ids = [segment_id for segment_id in wanted if segment_id not in owned]
-    matches: dict[str, list[dict[str, Any]]] = {}
-    actives: dict[str, list[dict[str, Any]]] = {}
-    artifacts: dict[str, dict[str, Any]] = {}
-    for offset in range(0, len(segment_ids), _CLONE_CHUNK):
+    if row_state is None:
+        raise RevisionConflict("A preserved take changed while generation was being prepared.")
+    conflict = (
+        "A preserved take changed while missing-only generation was being prepared."
+        if missing_only
+        else "A reusable take changed while stale-only generation was being prepared."
+    )
+    artifacts = row_state["artifacts"]
+    wanted = set(preserved_items.values())
+    # One read of the revision's active takes; a preserved take is always one.
+    sources: dict[str, Any] = {
+        row.id: row
         for row in session.execute(
             select(
                 AudioTake.id,
                 AudioTake.generation_segment_id,
                 AudioTake.artifact_id,
-                AudioTake.revision,
+                AudioTake.status,
                 AudioTake.is_active,
-                AudioTake.created_at,
-                AudioTake.generation_run_id,
-                Artifact.state,
+                GenerationSegment.status.label("segment_status"),
             )
-            .join(Artifact, Artifact.id == AudioTake.artifact_id)
-            .where(
-                AudioTake.generation_segment_id.in_(segment_ids[offset : offset + _CLONE_CHUNK]),
-                AudioTake.status == "completed",
-                AudioTake.created_at <= started,
-            )
-        ):
-            take = {
-                "id": row.id,
-                "status": "completed",
-                "revision": row.revision,
-                "artifact_id": row.artifact_id,
-                "created_at": str(row.created_at),
-            }
-            artifacts[row.artifact_id] = {"state": row.state}
-            if row.is_active:
-                actives.setdefault(row.generation_segment_id, []).append(take)
-            guard_artifact = wanted[row.generation_segment_id].get("artifact_id")
-            if (row.generation_run_id != run_id and row.state != "deleted"
-                    and guard_artifact and row.artifact_id == guard_artifact):
-                matches.setdefault(row.generation_segment_id, []).append(take)
-    _latest, candidates, _recorded = _resolve_takes({
-        "segments": dict.fromkeys(segment_ids),
-        "actives": actives,
-        "artifacts": artifacts,
-    })
-    derived: dict[str, str] = {}
-    for segment_id in segment_ids:
-        takes = matches.get(segment_id)
-        if not takes:
-            continue
-        revision = wanted[segment_id].get("revision")
-        candidate = candidates.get(segment_id)
-        candidate_id = candidate["id"] if candidate is not None else None
-        best = max(takes, key=lambda take: (
-            take["revision"] == revision,
-            take["id"] == candidate_id,
-            take["created_at"],
-            take["id"],
-        ))
-        derived[segment_id] = best["id"]
-    unmatched = len(segment_ids) - len(derived)
-    if unmatched:
-        _LOGGER.warning(
-            "Generation run %s left %d preserved segments uncopied: the audio its "
-            "start preserved there is gone or no longer identifiable.",
-            run_id,
-            unmatched,
-        )
-    return derived
-
-
-def _copyable_preserved_takes(
-    session: Session,
-    run_id: str,
-    plan_revision_id: str,
-    chunk: list[tuple[str, str]],
-    missing_only: bool,
-    identities: Mapping[str, Any],
-) -> tuple[list[dict[str, Any]], list[str], int]:
-    """The copies one chunk still needs, the active sources they replace, and
-    how many of its segments the run does not own and cannot copy.
-
-    Two reads: the segments the run already owns a take on, and the chunk's
-    sources with their segments and artifacts.
-    """
-    from .generation_audio_identity import stored_take_reuse_reason
-
-    owned = _run_owned_segments(session, run_id, [segment_id for segment_id, _ in chunk])
-    columns: list[Any] = [
-        AudioTake.id,
-        AudioTake.generation_segment_id,
-        AudioTake.artifact_id,
-        AudioTake.kind,
-        AudioTake.status,
-        AudioTake.is_active,
-        AudioTake.settings_hash,
-        AudioTake.duration_ms,
-        GenerationSegment.status.label("segment_status"),
-        GenerationSegment.plan_revision_id,
-        Artifact.state.label("artifact_state"),
-    ]
-    if not missing_only:
-        columns.append(Artifact.metadata_json.label("artifact_metadata"))
-    sources = {
-        row.id: row
-        for row in session.execute(
-            select(*columns)
             .join(GenerationSegment, GenerationSegment.id == AudioTake.generation_segment_id)
-            .join(Artifact, Artifact.id == AudioTake.artifact_id)
-            .where(AudioTake.id.in_([take_id for _, take_id in chunk]))
+            .where(
+                GenerationSegment.plan_revision_id == plan_revision_id,
+                AudioTake.is_active.is_(True),
+            )
         )
+        if row.id in wanted
     }
-    now = utcnow()
-    copies: list[dict[str, Any]] = []
-    active_sources: list[str] = []
-    skipped = 0
-    for segment_id, take_id in chunk:
-        if segment_id in owned:
-            continue
+    metadata: dict[str, Any] = {}
+    if not missing_only:
+        artifact_ids = sorted({row.artifact_id for row in sources.values() if row.artifact_id})
+        for offset in range(0, len(artifact_ids), _ARTIFACT_READ_CHUNK):
+            chunk = artifact_ids[offset : offset + _ARTIFACT_READ_CHUNK]
+            for artifact_id, value in session.execute(
+                select(Artifact.id, Artifact.metadata_json).where(Artifact.id.in_(chunk))
+            ):
+                metadata[artifact_id] = value
+    from .generation_selection import stored_identity_fingerprint
+
+    listed: list[dict[str, Any]] = []
+    for segment_id, take_id in preserved_items.items():
         source = sources.get(take_id)
-        if (source is None
-                or source.generation_segment_id != segment_id
-                or source.plan_revision_id != plan_revision_id
+        active = next(
+            (take for take in row_state["actives"].get(segment_id, ()) if take["id"] == take_id),
+            None,
+        )
+        artifact = artifacts.get(source.artifact_id) if source is not None and source.artifact_id else None
+        if (source is None or active is None or artifact is None
                 or source.segment_status != "completed"
-                or source.status != "completed"
-                or source.artifact_state == "deleted"):
-            skipped += 1
-            continue
-        if not missing_only:
-            identity = identities.get(segment_id)
-            if not isinstance(identity, Mapping) or stored_take_reuse_reason(
-                source.segment_status, source.status, source.artifact_state,
-                source.artifact_metadata, dict(identity),
-            ) != "reusable":
-                skipped += 1
-                continue
-        if source.is_active:
-            active_sources.append(take_id)
-        copies.append({
-            "id": new_id(),
-            "generation_segment_id": segment_id,
-            "generation_run_id": run_id,
-            "artifact_id": source.artifact_id,
-            "parent_take_id": take_id,
-            "kind": source.kind,
-            "status": "completed",
-            "settings_hash": source.settings_hash,
-            "duration_ms": source.duration_ms,
-            "is_active": bool(source.is_active),
-            "revision": 1,
-            "created_at": now,
-        })
-    return copies, active_sources, skipped
+                or source.generation_segment_id != segment_id
+                or source.status != "completed" or not source.is_active
+                or source.artifact_id != active["artifact_id"]
+                or artifact["state"] == "deleted"):
+            raise RevisionConflict(conflict)
+        if not missing_only and (
+            segment_id not in judged
+            or judged[segment_id]
+            != stored_identity_fingerprint(metadata.get(source.artifact_id))
+        ):
+            raise RevisionConflict(conflict)
+        listed.append({"run_id": run_id, "block_id": segment_id, "take_id": take_id})
+    # A Core executemany: the ORM's bulk path costs more per row than SQLite does,
+    # and no ORM object stands for a list row.
+    session.execute(insert(generation_run_takes_table), listed)
