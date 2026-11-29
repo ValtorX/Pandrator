@@ -388,7 +388,7 @@ audiobook chapter markers.
 | `audiobook_chunking` | `model` | Use the captured TTS model's narration budget, or select `manual` for a custom limit. |
 | `max_sentence_length` | `200` | Custom limit in manual mode; ignored by model mode. Previously saved explicit lengths remain manual until changed. |
 | `enable_sentence_appending` | `true` | Appends short neighboring sentences when the combined segment remains within the length policy. |
-| `enable_nemo_normalization` | `true` | Applies deterministic written-to-spoken normalization only when the selected source language is supported. `auto` no longer silently means English. |
+| `enable_nemo_normalization` | `true` | Applies deterministic written-to-spoken normalization only when the selected source language is supported. `auto` no longer silently means English. NeMo is not installed on Windows, where this step is skipped. |
 | `normalize_all_caps` | `true` | Normalizes likely all-caps words while protecting common acronyms, Roman numerals, and chapter structure. |
 | `remove_diacritics` | `false` | Transliterate/remove diacritics only when explicitly requested; this can damage names and meaning. |
 | `remove_quotation_marks` | `false` | Strips quotation marks only when explicitly requested. |
@@ -396,6 +396,23 @@ audiobook chapter markers.
 Choose a concrete session source language when you know it. With `auto`,
 language-independent sentence segmentation still runs, while language-specific
 NeMo normalization is skipped rather than guessed as English.
+
+On a long book nearly all of the preparation time is NeMo normalization and
+sentence segmentation. Pandrator keeps both answers for each piece of text in
+`cache/text-pipeline.sqlite3` in the data folder, shared by every project and
+keyed by the text, the language, the options and the exact library and model
+versions. A book prepared again therefore costs only what changed in it: a
+13,000-block book took about 24 minutes the first time, 4 seconds when
+prepared again unchanged, and 18 seconds after a hundredth of its paragraphs
+changed. The result is the same text either way. The file is disposable:
+deleting it while Pandrator is stopped costs only time, and the oldest entries
+go when it passes about 450 MB. When at least 64 pieces of a text are not in
+the cache, NeMo normalizes them in up to four worker processes, each with its
+own copy of the grammars (about 300 MB of memory); the workers end with the
+preparation. On Windows, which has no NeMo, nothing is started. If NeMo or the sentence segmenter fails to load, the text is
+prepared without normalization or with rule-based sentence splitting, a
+warning is logged, and a preparation a minute or more later tries the model
+again.
 
 Model-aware targets are application policies with headroom, not claims of an
 acoustic optimum. Qwen and VoxCPM2 target 1,800 characters; OpenAI and native
@@ -420,10 +437,20 @@ settings apply to narration too:
 | `speech_block_max_internal_gap_ms` | `1800` ms | Maximum silence allowed inside one synthesis block. |
 | `sentence_silence_ms` | `250` ms | Default assembly pause after an ordinary sentence. |
 | `paragraph_silence_ms` | `700` ms | Default assembly pause after a paragraph. |
+| `chapter_silence_ms` | `3000` ms | Assembly pause before a chapter heading; the longer of this and the regular pause applies. |
+| `chapter_title_silence_ms` | `1750` ms | Assembly pause after a spoken chapter title; the longer of this and the regular pause applies. |
+| `scene_silence_ms` | `2000` ms | Assembly pause before a scene's first line (after a block marked as ending a scene); the longer of this and the regular pause applies. |
+| `scene_heading_silence_ms` | `1000` ms | Assembly pause after a scene heading line (a block marked as a heading); the longer of this and the regular pause applies. |
+
+Segmentation marks no scene breaks or heading lines today: a block ends a scene when its
+speech markup says `boundary_after="scene"` (speech structure analysis, annotated text or an
+assistant's speaker-plan markup), and it is a heading when its node kind is `heading` (set
+through the segment update API). Until then the two scene settings change nothing on a book
+without those marks.
 
 Narration segments and TTS blocks are related but not interchangeable. Editing
-or resegmenting the generation plan can stale existing takes because their
-text/boundaries no longer match.
+or resegmenting the generation plan stales only the takes of blocks whose text
+or boundaries changed; unchanged blocks keep their takes.
 
 ## UI, API, and MCP behavior
 

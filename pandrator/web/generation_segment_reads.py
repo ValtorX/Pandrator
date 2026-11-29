@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from copy import deepcopy
 from typing import Any
 
 from sqlalchemy import func, select
@@ -15,6 +14,7 @@ from sqlalchemy.sql.elements import ColumnElement, TextClause
 from .access.contracts import ProjectAction
 from .access.current_session_policy import require_current_session_access
 from .database import Database
+from .frozen_scope import frozen_block_scope, settings_beyond_scope
 from .generation_run_selection import resolve_generation_run_take_ids
 from .models import (
     Artifact,
@@ -26,70 +26,6 @@ from .models import (
     SessionRecord,
 )
 from .workspace_settings import WorkspaceSettingsService
-
-
-def _unresolved_legacy_speaker(error: ValueError) -> bool:
-    message = str(error).lower()
-    return "unresolved speaker" in message or "ambiguous speaker" in message
-
-
-def _freeze_legacy_boundaries(
-    session,
-    revision_id: str,
-    snapshot: dict[str, Any],
-    segments: list[GenerationSegment],
-) -> None:
-    """Freeze available legacy rows without consulting current cast controls.
-
-    Rows whose historical markup refers to a speaker absent from the run's
-    snapshot remain unprojected, so ``assembly_pause`` returns their stored
-    pause. Other rows still use their frozen audio settings and annotations.
-    """
-    from .speech_boundaries import freeze_boundaries
-
-    try:
-        freeze_boundaries(session, revision_id, snapshot, segments=segments)
-        return
-    except ValueError as exc:
-        if not _unresolved_legacy_speaker(exc):
-            raise
-
-    unresolved_ids: set[str] = set()
-
-    def locate_unresolved(rows: list[GenerationSegment]) -> None:
-        # freeze_boundaries writes only the top-level speech_boundaries key;
-        # a shallow copy keeps probes bounded even for annotation-rich runs.
-        probe = dict(snapshot)
-        try:
-            freeze_boundaries(session, revision_id, probe, segments=rows)
-        except ValueError as exc:
-            if not _unresolved_legacy_speaker(exc):
-                raise
-            if len(rows) == 1:
-                unresolved_ids.add(rows[0].id)
-                return
-            midpoint = len(rows) // 2
-            locate_unresolved(rows[:midpoint])
-            locate_unresolved(rows[midpoint:])
-
-    locate_unresolved(segments)
-    frozen_boundaries: dict[str, Any] = {}
-    safe_chunk: list[GenerationSegment] = []
-
-    def freeze_chunk() -> None:
-        if not safe_chunk:
-            return
-        freeze_boundaries(session, revision_id, snapshot, segments=safe_chunk)
-        frozen_boundaries.update(snapshot.pop("speech_boundaries", {}))
-        safe_chunk.clear()
-
-    for segment in segments:
-        if segment.id in unresolved_ids:
-            freeze_chunk()
-        else:
-            safe_chunk.append(segment)
-    freeze_chunk()
-    snapshot["speech_boundaries"] = frozen_boundaries
 
 
 def _take_payload(
@@ -395,98 +331,63 @@ class GenerationSegmentReader:
                 if session_record.workflow_kind != "audiobook":
                     assembly_pauses = {row.id: 0 for row in rows}
                 elif rows:
-                    if selected_run is not None:
-                        boundary_snapshot = deepcopy(dict(run_settings_snapshot))
-                    else:
-                        boundary_snapshot = {
-                            "audio": deepcopy(audio_snapshot.get("audio") or {})
-                        }
-                    if "speech_boundaries" not in boundary_snapshot:
-                        if selected_run is not None:
-                            performance_snapshot = boundary_snapshot.get(
-                                "performance_snapshot"
+                    boundary_rows = [row for row in rows if not row.removed]
+                    if boundary_rows:
+                        next_ordinals = [
+                            select(func.min(GenerationSegment.ordinal))
+                            .where(
+                                GenerationSegment.plan_revision_id == plan_revision_id,
+                                GenerationSegment.removed.is_(False),
+                                GenerationSegment.ordinal > row.ordinal,
                             )
-                            if not isinstance(performance_snapshot, Mapping):
-                                performance_snapshot = {}
-                            else:
-                                performance_snapshot = dict(performance_snapshot)
-                            if not isinstance(
-                                performance_snapshot.get("character_dictionary"), list
-                            ):
-                                # The parser expects a catalogue list; an empty
-                                # list prevents fallback to mutable current cast data.
-                                performance_snapshot["character_dictionary"] = []
-                            boundary_snapshot["performance_snapshot"] = (
-                                performance_snapshot
-                            )
-                        boundary_rows = [row for row in rows if not row.removed]
-                        if boundary_rows:
-                            next_ordinals = [
-                                select(func.min(GenerationSegment.ordinal))
+                            .scalar_subquery()
+                            for row in boundary_rows
+                        ]
+                        successors = list(
+                            session.scalars(
+                                select(GenerationSegment)
                                 .where(
                                     GenerationSegment.plan_revision_id == plan_revision_id,
                                     GenerationSegment.removed.is_(False),
-                                    GenerationSegment.ordinal > row.ordinal,
+                                    GenerationSegment.ordinal.in_(next_ordinals),
                                 )
-                                .scalar_subquery()
-                                for row in boundary_rows
-                            ]
-                            successors = list(
-                                session.scalars(
-                                    select(GenerationSegment)
-                                    .where(
-                                        GenerationSegment.plan_revision_id == plan_revision_id,
-                                        GenerationSegment.removed.is_(False),
-                                        GenerationSegment.ordinal.in_(next_ordinals),
-                                    )
-                                    .order_by(GenerationSegment.ordinal)
-                                    .limit(len(boundary_rows))
-                                ).all()
-                            )
-                            boundary_rows = sorted(
-                                {row.id: row for row in (*boundary_rows, *successors)}.values(),
-                                key=lambda row: row.ordinal,
-                            )
-                        if selected_run is None:
-                            # Use the same resolved provider/project settings as
-                            # the audio identity below, without a second read.
-                            tts_settings = audio_snapshot.get("tts") or {}
-                            if (
-                                tts_settings.get("casting_enabled")
-                                or tts_settings.get("performance_enabled")
-                            ):
-                                from .models import PerformancePlan
+                                .order_by(GenerationSegment.ordinal)
+                                .limit(len(boundary_rows))
+                            ).all()
+                        )
+                        boundary_rows = sorted(
+                            {row.id: row for row in (*boundary_rows, *successors)}.values(),
+                            key=lambda row: row.ordinal,
+                        )
+                    from .speech_boundaries import (
+                        assembly_pause,
+                        freeze_current_boundaries,
+                        resolve_run_boundaries,
+                    )
 
-                                adopted_plan = session.scalar(
-                                    select(PerformancePlan.id).where(
-                                        PerformancePlan.plan_revision_id == plan_revision_id,
-                                        PerformancePlan.status == "adopted",
-                                    )
-                                )
-                                if adopted_plan:
-                                    from .performance_plans import freeze_performance_snapshot
-
-                                    freeze_performance_snapshot(
-                                        session, plan_revision_id, boundary_snapshot
-                                    )
-                        if selected_run is not None:
-                            _freeze_legacy_boundaries(
-                                session,
-                                plan_revision_id,
-                                boundary_snapshot,
-                                boundary_rows,
-                            )
-                        else:
-                            from .speech_boundaries import freeze_boundaries
-
-                            freeze_boundaries(
-                                session,
-                                plan_revision_id,
-                                boundary_snapshot,
-                                segments=boundary_rows,
-                            )
-                    from .speech_boundaries import assembly_pause
-
+                    if selected_run is not None:
+                        # The run's boundary facts with the current pause
+                        # settings: what assembling this run now gives.
+                        boundaries = resolve_run_boundaries(
+                            session,
+                            plan_revision_id,
+                            run_settings_snapshot,
+                            audio_snapshot.get("audio") or {},
+                            segments=boundary_rows,
+                            run_id=selected_run.id,
+                        )
+                    else:
+                        # Use the same resolved provider/project settings as
+                        # the audio identity below, without a second read.
+                        boundaries = freeze_current_boundaries(
+                            session,
+                            plan_revision_id,
+                            audio_snapshot.get("audio") or {},
+                            audio_snapshot.get("tts") or {},
+                            segments=boundary_rows,
+                            cast_refusal="warn",
+                        )
+                    boundary_snapshot = {"speech_boundaries": boundaries}
                     assembly_pauses = {
                         row.id: (
                             0
@@ -732,6 +633,7 @@ class GenerationSegmentReader:
                     item["search_matches"] = search_matches_by_id.get(item["id"], [])
             from .generation_audio_identity import (
                 AudioIdentityContext,
+                frozen_by_run,
                 take_reuse_reason,
             )
 
@@ -744,11 +646,32 @@ class GenerationSegmentReader:
                 fields is not None
                 and bool({"audio_reuse_reason", "has_reusable_take"} & set(fields))
             )
+
+            # A run speaks for the blocks it froze. A block it did not freeze
+            # is judged under the run's settings with the cast and the speaker
+            # plan as they are now, by a context of its own, as a stale-only
+            # start from the run's saved settings judges it.
+            run_scope = (
+                frozen_block_scope(identity_snapshot) if selected_run is not None else None
+            )
+            inside: list[str] = []
+            outside: list[str] = []
+            for row in rows:
+                if frozen_by_run(identity_snapshot, run_scope, row):
+                    inside.append(row.id)
+                else:
+                    outside.append(row.id)
             audio_identity = AudioIdentityContext(
                 session, identity_snapshot, _segment_references=segment_reference_index,
-                _cast_segment_ids=[row.id for row in rows],
-                _isolate_segment_errors=True,
-            ) if needs_reuse and rows else None
+                _cast_segment_ids=inside,
+            ) if needs_reuse and inside else None
+            live_identity = AudioIdentityContext(
+                session, settings_beyond_scope(identity_snapshot),
+                _segment_references=segment_reference_index,
+                _cast_segment_ids=outside,
+            ) if needs_reuse and outside else None
+            outside_ids = set(outside)
+
             reuse_inputs: list[tuple[GenerationSegment, dict[str, Any], Any, Any]] = []
             for row, item in zip(rows, items, strict=True):
                 active_take = next((take for take in takes_by_segment.get(row.id, [])
@@ -770,14 +693,20 @@ class GenerationSegmentReader:
                     else None
                 )
                 reuse_inputs.append((row, item, active_take, artifact))
-            if audio_identity is not None:
+            if audio_identity is not None or live_identity is not None:
                 # A removed row has no frozen cast entry, so its identity fails;
                 # the context keeps a failure after the freeze with its own row.
                 # Removed rows are worked out last all the same.
                 for row, item, active_take, artifact in sorted(
                     reuse_inputs, key=lambda inputs: bool(inputs[0].removed),
                 ):
-                    reason = take_reuse_reason(row, active_take, artifact, audio_identity.for_segment(row))
+                    context = (
+                        live_identity
+                        if live_identity is not None and row.id in outside_ids
+                        else audio_identity
+                    )
+                    assert context is not None
+                    reason = take_reuse_reason(row, active_take, artifact, context.for_segment(row))
                     item["audio_reuse_reason"] = reason
                     item["has_reusable_take"] = reason == "reusable"
             total = int(

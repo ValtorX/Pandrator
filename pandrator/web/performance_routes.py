@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from flask import jsonify, request
 from sqlalchemy import select
 
 from . import models as m
 from . import performance_plans as plans
+from . import plan_blocks
 from .access.contracts import ProjectAction
 from .access.session_policy import require_session_access
 from .idempotency import IdempotencyConflict, IdempotencyInProgress
@@ -389,7 +392,9 @@ def register_performance_routes(app, context) -> None:
                 ):
                     if value is not None:
                         runtime[name] = value
-                unit = plans._unit_map(plan).get(payload.segment_id)
+                unit = plans._unit_map(session, plan, [payload.segment_id]).get(
+                    payload.segment_id
+                )
                 if unit is None:
                     raise KeyError(payload.segment_id)
                 if unit.get("language"):
@@ -410,14 +415,26 @@ def register_performance_routes(app, context) -> None:
                     "plan_revision_id": plan.plan_revision_id,
                     "source_artifact_id": (session.get(m.GenerationPlanRevision, plan.plan_revision_id).settings_json or {}).get("_source_artifact_id"),
                 }
-                from .speech_boundaries import boundary_pause
-                row = session.get(m.GenerationSegment, payload.segment_id)
+                from .speech_boundaries import (
+                    apply_break_pauses,
+                    blocks_before_chapter_marker,
+                    boundary_pause,
+                )
+                # ``preview_segment`` above already resolved this block.
+                row = cast(m.GenerationSegment, plan_blocks.block_by_id(session, payload.segment_id))
                 boundary = (result.get("speech_structure") or {}).get("boundary_after")
                 audio = services.workspace_settings.get_in_session(session, session_id, "audio")["effective"]
                 result["assembly_boundary"] = {
                     "boundary_after": boundary,
                     "stored_silence_after_ms": row.silence_after_ms,
-                    "effective_silence_after_ms": boundary_pause(boundary, row.silence_after_ms, audio),
+                    "effective_silence_after_ms": apply_break_pauses(
+                        boundary_pause(boundary, row.silence_after_ms, audio),
+                        boundary=boundary,
+                        node_kind=row.node_kind,
+                        before_marker=row.id
+                        in blocks_before_chapter_marker(session, row.plan_revision_id, [row]),
+                        audio=audio,
+                    ),
                 }
                 model = result["capabilities"].get("model")
                 backend = result["capabilities"].get("backend")
