@@ -87,7 +87,12 @@ from .source_library import SourceLibraryService as SourceLibraryService
 
 # Public compatibility re-export used by source-cleaning dispatch.
 from .source_resolution import resolve_primary_source as resolve_primary_source
-from .speech_plan_workspace import SEGMENT_CHANGED_MESSAGE, SEGMENTS_CHANGED_MESSAGE
+from .speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY, record_pause_metadata
+from .speech_plan_workspace import (
+    HISTORICAL_PLAN_MESSAGE,
+    SEGMENT_CHANGED_MESSAGE,
+    SEGMENTS_CHANGED_MESSAGE,
+)
 from .workspace_settings import WorkspaceSettingsService as WorkspaceSettingsService
 
 if TYPE_CHECKING:
@@ -690,6 +695,97 @@ class GenerationService(GenerationHistoryReader):
 
         return not set(changes) <= {"marked", "removed"}
 
+    @staticmethod
+    def _pause_only(changes: dict[str, Any]) -> bool:
+        """Whether an edit sets or clears a block's manual pause and nothing else.
+
+        ``marked`` may come with it. The pause is applied at assembly, so such
+        an edit writes the active revision's block in place: no edit copy and
+        no successor, the same block ID, and its takes and take reuse as they
+        are. Only re-assembly follows.
+        """
+
+        return "silence_after_ms" in changes and set(changes) <= {"silence_after_ms", "marked"}
+
+    @staticmethod
+    def _require_active_listing(session: Session, segments: list[GenerationSegment]) -> None:
+        """Refuse a pause edit of a block as a revision other than the active one lists it."""
+
+        for segment in segments:
+            plan = session.get(GenerationPlan, segment.plan_id)
+            if plan is None or plan.active_revision_id != segment.plan_revision_id:
+                raise RevisionConflict(HISTORICAL_PLAN_MESSAGE)
+
+    @staticmethod
+    def _pause_edit_fits(
+        session: Session, block_ids: list[str], active_revision_id: str
+    ) -> dict[str, tuple[list[str], bool]]:
+        """The revisions whose adopted plan follows a pause edit of these blocks.
+
+        Read before the write. Every revision that lists a block sees the new
+        pause, so each whose adopted plan fitted keeps fitting; the active
+        revision's plan also follows when it did not fit, as after any edit of
+        it, which judges it whole.
+        """
+
+        followed: dict[str, tuple[list[str], bool]] = {}
+        for revision_id, listed in plan_blocks.revisions_listing(session, block_ids).items():
+            fitted = adopted_plan_fits(session, revision_id)
+            if fitted is None or (not fitted and revision_id != active_revision_id):
+                continue
+            followed[revision_id] = (listed, fitted)
+        return followed
+
+    @staticmethod
+    def _follow_pause_edits(
+        session: Session,
+        active_revision_id: str,
+        followed: dict[str, tuple[list[str], bool]],
+    ) -> None:
+        """Bring each followed revision's adopted plan onto the blocks' new pause."""
+
+        if not followed:
+            return
+        session.flush()
+        written = {block_id for listed, _fitted in followed.values() for block_id in listed}
+        # A block another revision lists was written through the active
+        # revision's row object; that revision's object, if loaded, is reread.
+        for value in list(session.identity_map.values()):
+            if (
+                isinstance(value, GenerationSegment)
+                and value.id in written
+                and value.plan_revision_id != active_revision_id
+            ):
+                session.expire(value)
+        for revision_id, (listed, fitted) in followed.items():
+            follow_block_edits(session, revision_id, listed, fitted_before=fitted)
+
+    def _cleared_pause(
+        self,
+        session: Session,
+        segment: GenerationSegment,
+        before: Any,
+        pause_kind: Any,
+    ) -> int:
+        """The stored pause a block keeps once its manual pause is cleared.
+
+        The pause it had before its first manual pause, when that was kept;
+        else, for a block with a pause kind, that kind's current setting, as
+        assembly reads it, so reads and the speech preview stop showing the
+        manual pause; else the stored pause as it is.
+        """
+
+        if before is not None:
+            return max(0, int(before))
+        if pause_kind not in {"clause", "sentence", "paragraph"}:
+            return segment.silence_after_ms
+        revision = session.get(GenerationPlanRevision, segment.plan_revision_id)
+        plan = session.get(GenerationPlan, revision.plan_id) if revision is not None else None
+        if plan is None:
+            return segment.silence_after_ms
+        audio = self.settings.get_in_session(session, plan.session_id, "audio")["effective"]
+        return max(0, int(audio.get(f"{pause_kind}_silence_ms", segment.silence_after_ms)))
+
     def _apply_segment_changes(
         self,
         session,
@@ -773,10 +869,44 @@ class GenerationService(GenerationHistoryReader):
         pause_metadata = {
             key: value
             for key, value in (segment.speech_plan_json or {}).items()
-            if key in {"silence_override_ms", "pause_kind"}
+            if key in {"silence_override_ms", "pause_kind", PAUSE_BEFORE_OVERRIDE_KEY}
         }
+        # Keys a cleared manual pause takes out of the block's speech plan.
+        dropped_pause_keys: set[str] = set()
         if "silence_after_ms" in changes:
-            pause_metadata["silence_override_ms"] = max(0, int(changes["silence_after_ms"]))
+            if changes["silence_after_ms"] is None:
+                # The manual pause is cleared: the rules apply again, and the
+                # stored pause is the one the block had before its first
+                # manual pause, when that was recorded.
+                before = pause_metadata.pop(PAUSE_BEFORE_OVERRIDE_KEY, None)
+                pause_metadata.pop("silence_override_ms", None)
+                if (
+                    before is None
+                    and "pause_kind" not in pause_metadata
+                    and segment.node_kind != "subtitle_cue"
+                ):
+                    # A pause supplied at segmentation (or set before the
+                    # earlier pause was kept) left the block no pause kind:
+                    # give it the one segmentation gives a block without one.
+                    pause_metadata.update(
+                        record_pause_metadata(
+                            {
+                                "text": segment.text,
+                                "paragraph_break_after": segment.paragraph_break_after,
+                            }
+                        )
+                    )
+                dropped_pause_keys = {"silence_override_ms", PAUSE_BEFORE_OVERRIDE_KEY}
+                changes = {
+                    **changes,
+                    "silence_after_ms": self._cleared_pause(
+                        session, segment, before, pause_metadata.get("pause_kind")
+                    ),
+                }
+            else:
+                if "silence_override_ms" not in pause_metadata:
+                    pause_metadata[PAUSE_BEFORE_OVERRIDE_KEY] = segment.silence_after_ms
+                pause_metadata["silence_override_ms"] = max(0, int(changes["silence_after_ms"]))
         old_effective_speech = segment.optimized_text or segment.text
         old_speech_xml = (segment.speech_plan_json or {}).get("speech_xml")
         explicit_optimized = "optimized_text" in changes
@@ -795,11 +925,8 @@ class GenerationService(GenerationHistoryReader):
             elif key == "optimized_text":
                 value = str(value or "").strip() or None
             elif key == "silence_after_ms":
+                # The manual pause itself is written with the pause metadata below.
                 value = max(0, int(value))
-                segment.speech_plan_json = {
-                    **(segment.speech_plan_json or {}),
-                    "silence_override_ms": value,
-                }
             elif key == "node_kind" and value not in {
                 "paragraph",
                 "heading",
@@ -856,8 +983,15 @@ class GenerationService(GenerationHistoryReader):
                 }
             else:
                 segment.speech_plan_json = {}
-        if pause_metadata:
-            segment.speech_plan_json = {**(segment.speech_plan_json or {}), **pause_metadata}
+        if pause_metadata or dropped_pause_keys:
+            segment.speech_plan_json = {
+                **{
+                    key: value
+                    for key, value in (segment.speech_plan_json or {}).items()
+                    if key not in dropped_pause_keys
+                },
+                **pause_metadata,
+            }
         new_effective_speech = segment.optimized_text or segment.text
         if (
             new_effective_speech != old_effective_speech
@@ -1001,10 +1135,16 @@ class GenerationService(GenerationHistoryReader):
             _speech_write.validate_updates(
                 session, [{"id": original_id, "revision": expected_revision, "changes": changes}]
             )
-        targets = prepare_segment_edit_targets(
-            self, session, {original_id: segment}, [{"id": original_id, "changes": changes}]
-        )
-        writes_content = self._changes_block_content(changes)
+        pause_only = self._pause_only(changes)
+        if pause_only:
+            # Written in place on the active revision's block; see _pause_only.
+            self._require_active_listing(session, [segment])
+            targets = {original_id: segment}
+        else:
+            targets = prepare_segment_edit_targets(
+                self, session, {original_id: segment}, [{"id": original_id, "changes": changes}]
+            )
+        writes_content = not pause_only and self._changes_block_content(changes)
         if writes_content:
             # Another revision may list this block; its content is written on a
             # successor this revision alone lists.
@@ -1019,6 +1159,9 @@ class GenerationService(GenerationHistoryReader):
             adopted_plan_fits(session, targets[original_id].plan_revision_id)
             if writes_content
             else None
+        )
+        pause_followed = (
+            self._pause_edit_fits(session, [original_id], listed_by) if pause_only else {}
         )
         references = (
             _speech_write.publish_for_targets(session, targets) if _speech_write is not None else {}
@@ -1041,6 +1184,7 @@ class GenerationService(GenerationHistoryReader):
                 [targets[original_id].id],
                 fitted_before=fitted_before,
             )
+        self._follow_pause_edits(session, listed_by, pause_followed)
         if result["id"] != original_id:
             # A new ID in the same revision is a successor in place; in another
             # revision it is the block's copy in an edit copy of the plan.
@@ -1130,13 +1274,33 @@ class GenerationService(GenerationHistoryReader):
         listed_by = {key: segment.plan_revision_id for key, segment in segments.items()}
         if _speech_write is not None:
             _speech_write.validate_updates(session, updates)
-        segments = prepare_segment_edit_targets(self, session, segments, updates)
+        # A pause-only item is written in place on the active revision's block
+        # (see _pause_only), so it alone never makes an edit copy. An edit copy
+        # another item makes still moves every block of the batch, as before.
+        pause_only = {
+            str(item["id"])
+            for item in updates
+            if self._pause_only(dict(item["changes"]))
+        }
+        if pause_only:
+            self._require_active_listing(
+                session, [segments[block_id] for block_id in sorted(pause_only)]
+            )
+        segments = prepare_segment_edit_targets(
+            self,
+            session,
+            segments,
+            [item for item in updates if str(item["id"]) not in pause_only],
+        )
+        if any(segment.plan_revision_id != listed_by[key] for key, segment in segments.items()):
+            pause_only = set()
         # Another revision may list these blocks; their content is written on
         # successors this revision alone lists, one batch per revision.
         replaced = [
             str(item["id"])
             for item in updates
-            if self._changes_block_content(dict(item["changes"]))
+            if str(item["id"]) not in pause_only
+            and self._changes_block_content(dict(item["changes"]))
         ]
         by_revision: dict[str, list[str]] = {}
         for block_id in replaced:
@@ -1157,6 +1321,14 @@ class GenerationService(GenerationHistoryReader):
             revision_id: adopted_plan_fits(session, revision_id)
             for revision_id in by_revision
         }
+        active_revision_id = next(
+            (segments[block_id].plan_revision_id for block_id in sorted(pause_only)), None
+        )
+        pause_followed = (
+            self._pause_edit_fits(session, sorted(pause_only), active_revision_id)
+            if active_revision_id is not None
+            else {}
+        )
         references = (
             _speech_write.publish_for_targets(session, segments)
             if _speech_write is not None
@@ -1216,6 +1388,11 @@ class GenerationService(GenerationHistoryReader):
             )
         if edited_by_revision:
             session.flush()
+        # The active revision's plan follows the pause edits with its other
+        # edits, in one judgement read before either was written.
+        if active_revision_id in edited_by_revision:
+            listed, _fitted = pause_followed.pop(active_revision_id, ([], False))
+            edited_by_revision[active_revision_id].extend(listed)
         for revision_id, block_ids in edited_by_revision.items():
             follow_block_edits(
                 session,
@@ -1223,6 +1400,8 @@ class GenerationService(GenerationHistoryReader):
                 block_ids,
                 fitted_before=fitted_before[revision_id],
             )
+        if active_revision_id is not None:
+            self._follow_pause_edits(session, active_revision_id, pause_followed)
         if assembly_changed:
             mark_output_assemblies_stale(session, session_id)
         session.flush()

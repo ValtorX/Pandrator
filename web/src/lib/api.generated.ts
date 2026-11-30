@@ -7147,6 +7147,7 @@ export interface components {
             removed?: boolean | null;
             /**
              * Silence After Ms
+             * @description The block's manual pause after it, in milliseconds; it overrides the pause rules. Null clears it, so the rules apply again. Changed alone (or with marked) on the active plan revision, it keeps the block, the revision and their audio: the audio needs only re-assembly, and a reviewed revision reads as unreviewed until it is reviewed again.
              * @default null
              */
             silence_after_ms?: number | null;

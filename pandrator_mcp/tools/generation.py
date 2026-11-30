@@ -618,6 +618,10 @@ def update_generation_segment(
     if arguments.clear_voice_override:
         changes["voice"] = None
         changes["voice_id"] = None
+    if arguments.silence_after_ms is not None:
+        changes["silence_after_ms"] = arguments.silence_after_ms
+    if arguments.clear_silence_after:
+        changes["silence_after_ms"] = None
 
     result = application.update_generation_segment(
         arguments.segment_id,

@@ -858,7 +858,17 @@ class GenerationSegmentUpdate(StrictModel):
     voice_id: str | None = None
     voice: str | None = Field(default=None, max_length=255)
     language: str | None = Field(default=None, max_length=40)
-    silence_after_ms: int | None = Field(default=None, ge=0)
+    silence_after_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "The block's manual pause after it, in milliseconds; it overrides the pause "
+            "rules. Null clears it, so the rules apply again. Changed alone (or with marked) "
+            "on the active plan revision, it keeps the block, the revision and their audio: "
+            "the audio needs only re-assembly, and a reviewed revision reads as unreviewed "
+            "until it is reviewed again."
+        ),
+    )
     marked: bool | None = None
     removed: bool | None = None
 

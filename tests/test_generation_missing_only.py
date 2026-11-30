@@ -69,10 +69,10 @@ class GenerationMissingOnlyTests(unittest.TestCase):
         headers = {**self.headers, "If-Match": f'"{revision}"'}
         response = self.client.patch(
             f"/api/v1/generation-segments/{ids[0]}",
-            json={"text": "Changed", "silence_after_ms": None}, headers=headers,
+            json={"text": "Changed", "node_kind": None}, headers=headers,
         )
         self.assertEqual(422, response.status_code)
-        self.assertEqual("silence_after_ms cannot be null.", response.get_json()["error"]["message"])
+        self.assertEqual("node_kind cannot be null.", response.get_json()["error"]["message"])
         with self.database.session() as session:
             unchanged = plan_blocks.block_by_id(session, ids[0])
             self.assertEqual(("Original", revision, original_silence), (unchanged.text, unchanged.revision, unchanged.silence_after_ms))
