@@ -414,17 +414,20 @@ def _rule_pause(book: dict, kind: str) -> int:
     return int(audio[f"{kind}_silence_ms"])
 
 
-def test_a_pause_set_before_this_change_clears_to_its_kinds_setting(book):
+@pytest.mark.parametrize("kind", ["clause", "sentence", "paragraph"])
+def test_a_pause_set_before_this_change_clears_to_its_kinds_setting(book, kind):
     """The old write set both the stored pause and the override and kept no earlier pause; the
     clear gives the stored pause its kind's setting, so reads stop showing the manual pause."""
 
     block_id = book["segment_ids"][EDITED]
     with book["services"]["database"].session() as session:
         row = plan_blocks.block_by_id(session, block_id)
-        row.speech_plan_json = {**(row.speech_plan_json or {}), "silence_override_ms": 900}
+        row.speech_plan_json = {
+            **(row.speech_plan_json or {}),
+            "pause_kind": kind,
+            "silence_override_ms": 900,
+        }
         row.silence_after_ms = 900
-        kind = row.speech_plan_json.get("pause_kind")
-    assert kind in {"clause", "sentence", "paragraph"}
     assert _rule_pause(book, kind) != 900
     _single(book, block_id, clear_silence_after=True)
     stored_after, plan = _pause_of(book, block_id)
@@ -450,6 +453,51 @@ def test_a_segmentation_pause_cleared_gets_the_rules_pause_kind(book, paragraph_
     stored_after, plan = _pause_of(book, block_id)
     assert stored_after == _rule_pause(book, kind)
     assert plan.get("pause_kind") == kind
+    assert "silence_override_ms" not in plan and PAUSE_BEFORE_OVERRIDE_KEY not in plan
+
+
+def test_a_subtitle_cue_cleared_keeps_its_segmentation_gap(book):
+    """A cue's pause from its timing is stored as the override and the stored pause, with no
+    pause kind; the clear gives it no kind and leaves its stored gap as it is."""
+
+    block_id = book["segment_ids"][EDITED]
+    with book["services"]["database"].session() as session:
+        row = plan_blocks.block_by_id(session, block_id)
+        plan = {key: value for key, value in (row.speech_plan_json or {}).items()
+                if key != "pause_kind"}
+        row.speech_plan_json = {**plan, "silence_override_ms": 900}
+        row.silence_after_ms = 900
+        row.node_kind = "subtitle_cue"
+    _single(book, block_id, clear_silence_after=True)
+    stored_after, plan = _pause_of(book, block_id)
+    assert stored_after == 900
+    assert "pause_kind" not in plan
+    assert "silence_override_ms" not in plan and PAUSE_BEFORE_OVERRIDE_KEY not in plan
+
+
+def test_a_merged_block_keeps_the_pause_its_clear_gives_back(book):
+    left_id, right_id = book["segment_ids"][0], book["segment_ids"][1]
+    stored_before, _plan = _pause_of(book, right_id)
+    _single(book, right_id, silence_after_ms=PAUSE_MS)
+    with book["services"]["database"].session() as session:
+        active = session.scalar(
+            select(m.GenerationPlan.active_revision_id).where(
+                m.GenerationPlan.session_id == book["session_id"]
+            )
+        )
+    result = book["services"]["generation"].revise_topology(
+        book["session_id"],
+        active,
+        {"action": "merge", "left_segment_id": left_id, "right_segment_id": right_id},
+    )
+    (merged,) = result["lineage"][left_id]
+    assert merged not in {left_id, right_id}
+    stored, plan = _pause_of(book, merged)
+    assert (stored, plan["silence_override_ms"]) == (PAUSE_MS, PAUSE_MS)
+    assert plan[PAUSE_BEFORE_OVERRIDE_KEY] == stored_before
+    _single(book, merged, clear_silence_after=True)
+    stored, plan = _pause_of(book, merged)
+    assert stored == stored_before
     assert "silence_override_ms" not in plan and PAUSE_BEFORE_OVERRIDE_KEY not in plan
 
 
@@ -544,6 +592,38 @@ def test_mixed_batch_keeps_the_edit_copy(book):
     old = _block(book, pause_id, book["revision_id"])
     assert "silence_override_ms" not in (old.speech_plan_json or {})
     assert _pauses(book, generation_run_id=book["run_id"]) == FIRST_PLAYLIST
+
+
+def test_mixed_batch_without_an_edit_copy_follows_both_blocks_in_one_plan_judgement(case):
+    """With no run and no review, a text edit is written on the active revision too; the adopted
+    plan follows the text block and the pause-only block together and still fits."""
+
+    book = _book(case)
+    adopt(book, edit(book, create(book)))
+    pause_id, text_id = book["segment_ids"][EDITED], book["segment_ids"][3]
+    before = _state(book)
+    assert all(before["fits"].values())
+    outcome = _batch(
+        book,
+        {
+            pause_id: {"silence_after_ms": PAUSE_MS},
+            text_id: {"text": "The second chapter begins at once."},
+        },
+    )
+    after = _state(book)
+    assert (after["active"], after["revisions"]) == (before["active"], before["revisions"])
+    assert [item["id"] for item in outcome.result["items"]] == [pause_id, text_id]
+    assert not outcome.warnings
+    assert _pause_of(book, pause_id)[1]["silence_override_ms"] == PAUSE_MS
+    assert after["blocks"][text_id][1] == "The second chapter begins at once."
+    revision_id = before["active"]
+    units_before = before["adopted"][revision_id]["units"]
+    units_after = after["adopted"][revision_id]["units"]
+    for followed in (pause_id, text_id):
+        assert units_after[followed]["source_hash"] != units_before[followed]["source_hash"]
+    for other in book["segment_ids"][1:3]:
+        assert units_after[other] == units_before[other]
+    assert after["fits"] == {revision_id: True}
 
 
 def test_a_pause_edit_through_a_historical_revision_is_refused(book):
