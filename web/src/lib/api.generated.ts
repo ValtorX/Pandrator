@@ -7067,6 +7067,7 @@ export interface components {
             paragraph_break_after?: boolean;
             /**
              * Silence After Ms
+             * @description A supplied pause after the block, in milliseconds (0-60000); it is kept as the block's manual pause.
              * @default 0
              */
             silence_after_ms?: number;

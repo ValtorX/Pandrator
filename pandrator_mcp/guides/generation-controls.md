@@ -166,8 +166,10 @@ neither today: a scene break comes from speech markup (a speaker plan's
 longest applicable pause wins, including the voice-change minimum, and a
 manually set segment pause overrides it. A chapter marker block whose own
 markup ends with `boundary_after="chapter"` gets the chapter title pause after
-it, not the chapter pause, which already falls before the title; the same
-markup on any other block gets the chapter pause. A manual pause is set with
+it, not the chapter pause, which already falls before the title; when another
+chapter marker follows it (a part title, then a chapter title), it gets the
+chapter pause that falls before that next title. The same markup on any other
+block gets the chapter pause. A manual pause is set with
 `silence_after_ms` (0 to 60000 ms; larger values are refused). To clear it so
 these rules apply again, send `clear_silence_after=true` on
 `pandrator_update_generation_segment`, or `clear_silence_after: true` inside a

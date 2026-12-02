@@ -698,6 +698,12 @@ class ChunkUploadInitialize(StrictModel):
         return self
 
 
+# The longest manual pause a block can be given, in milliseconds, at creation or
+# by an edit. ``pandrator_mcp`` cannot import it, so it keeps its own copy; a test
+# pins the two equal.
+SEGMENT_PAUSE_MAX_MS = 60_000
+
+
 class GenerationSegmentCreate(StrictModel):
     text: str = Field(min_length=1)
     source_segment_ids: list[str | int] = Field(default_factory=list)
@@ -710,7 +716,15 @@ class GenerationSegmentCreate(StrictModel):
     voice_id: str | None = None
     voice: str | None = Field(default=None, max_length=255)
     language: str | None = Field(default=None, max_length=40)
-    silence_after_ms: int = Field(default=0, ge=0)
+    silence_after_ms: int = Field(
+        default=0,
+        ge=0,
+        le=SEGMENT_PAUSE_MAX_MS,
+        description=(
+            "A supplied pause after the block, in milliseconds (0-60000); it is kept as "
+            "the block's manual pause."
+        ),
+    )
 
 
 class GenerationPlanCreate(StrictModel):
@@ -846,11 +860,6 @@ class GenerationPlanTopologyRequest(StrictModel):
         if self.boundaries is not None and self.max_chars is not None:
             raise ValueError("Choose explicit boundaries or max_chars, not both.")
         return self
-
-
-# The longest manual pause a block can be given, in milliseconds. ``pandrator_mcp``
-# cannot import it, so it keeps its own copy; a test pins the two equal.
-SEGMENT_PAUSE_MAX_MS = 60_000
 
 
 class GenerationSegmentUpdate(StrictModel):

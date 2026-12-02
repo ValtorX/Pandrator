@@ -498,6 +498,10 @@ def test_chapter_boundary_after_markup_gets_the_chapter_pause_without_title_paus
         segments[1].node_kind = "chapter_marker"
         audio = CHAPTER_AUDIO | {"paragraph_silence_ms": 2200}
         assert _frozen_pauses(session, case, audio)[0] == [3000, 2200, 700]
+        # Followed by another marker (a part title, then a chapter title), it gets the
+        # chapter pause that falls before the next title.
+        segments[2].node_kind = "chapter_marker"
+        assert _frozen_pauses(session, case, CHAPTER_AUDIO)[0] == [3000, 3000, 1750]
 
 
 def test_voice_change_minimum_still_applies_after_the_chapter_rule(case):
@@ -949,6 +953,24 @@ def test_api_omitted_pause_follows_defaults_but_explicit_zero_survives_split(cas
     descendants = rows(case, response.get_json()["plan_revision_id"])[1:]
     assert "silence_override_ms" not in descendants[0].speech_plan_json
     assert descendants[1].speech_plan_json["silence_override_ms"] == 0
+
+
+def test_api_plan_creation_takes_the_manual_pause_ceiling(case):
+    def create(silence_after_ms):
+        return case["client"].post(
+            f"/api/v1/sessions/{case['session_id']}/generation-plan",
+            json={"segments": [{"text": "A pause given at creation.", "silence_after_ms": silence_after_ms}]},
+            headers=case["headers"],
+        )
+
+    for refused in (60_001, 2**31):
+        response = create(refused)
+        assert response.status_code == 422, response.get_json()
+        assert "60000" in str(response.get_json())
+    response = create(60_000)
+    assert response.status_code == 201, response.get_json()
+    (segment,) = rows(case, response.get_json()["active_revision_id"])
+    assert segment.speech_plan_json["silence_override_ms"] == 60_000
 
 
 def test_resegmentation_retains_only_terminal_explicit_pause(case):

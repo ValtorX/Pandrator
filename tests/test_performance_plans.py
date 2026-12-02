@@ -525,6 +525,24 @@ def test_preview_pause_with_unsaved_markup_keeps_a_manual_pause_and_the_stored_c
     assert _preview_pause(book, plan, 0, speech_xml=paragraph) == 400
 
 
+def test_preview_pause_with_an_unsaved_annotation_uses_the_previewed_boundary(case):
+    book, adopted = _cast_plan(case, voice_change_silence_ms=0, paragraph_silence_ms=900)
+    first = book["segment_ids"][0]
+    # The adopted plan's saved markup ends the block on a dialogue turn: the sentence pause.
+    assert _playlist_pauses(book)[0] == 250
+    assert _preview_pause(book, adopted, 0) == 250
+    response = book["post"](
+        "/" + adopted["id"] + "/preview",
+        {"segment_id": first, "annotation": {"decision": "none"}},
+    )
+    assert response.status_code == 200, response.get_json()
+    boundary = response.get_json()["assembly_boundary"]
+    # An unsaved annotation carries no markup, so no boundary: the block's paragraph
+    # pause kind gives the paragraph pause, not the saved markup's.
+    assert boundary["boundary_after"] is None, boundary
+    assert boundary["effective_silence_after_ms"] == 900, boundary
+
+
 def test_preview_pause_is_zero_for_a_cue_and_a_non_audiobook_session_as_in_the_playlist(case):
     _set_plan(case, 0, {})
     _set_plan(case, 1, {})

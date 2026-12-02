@@ -3377,6 +3377,8 @@
           },
           "silence_after_ms": {
             "default": 0,
+            "description": "A supplied pause after the block, in milliseconds (0-60000); it is kept as the block's manual pause.",
+            "maximum": 60000,
             "minimum": 0,
             "title": "Silence After Ms",
             "type": "integer"
