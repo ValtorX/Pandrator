@@ -22,6 +22,7 @@ from pandrator.web.project_speech_references import (
     get_project_speech_reference,
     put_project_speech_reference,
 )
+from pandrator.web.speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY
 from tests.test_performance_plans import (
     _adopted,
     _adopted_xml,
@@ -756,3 +757,247 @@ def test_history_names_a_preparation_and_keeps_its_origin(case):
     entry = next(item for item in history["items"] if item["id"] == new_revision)
     assert entry["summary"] == "Prepare speech plan again"
     assert entry["origin"] == "automatic"
+
+
+# A block the owner edited keeps its edits and its take when the records still
+# give its text: a reviewed spoken form, a manual pause and a hand-edited text.
+
+SPOKEN = "The request was turned down."
+EDITED_TEXT = "The request was refused outright."
+
+
+def _block(case, block_id):
+    with case["services"]["database"].session() as session:
+        block = plan_blocks.block_by_id(session, block_id)
+        session.expunge(block)
+        return block
+
+
+def _edit(case, block_id, **changes):
+    """Edit one block through the segment edit service; return its ID after."""
+    revision = _block(case, block_id).revision
+    return case["services"]["generation"].update_segment(block_id, revision, changes)["id"]
+
+
+def _voiced(case, block_id):
+    """Give the block a completed take, as generation leaves it."""
+    with case["services"]["database"].session() as session:
+        plan_blocks.block_by_id(session, block_id).status = "completed"
+        take = m.AudioTake(
+            generation_segment_id=block_id, kind="tts", status="completed", is_active=True
+        )
+        session.add(take)
+        session.flush()
+        return take.id
+
+
+def _take(case, take_id):
+    with case["services"]["database"].session() as session:
+        take = session.get(m.AudioTake, take_id)
+        return take.generation_segment_id, take.status
+
+
+def _takes_of(case, block_id):
+    with case["services"]["database"].session() as session:
+        return list(
+            session.scalars(
+                select(m.AudioTake.id).where(m.AudioTake.generation_segment_id == block_id)
+            )
+        )
+
+
+def _hashes(case, block_ids):
+    with case["services"]["database"].session() as session:
+        return {
+            block_id: session.scalar(
+                select(m.generation_blocks_table.c.content_hash).where(
+                    m.generation_blocks_table.c.id == block_id
+                )
+            )
+            for block_id in block_ids
+        }
+
+
+def _spoken_form(case, ids):
+    return _edit(case, ids[0], optimized_text=SPOKEN)
+
+
+def _manual_pause(case, ids, pause=2000):
+    return _edit(case, ids[0], silence_after_ms=pause)
+
+
+def _hand_edit(case, ids):
+    return _edit(case, ids[0], text=EDITED_TEXT)
+
+
+def test_a_reviewed_spoken_form_keeps_its_block_and_take(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _spoken_form(case, ids)
+    take = _voiced(case, edited)
+    before = _block(case, edited)
+    assert (before.optimized_text, before.optimization_status) == (SPOKEN, "reviewed")
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids[0] == edited
+    after = _block(case, edited)
+    assert (after.optimized_text, after.optimization_status, after.optimization_reviewed) == (
+        SPOKEN,
+        "reviewed",
+        True,
+    )
+    assert after.speech_plan_json == before.speech_plan_json
+    assert _take(case, take) == (edited, "completed")
+
+
+@pytest.mark.parametrize("pause", [2000, 0])
+def test_a_manual_pause_keeps_its_block_and_take(case, pause):
+    _, ids = _rebuild(case, SENTENCES)
+    prepared = _block(case, ids[0]).silence_after_ms
+    edited = _manual_pause(case, ids, pause)
+    assert edited == ids[0]
+    take = _voiced(case, edited)
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids[0] == edited
+    after = _block(case, edited)
+    assert after.silence_after_ms == pause
+    assert after.speech_plan_json["silence_override_ms"] == pause
+    assert after.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == prepared
+    assert _take(case, take) == (edited, "completed")
+
+
+def test_a_hand_edited_text_keeps_its_block_and_take(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _hand_edit(case, ids)
+    take = _voiced(case, edited)
+    new_revision, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids[0] == edited
+    assert _block(case, edited).text == EDITED_TEXT
+    assert _take(case, take) == (edited, "completed")
+    assert _lineage(case, new_revision)[edited] == [edited]
+
+
+@pytest.mark.parametrize("edit", [_spoken_form, _manual_pause, _hand_edit])
+def test_the_unedited_neighbours_are_stored_as_before(case, edit):
+    _, ids = _rebuild(case, SENTENCES)
+    hashes = _hashes(case, ids[1:])
+    edited = edit(case, ids)
+    count = _block_count(case)
+    new_revision, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids == [edited, *ids[1:]]
+    assert _hashes(case, ids[1:]) == hashes
+    assert _block_count(case) == count
+    lineage = _lineage(case, new_revision)
+    assert {block_id: lineage[block_id] for block_id in ids[1:]} == {
+        block_id: [block_id] for block_id in ids[1:]
+    }
+
+
+def test_the_neighbour_of_an_edited_block_is_cut_again(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _hand_edit(case, ids)
+    take = _voiced(case, edited)
+    joined = SENTENCES[1] + " " + SENTENCES[2]
+    _, new_ids = _rebuild(case, [SENTENCES[0], joined], force_new=True)
+    assert new_ids[0] == edited
+    assert _take(case, take) == (edited, "completed")
+    assert new_ids[1] not in ids
+    assert _block(case, new_ids[1]).text == joined
+    assert _parent_links(case, new_ids[1]) == {ids[1], ids[2]}
+
+
+@pytest.mark.parametrize("markup", [None, "<em>cross</em>"])
+def test_an_edited_block_whose_other_content_changed_keeps_its_edits(case, markup):
+    _, ids = _rebuild(case, SENTENCES)
+    prepared = _block(case, ids[0]).silence_after_ms
+    edited = _spoken_form(case, ids)
+    _voiced(case, edited)
+    edited = _manual_pause(case, [edited])
+    _, new_ids = _rebuild(case, _first_with(markup, speaker="B"), force_new=True)
+    assert new_ids[0] not in (ids[0], edited)
+    assert new_ids[1:] == ids[1:]
+    block = _block(case, new_ids[0])
+    assert block.speaker == "B"
+    assert block.silence_after_ms == 2000
+    assert block.speech_plan_json["silence_override_ms"] == 2000
+    # Clearing the manual pause gives back the pause the block was prepared with.
+    assert block.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == prepared
+    if markup is None:
+        assert (block.optimized_text, block.optimization_status) == (SPOKEN, "reviewed")
+        assert block.speech_plan_json["compiled_text"] == SPOKEN
+    else:
+        # The markup was made for the text; the spoken form is not carried onto it.
+        assert block.optimized_text is None
+        assert "compiled_text" not in block.speech_plan_json
+    assert _takes_of(case, new_ids[0]) == []
+
+
+def test_a_changed_source_cuts_an_edited_block_again(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _hand_edit(case, ids)
+    _voiced(case, edited)
+    changed = SENTENCES[0].replace("rejected", "declined")
+    new_revision, new_ids = _rebuild(case, [changed, *SENTENCES[1:]], force_new=True)
+    assert new_ids[0] not in (ids[0], edited)
+    assert new_ids[1:] == ids[1:]
+    block = _block(case, new_ids[0])
+    assert block.text == changed
+    assert block.optimized_text is None
+    assert _lineage(case, new_revision)[edited] == [new_ids[0]]
+    assert _takes_of(case, new_ids[0]) == []
+
+
+def test_a_source_changed_to_the_edited_text_keeps_the_block(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _hand_edit(case, ids)
+    take = _voiced(case, edited)
+    _, new_ids = _rebuild(case, [EDITED_TEXT, *SENTENCES[1:]], force_new=True)
+    assert new_ids == [edited, *ids[1:]]
+    assert _take(case, take) == (edited, "completed")
+
+
+def test_a_stale_spoken_form_is_not_carried(case):
+    _, ids = _rebuild(case, SENTENCES)
+    prepared = _block(case, ids[0])
+    edited = _spoken_form(case, ids)
+    _set_block(case, edited, optimization_source_hash="0" * 64)
+    _voiced(case, edited)
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids[0] not in (ids[0], edited)
+    block = _block(case, new_ids[0])
+    assert block.optimized_text is None
+    assert block.optimization_status == "not_requested"
+    assert block.speech_plan_json == prepared.speech_plan_json
+    assert _takes_of(case, new_ids[0]) == []
+
+
+def test_a_record_with_its_own_pause_or_spoken_form_wins(case):
+    _, ids = _rebuild(case, SENTENCES)
+    prepared = _block(case, ids[0])
+    edited = _manual_pause(case, ids)
+    _, paused_ids = _rebuild(
+        case, [{"text": SENTENCES[0], "silence_after_ms": 500}, *SENTENCES[1:]], force_new=True
+    )
+    assert paused_ids[0] != edited
+    paused = _block(case, paused_ids[0])
+    assert paused.silence_after_ms == 500
+    assert paused.speech_plan_json["silence_override_ms"] == 500
+    assert PAUSE_BEFORE_OVERRIDE_KEY not in paused.speech_plan_json
+    # A pause the record supplied is no owner's edit: records without one give
+    # the block its prepared pause back.
+    _, unpaused_ids = _rebuild(case, SENTENCES, force_new=True)
+    unpaused = _block(case, unpaused_ids[0])
+    assert unpaused.silence_after_ms == prepared.silence_after_ms
+    assert "silence_override_ms" not in unpaused.speech_plan_json
+    assert PAUSE_BEFORE_OVERRIDE_KEY not in unpaused.speech_plan_json
+    assert unpaused.speech_plan_json == prepared.speech_plan_json
+
+    _, ids = _rebuild(case, SENTENCES, force_new=True)
+    edited = _spoken_form(case, ids)
+    _, spoken_ids = _rebuild(
+        case,
+        [{"text": SENTENCES[0], "tts_optimized_sentence": "Its own words."}, *SENTENCES[1:]],
+        force_new=True,
+    )
+    assert spoken_ids[0] != edited
+    spoken = _block(case, spoken_ids[0])
+    assert (spoken.optimized_text, spoken.optimization_status) == ("Its own words.", "optimized")
+    assert "compiled_text" not in spoken.speech_plan_json
