@@ -687,6 +687,160 @@ def test_a_shared_block_keeps_its_id_and_every_listing_plan_still_fits(book):
     assert manifest[EDITED] == PAUSE_MS
 
 
+def _older_plan_entries(book: dict) -> dict[str, Any]:
+    """What the older revision's adopted plan holds, with the plans' own ids."""
+
+    with book["services"]["database"].session() as session:
+        return {
+            plan.id: (
+                plan.status,
+                plan.base_signature,
+                performance_entries.unit_map(session, plan),
+                performance_entries.annotations(session, plan),
+            )
+            for plan in session.scalars(
+                select(m.PerformancePlan).where(
+                    m.PerformancePlan.plan_revision_id == book["revision_id"]
+                )
+            )
+        }
+
+
+def test_a_shared_block_edit_leaves_an_older_revision_whose_plan_does_not_fit_alone(book):
+    copied = _edit_copy(book)
+    block_id = book["segment_ids"][EDITED]
+    # Only the older revision lists the last block's original; a text change there
+    # leaves its adopted plan stale, as an edit outside the plan would.
+    with copied["services"]["database"].session() as session:
+        plan_blocks.block_in_revision(
+            session, book["revision_id"], book["segment_ids"][3]
+        ).text = "Changed behind the plan."
+    with copied["services"]["database"].session() as session:
+        assert adopted_plan_fits(session, book["revision_id"]) is False
+        assert adopted_plan_fits(session, copied["copy_revision_id"]) is True
+    older_before = _older_plan_entries(copied)
+    assert older_before
+
+    outcome = _single(copied, block_id, silence_after_ms=PAUSE_MS)
+
+    assert outcome.result["id"] == block_id
+    assert _pause_of(copied, block_id)[1]["silence_override_ms"] == PAUSE_MS
+    with copied["services"]["database"].session() as session:
+        assert adopted_plan_fits(session, book["revision_id"]) is False
+        assert adopted_plan_fits(session, copied["copy_revision_id"]) is True
+    assert _older_plan_entries(copied) == older_before
+    # The active revision's plan followed the block.
+    assert _state(copied)["fits"][copied["copy_revision_id"]] is True
+
+
+def test_a_shared_block_edit_leaves_an_older_revision_without_a_plan_alone(book):
+    copied = _edit_copy(book)
+    block_id = book["segment_ids"][EDITED]
+    with copied["services"]["database"].session() as session:
+        for plan in session.scalars(
+            select(m.PerformancePlan).where(
+                m.PerformancePlan.plan_revision_id == book["revision_id"]
+            )
+        ):
+            plan.status = "superseded"
+    with copied["services"]["database"].session() as session:
+        assert adopted_plan_fits(session, book["revision_id"]) is None
+    older_before = _older_plan_entries(copied)
+
+    outcome = _single(copied, block_id, silence_after_ms=PAUSE_MS)
+
+    assert outcome.result["id"] == block_id
+    assert _pause_of(copied, block_id)[1]["silence_override_ms"] == PAUSE_MS
+    with copied["services"]["database"].session() as session:
+        assert adopted_plan_fits(session, book["revision_id"]) is None
+        assert adopted_plan_fits(session, copied["copy_revision_id"]) is True
+    assert _older_plan_entries(copied) == older_before
+
+
+def test_the_api_refuses_a_pause_above_the_mcp_ceiling_and_leaves_a_stored_one_alone(book):
+    from pandrator.web.schemas import SEGMENT_PAUSE_MAX_MS
+    from pandrator_mcp.schemas.generation import MAX_SEGMENT_PAUSE_MS
+
+    assert SEGMENT_PAUSE_MAX_MS == MAX_SEGMENT_PAUSE_MS == 60_000
+    block_id = book["segment_ids"][EDITED]
+    before = _state(book)
+    application = FlaskApplication(book)
+    for changes in ({"silence_after_ms": 60_001}, {"silence_after_ms": 2**31}):
+        with pytest.raises(ApplicationError) as single:
+            application.update_generation_segment(
+                block_id,
+                changes=changes,
+                expected_revision=_block(book, block_id).revision,
+                idempotency_key=str(uuid.uuid4()),
+            )
+        assert single.value.status == 422
+        assert "60000" in str(single.value.body)
+        with pytest.raises(ApplicationError) as batch:
+            application.update_generation_segments(
+                book["session_id"],
+                updates=[
+                    {
+                        "id": block_id,
+                        "revision": _block(book, block_id).revision,
+                        "changes": changes,
+                    }
+                ],
+                idempotency_key=str(uuid.uuid4()),
+            )
+        assert batch.value.status == 422
+        assert "60000" in str(batch.value.body)
+    assert _state(book) == before
+    # The ceiling itself is allowed.
+    _single(book, block_id, silence_after_ms=60_000)
+    assert _pause_of(book, block_id)[0] == 60_000
+    # A stored pause above it, from before the ceiling, is read and assembled as it was.
+    with book["services"]["database"].session() as session:
+        row = plan_blocks.block_by_id(session, block_id)
+        row.silence_after_ms = 90_000
+        row.speech_plan_json = {**row.speech_plan_json, "silence_override_ms": 90_000}
+    assert _pauses(book)[EDITED] == 90_000
+    assert _block(book, block_id).silence_after_ms == 90_000
+    # Re-assembling the run gives the stored pause too.
+    _assembly_id, manifest = _assemble(book, book["run_id"])
+    assert manifest[EDITED] == 90_000
+    # An edit that does not touch it is not refused for it.
+    application.update_generation_segment(
+        block_id,
+        changes={"marked": True},
+        expected_revision=_block(book, block_id).revision,
+        idempotency_key=str(uuid.uuid4()),
+    )
+    assert _block(book, block_id).silence_after_ms == 90_000
+
+
+def test_the_batch_clear_flag_is_refused_with_a_pause_and_a_bare_null_still_clears(book):
+    block_id = book["segment_ids"][EDITED]
+    with pytest.raises(ValidationError, match="clear_silence_after"):
+        UpdateGenerationSegmentBatchItem.model_validate(
+            {
+                "id": block_id,
+                "revision": 1,
+                "changes": {"silence_after_ms": 10, "clear_silence_after": True},
+            }
+        )
+    # The flag alone is a change; false by itself is not.
+    UpdateGenerationSegmentBatchItem.model_validate(
+        {"id": block_id, "revision": 1, "changes": {"clear_silence_after": True}}
+    )
+    with pytest.raises(ValidationError, match="at least one supported field"):
+        UpdateGenerationSegmentBatchItem.model_validate(
+            {"id": block_id, "revision": 1, "changes": {"clear_silence_after": False}}
+        )
+    stored_before, plan_before = _pause_of(book, block_id)
+    _batch(book, {block_id: {"silence_after_ms": PAUSE_MS}})
+    assert _pause_of(book, block_id)[0] == PAUSE_MS
+    _batch(book, {block_id: {"clear_silence_after": True}})
+    assert _pause_of(book, block_id) == (stored_before, plan_before)
+    _batch(book, {block_id: {"silence_after_ms": PAUSE_MS}})
+    _batch(book, {block_id: {"silence_after_ms": None}})
+    assert _pause_of(book, block_id) == (stored_before, plan_before)
+
+
 def test_a_reviewed_revision_keeps_its_review_whose_hash_no_longer_matches(book):
     block_id = book["segment_ids"][EDITED]
     with book["services"]["database"].session() as session:

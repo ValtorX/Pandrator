@@ -12,6 +12,7 @@ from ..schemas.generation import (
     AdoptSubtitleSourceInput,
     AssembleGenerationRunInput,
     GenerateSpeechPlanInput,
+    GenerationSegmentBatchChangesInput,
     ListGenerationSegmentsInput,
     ListSpeechPlanRevisionsInput,
     PrepareSpeechPlanInput,
@@ -647,6 +648,14 @@ def update_generation_segment(
     )
 
 
+def _batch_changes(changes: GenerationSegmentBatchChangesInput) -> dict[str, Any]:
+    """The API's changes for one batch item: the clear flag becomes a null pause."""
+    result = changes.model_dump(mode="json", exclude_unset=True)
+    if result.pop("clear_silence_after", False):
+        result["silence_after_ms"] = None
+    return result
+
+
 def update_generation_segments(
     runtime: McpRuntime,
     arguments: UpdateGenerationSegmentsInput,
@@ -655,7 +664,7 @@ def update_generation_segments(
         {
             "id": item.id,
             "revision": item.revision,
-            "changes": item.changes.model_dump(mode="json", exclude_unset=True),
+            "changes": _batch_changes(item.changes),
         }
         for item in arguments.updates
     ]

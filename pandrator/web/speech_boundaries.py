@@ -184,12 +184,28 @@ def default_record_pause(record: dict, settings: dict, *, is_subtitle: bool = Fa
 _BREAK_SETTINGS = {"chapter": "chapter_silence_ms", "scene": "scene_silence_ms"}
 
 
-def boundary_pause(boundary: str | None, stored_ms: int, audio: Mapping[str, Any]) -> int:
+def _own_chapter_boundary(boundary: str | None, node_kind: str | None) -> bool:
+    """A chapter marker ending on a chapter boundary: it gets the title pause, not the chapter's.
+
+    The chapter pause already falls before the title, and the title pause follows it.
+    """
+    return boundary == "chapter" and node_kind == "chapter_marker"
+
+
+def boundary_pause(
+    boundary: str | None,
+    stored_ms: int,
+    audio: Mapping[str, Any],
+    node_kind: str | None = None,
+) -> int:
     """The pause a markup boundary gives; with no boundary, the block's stored pause.
 
     Chapter and scene boundaries take the longer of the paragraph pause and their
-    break setting, so the speech preview agrees with ``apply_break_pauses``.
+    break setting, as ``apply_break_pauses`` does. A chapter marker's own chapter
+    boundary counts as a paragraph one.
     """
+    if _own_chapter_boundary(boundary, node_kind):
+        boundary = "paragraph"
     if boundary == "continuation":
         return 0
     if boundary == "dialogue_turn":
@@ -334,7 +350,7 @@ def apply_break_pauses(
     """Raise a resolved pause to the chapter and scene pauses that apply; the longest wins."""
     if node_kind == "subtitle_cue":
         return pause
-    if boundary in _BREAK_SETTINGS:
+    if boundary in _BREAK_SETTINGS and not _own_chapter_boundary(boundary, node_kind):
         pause = max(pause, _setting_ms(audio, _BREAK_SETTINGS[boundary]))
     if before_marker:
         pause = max(pause, _setting_ms(audio, _BREAK_SETTINGS["chapter"]))
@@ -360,7 +376,7 @@ def block_pause(
     """
     if block.override is not None:
         return max(0, int(block.override))
-    pause = boundary_pause(boundary, block.stored_ms, audio)
+    pause = boundary_pause(boundary, block.stored_ms, audio, block.node_kind)
     if boundary is None and block.pause_kind in {"clause", "sentence", "paragraph"}:
         key = f"{block.pause_kind}_silence_ms"
         pause = max(0, int(audio.get(key, block.stored_ms)))
@@ -769,6 +785,66 @@ def freeze_current_boundaries(
                 snapshot.pop(key, None)
     freeze_boundaries(session, revision_id, snapshot, segments=rows)
     return snapshot.get("speech_boundaries", {})
+
+
+def preview_block_pause(
+    session,
+    row: m.GenerationSegment,
+    boundary: str | None,
+    audio: Mapping[str, Any],
+    tts: Mapping[str, Any],
+    *,
+    saved_markup: bool,
+) -> int:
+    """The pause the speech preview shows for ``row``, as the playlist resolves it.
+
+    With the saved markup the pause is ``freeze_current_boundaries`` over the row and
+    its successor, the call the no-run playlist makes, so a manual pause, the pause
+    kind and the voice-change minimum all apply. With unsaved markup, or markup of a
+    plan the playlist does not read, the stored markup cannot give the boundary, so
+    ``block_pause`` takes the previewed ``boundary``; the voice-change minimum is then
+    the stored cast's. A subtitle cue, or a block of a session that is not an audiobook,
+    has no added pause, as in the playlist.
+    """
+    if row.node_kind == "subtitle_cue" or _audiobook_record(session, row.plan_revision_id) is None:
+        # The playlist gives a cue and a non-audiobook session no added pause.
+        return 0
+    segment = m.GenerationSegment
+    successor = session.scalars(
+        select(segment)
+        .where(
+            segment.plan_revision_id == row.plan_revision_id,
+            segment.removed.is_(False),
+            segment.ordinal > row.ordinal,
+        )
+        .order_by(segment.ordinal)
+        .limit(1)
+    ).first()
+    rows = [row] if successor is None else [row, successor]
+    try:
+        entries = freeze_current_boundaries(
+            session, row.plan_revision_id, audio, tts, segments=rows, cast_refusal="warn"
+        )
+    except ValueError:
+        # Stored markup of this block or its successor cannot be read; the previewed
+        # boundary stands on its own, with no voice-change minimum.
+        entries = {}
+    entry = entries.get(row.id)
+    if saved_markup and entry is not None:
+        return max(0, int(entry["silence_after_ms"]))
+    block = BoundaryBlock.from_row(row)
+    pause = block_pause(
+        block,
+        boundary,
+        before_marker=row.id in blocks_before_chapter_marker(session, row.plan_revision_id, [row]),
+        audio=audio,
+    )
+    after = entries.get(successor.id) if successor is not None else None
+    if entry is not None and after is not None and block.override is None:
+        left, right = entry.get("voices"), after.get("voices")
+        if left is not None and right is not None and left[1] != right[0]:
+            pause = max(pause, _setting_ms(audio, "voice_change_silence_ms"))
+    return pause
 
 
 # What freezing or rendering the current cast refuses with; the cast freeze itself

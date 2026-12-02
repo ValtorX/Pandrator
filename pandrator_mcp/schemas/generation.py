@@ -137,6 +137,14 @@ class GenerationSegmentBatchChangesInput(ToolInput):
         description=SEGMENT_PAUSE_DESCRIPTION
         + " An explicit null clears it, so the pause rules apply again.",
     )
+    clear_silence_after: bool = Field(
+        default=False,
+        description=(
+            "Set true to clear this block's manual pause, so the pause rules apply again; "
+            "an explicit silence_after_ms null clears it too. Do not combine the flag with "
+            "a silence_after_ms value; only re-assembly follows for the audio."
+        ),
+    )
 
     @field_validator("text")
     @classmethod
@@ -144,6 +152,14 @@ class GenerationSegmentBatchChangesInput(ToolInput):
         if value is not None and not value.strip():
             raise ValueError("text must not be blank.")
         return value
+
+    @model_validator(mode="after")
+    def validate_pause_clear(self):
+        if self.clear_silence_after and self.silence_after_ms is not None:
+            raise ValueError(
+                "clear_silence_after cannot be combined with silence_after_ms."
+            )
+        return self
 
 
 class UpdateGenerationSegmentBatchItem(ToolInput):
@@ -153,7 +169,10 @@ class UpdateGenerationSegmentBatchItem(ToolInput):
 
     @model_validator(mode="after")
     def require_changes(self) -> "UpdateGenerationSegmentBatchItem":
-        if not self.changes.model_fields_set:
+        supplied = set(self.changes.model_fields_set)
+        if not self.changes.clear_silence_after:
+            supplied.discard("clear_silence_after")
+        if not supplied:
             raise ValueError("changes must contain at least one supported field.")
         for field_name in ("text", "removed"):
             if field_name in self.changes.model_fields_set and getattr(self.changes, field_name) is None:

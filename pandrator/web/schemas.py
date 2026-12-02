@@ -848,6 +848,11 @@ class GenerationPlanTopologyRequest(StrictModel):
         return self
 
 
+# The longest manual pause a block can be given, in milliseconds. ``pandrator_mcp``
+# cannot import it, so it keeps its own copy; a test pins the two equal.
+SEGMENT_PAUSE_MAX_MS = 60_000
+
+
 class GenerationSegmentUpdate(StrictModel):
     text: str | None = Field(default=None, min_length=1)
     optimized_text: str | None = None
@@ -861,9 +866,10 @@ class GenerationSegmentUpdate(StrictModel):
     silence_after_ms: int | None = Field(
         default=None,
         ge=0,
+        le=SEGMENT_PAUSE_MAX_MS,
         description=(
-            "The block's manual pause after it, in milliseconds; it overrides the pause "
-            "rules. Null clears it, so the rules apply again. Changed alone (or with marked) "
+            "The block's manual pause after it, in milliseconds (0-60000); it overrides the "
+            "pause rules. Null clears it, so the rules apply again. Changed alone (or with marked) "
             "on the active plan revision, it keeps the block, the revision and their audio: "
             "the audio needs only re-assembly, and a reviewed revision reads as unreviewed "
             "until it is reviewed again."

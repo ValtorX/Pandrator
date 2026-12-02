@@ -470,7 +470,7 @@ def register_generation_execution_tools(
         ],
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
-        """Atomically update reviewed speech text, exclude/restore blocks or set manual pauses. All supplied segment revisions must match; retained source subtitles and audio history are unchanged. changes.silence_after_ms sets a block's manual pause and an explicit null clears it; pause-only changes keep the speech-plan revision and its audio, so the audio needs only re-assembly; a reviewed speech plan reads as unreviewed until it is reviewed again."""
+        """Atomically update reviewed speech text, exclude/restore blocks or set manual pauses. All supplied segment revisions must match; retained source subtitles and audio history are unchanged. changes.silence_after_ms sets a block's manual pause (0-60000 ms); changes.clear_silence_after=true or an explicit silence_after_ms null clears it, and the flag cannot be combined with a pause value; pause-only changes keep the speech-plan revision and its audio, so the audio needs only re-assembly; a reviewed speech plan reads as unreviewed until it is reviewed again."""
 
         return response(_call_with_validated_input(
             update_generation_segments,

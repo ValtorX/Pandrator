@@ -482,14 +482,22 @@ def test_chapter_boundary_after_markup_gets_the_chapter_pause_without_title_paus
         # Both marks on one block: one pause, the longest.
         segments[1].node_kind = "chapter_marker"
         assert _frozen_pauses(session, case, CHAPTER_AUDIO)[0] == [3000, 1750, 700]
-        # A marker that also ends its chapter takes the longer of the two.
+        # A marker whose own markup ends a chapter gets the title pause, not the chapter
+        # pause: the chapter pause already falls before the title.
         segments[1].speech_plan_json = {
             "speech_xml": (
                 f'<segment id="{segments[1].id}" boundary_after="chapter">'
                 f"{segments[1].text}</segment>"
             )
         }
+        assert _frozen_pauses(session, case, CHAPTER_AUDIO)[0] == [3000, 1750, 700]
+        # The same markup on a block that is not a marker still gets the chapter pause.
+        segments[1].node_kind = "speech"
         assert _frozen_pauses(session, case, CHAPTER_AUDIO)[0] == [3000, 3000, 700]
+        # The title pause is raised by the paragraph pause, the longest wins.
+        segments[1].node_kind = "chapter_marker"
+        audio = CHAPTER_AUDIO | {"paragraph_silence_ms": 2200}
+        assert _frozen_pauses(session, case, audio)[0] == [3000, 2200, 700]
 
 
 def test_voice_change_minimum_still_applies_after_the_chapter_rule(case):
