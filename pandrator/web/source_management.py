@@ -17,7 +17,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from . import models as m
-from .access.contracts import ProjectAction
+from .access.contracts import AccessDenied, ProjectAction
 from .access.current_session_policy import require_current_session_access
 from .access.source_management_policy import (
     require_source_change_access,
@@ -28,7 +28,8 @@ from .artifact_selection import select_source_path
 from .artifacts import sha256_file
 from .projects.identity import session_project
 from .projects.source_identity import validate_source_attachment
-from .settings_policy import RevisionConflict
+from .settings_identity import workspace_setting_in_workspace
+from .settings_policy import BUILTIN_DEFAULTS, RevisionConflict, _merge
 from .source_resolution import (
     classify_source,
     resolve_media_source,
@@ -230,15 +231,451 @@ def _protected_artifacts(session, session_id: str) -> set[str]:
     return protected
 
 
-def _impact(
-    session, session_id: str, role: str, new_source_asset_id: str | None
+_COMPARABLE_EXTENSIONS = frozenset({".txt", ".epub", ".pdf"})
+
+
+def _effective_section_settings(
+    session, session_id: str, workspace_id: str, section: str
 ) -> dict[str, Any]:
+    workspace_value: dict[str, Any] = {}
+    workspace_setting = workspace_setting_in_workspace(
+        session, workspace_id, f"defaults.{section}"
+    )
+    if workspace_setting is not None and isinstance(workspace_setting.value_json, dict):
+        workspace_value = workspace_setting.value_json
+    session_value: dict[str, Any] = {}
+    session_setting = session.get(m.SessionSetting, (session_id, section))
+    if session_setting is not None and isinstance(session_setting.value_json, dict):
+        session_value = session_setting.value_json
+    return _merge(BUILTIN_DEFAULTS[section], workspace_value, session_value)
+
+
+def _effective_source_cleaning_settings(
+    session, session_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Effective clean_source settings (mirroring workflow_resolution) and source_cleaning section."""
+    project = session_project(session, session_id)
+    cleaning_section = _effective_section_settings(
+        session, session_id, project.workspace_id, "source_cleaning"
+    )
+    text_section = _effective_section_settings(
+        session, session_id, project.workspace_id, "text"
+    )
+    effective = dict(cleaning_section)
+    for key in ("remove_footnotes", "filter_citations"):
+        if key in text_section:
+            effective[key] = text_section[key]
+    return effective, cleaning_section
+
+
+def _comparable_extension(*, kind: str, name: str, path: Path) -> str:
+    for candidate in (path.suffix.lower(), Path(name).suffix.lower()):
+        if candidate in _COMPARABLE_EXTENSIONS:
+            return candidate
+    normalized = str(kind or "").lower().lstrip(".")
+    if f".{normalized}" in _COMPARABLE_EXTENSIONS:
+        return f".{normalized}"
+    return ""
+
+
+def _asset_snapshot(asset: m.SourceAsset | None) -> dict[str, Any] | None:
+    if asset is None:
+        return None
+    return {
+        "id": asset.id,
+        "artifact_id": asset.artifact_id,
+        "content_hash": asset.content_hash,
+        "display_name": asset.display_name,
+        "kind": asset.kind,
+        "mime_type": asset.mime_type,
+        "state": asset.state,
+    }
+
+
+def _text_match_cache_key(
+    current_artifact_id: str,
+    current_content_hash: str,
+    replacement_artifact_id: str,
+    replacement_content_hash: str,
+    current_ext: str,
+    replacement_ext: str,
+    cleaning_settings: dict[str, Any],
+) -> tuple[str, str, str, str, str, str, str]:
+    return (
+        current_artifact_id,
+        current_content_hash,
+        replacement_artifact_id,
+        replacement_content_hash,
+        current_ext,
+        replacement_ext,
+        _digest(cleaning_settings),
+    )
+
+
+def _extract_comparable_text(
+    path: Path,
+    *,
+    kind: str,
+    name: str,
+    settings: dict[str, Any],
+) -> str | None:
+    if not path.is_file():
+        return None
+    extension = _comparable_extension(kind=kind, name=name, path=path)
+    if not extension:
+        return None
+    try:
+        if extension == ".txt":
+            text = path.read_text(encoding="utf-8-sig")
+        elif extension == ".epub":
+            from pandrator.logic import file_handler
+
+            text = file_handler.extract_text_from_epub(
+                str(path),
+                remove_footnotes=bool(settings.get("remove_footnotes", False)),
+                filter_citations=bool(settings.get("filter_citations", True)),
+                epub_table_mode=settings.get("epub_table_mode", "headers"),
+                epub_image_mode=settings.get("epub_image_mode", "descriptions"),
+            )
+        elif extension == ".pdf":
+            if path.suffix.lower() != ".pdf":
+                return None
+            from pandrator.logic import source_cleaning
+
+            effective_ocr_mode = source_cleaning.PDFIngestionConfig(
+                ocr_mode=str(settings.get("pdf_ocr_mode") or "auto"),
+            ).normalized().ocr_mode
+            if effective_ocr_mode == "force":
+                return None
+            pdf_config = source_cleaning.PDFIngestionConfig(
+                ocr_mode="never",
+                use_cache=False,
+            )
+            document = source_cleaning.build_source_document(
+                str(path),
+                pdf_config=pdf_config,
+                artifact_dir=None,
+            )
+            if effective_ocr_mode == "auto":
+                ingestion = document.attributes.get("pdf_ingestion")
+                pages = ingestion.get("pages") if isinstance(ingestion, dict) else None
+                if isinstance(pages, list) and any(
+                    isinstance(page, dict)
+                    and isinstance(page.get("native_diagnostics"), dict)
+                    and bool(page["native_diagnostics"].get("auto_ocr"))
+                    for page in pages
+                ):
+                    return None
+            operations = source_cleaning.propose_deterministic_operations(
+                document,
+                remove_footnotes=bool(settings.get("remove_footnotes", False)),
+                remove_toc=bool(settings.get("pdf_remove_toc", True)),
+                remove_repeated_marginals=bool(
+                    settings.get("pdf_remove_repeated_marginals", True)
+                ),
+            )
+            text = source_cleaning.apply_cleaning_operations(
+                document, operations
+            ).cleaned_text
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - corrupt or unreadable sources fall back to destructive reset
+        return None
+    if not isinstance(text, str):
+        return None
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return normalized if normalized.strip() else None
+
+
+def precompute_source_change_text_match(
+    services,
+    session_id: str,
+    *,
+    role: str,
+    new_source_asset_id: str | None,
+) -> tuple[tuple[str, ...], bool] | None:
+    """Compute primary-document extracted-text equality outside a write transaction."""
+    if role != "primary" or not new_source_asset_id:
+        return None
+    try:
+        with services.database.snapshot_session() as session:
+            require_source_change_access(
+                session, session_id, source_asset_id=new_source_asset_id
+            )
+            asset = session.get(m.SourceAsset, new_source_asset_id)
+            if asset is None or asset.state != "current" or not asset.artifact_id:
+                return None
+            validate_source_attachment(session, session_id, asset)
+            current_primary = resolve_primary_source(session, session_id)
+            if (
+                current_primary.artifact is None
+                or current_primary.artifact.state == "deleted"
+                or current_primary.profile != "document"
+            ):
+                return None
+            replacement_profile = classify_source(
+                name=asset.display_name,
+                kind=asset.kind,
+                mime_type=asset.mime_type or "",
+            )
+            if replacement_profile != "document":
+                return None
+            replacement_artifact = session.get(m.Artifact, asset.artifact_id)
+            if replacement_artifact is None or replacement_artifact.state == "deleted":
+                return None
+            current_path = services.paths.managed_path(
+                current_primary.artifact.relative_path
+            )
+            replacement_path = services.paths.managed_path(
+                replacement_artifact.relative_path
+            )
+            current_artifact_id = current_primary.artifact.id
+            current_content_hash = str(current_primary.artifact.content_hash or "")
+            current_kind = current_primary.kind
+            current_name = current_primary.name
+            replacement_artifact_id = replacement_artifact.id
+            replacement_content_hash = str(replacement_artifact.content_hash or "")
+            replacement_kind = asset.kind
+            replacement_name = asset.display_name
+            cleaning_settings, _ = _effective_source_cleaning_settings(
+                session, session_id
+            )
+    except (AccessDenied, KeyError, OSError, ValueError):
+        return None
+    if not current_path.is_file() or not replacement_path.is_file():
+        return None
+    current_ext = _comparable_extension(
+        kind=current_kind, name=current_name, path=current_path
+    )
+    replacement_ext = _comparable_extension(
+        kind=replacement_kind, name=replacement_name, path=replacement_path
+    )
+    key = _text_match_cache_key(
+        current_artifact_id,
+        current_content_hash,
+        replacement_artifact_id,
+        replacement_content_hash,
+        current_ext,
+        replacement_ext,
+        cleaning_settings,
+    )
+    if current_content_hash and current_content_hash == replacement_content_hash:
+        return (key, True)
+    if not current_ext or current_ext != replacement_ext:
+        return (key, False)
+    current_text = _extract_comparable_text(
+        current_path,
+        kind=current_kind,
+        name=current_name,
+        settings=cleaning_settings,
+    )
+    if current_text is None:
+        return (key, False)
+    replacement_text = _extract_comparable_text(
+        replacement_path,
+        kind=replacement_kind,
+        name=replacement_name,
+        settings=cleaning_settings,
+    )
+    return (key, replacement_text is not None and current_text == replacement_text)
+
+
+def _same_extracted_text(
+    session,
+    paths,
+    current_primary,
+    replacement_asset: m.SourceAsset,
+    cleaning_settings: dict[str, Any],
+    *,
+    precomputed_text_match: tuple[tuple[str, ...], bool] | None = None,
+) -> bool:
+    if (
+        paths is None
+        or current_primary.artifact is None
+        or current_primary.artifact.state == "deleted"
+        or current_primary.profile != "document"
+        or replacement_asset.state != "current"
+        or not replacement_asset.artifact_id
+    ):
+        return False
+    replacement_profile = classify_source(
+        name=replacement_asset.display_name,
+        kind=replacement_asset.kind,
+        mime_type=replacement_asset.mime_type or "",
+    )
+    if replacement_profile != "document":
+        return False
+    replacement_artifact = session.get(m.Artifact, replacement_asset.artifact_id)
+    if replacement_artifact is None or replacement_artifact.state == "deleted":
+        return False
+    try:
+        current_path = paths.managed_path(current_primary.artifact.relative_path)
+        replacement_path = paths.managed_path(replacement_artifact.relative_path)
+    except (OSError, ValueError):
+        return False
+    if not current_path.is_file() or not replacement_path.is_file():
+        return False
+    current_ext = _comparable_extension(
+        kind=current_primary.kind, name=current_primary.name, path=current_path
+    )
+    replacement_ext = _comparable_extension(
+        kind=replacement_asset.kind,
+        name=replacement_asset.display_name,
+        path=replacement_path,
+    )
+    cache_key = _text_match_cache_key(
+        current_primary.artifact.id,
+        str(current_primary.artifact.content_hash or ""),
+        replacement_artifact.id,
+        str(replacement_artifact.content_hash or ""),
+        current_ext,
+        replacement_ext,
+        cleaning_settings,
+    )
+    if precomputed_text_match is not None and precomputed_text_match[0] == cache_key:
+        return precomputed_text_match[1]
+    if (
+        current_primary.artifact.content_hash
+        and current_primary.artifact.content_hash == replacement_artifact.content_hash
+    ):
+        return True
+    if not current_ext or current_ext != replacement_ext:
+        return False
+    current_text = _extract_comparable_text(
+        current_path,
+        kind=current_primary.kind,
+        name=current_primary.name,
+        settings=cleaning_settings,
+    )
+    if current_text is None:
+        return False
+    replacement_text = _extract_comparable_text(
+        replacement_path,
+        kind=replacement_asset.kind,
+        name=replacement_asset.display_name,
+        settings=cleaning_settings,
+    )
+    if replacement_text is None:
+        return False
+    return current_text == replacement_text
+
+
+_LINEAGE_CHAIN_LIMIT = 50
+
+
+def _derives_from_in_session(
+    session, source_id: str, artifact_id: str, role: str
+) -> bool:
+    current_id = artifact_id
+    seen = {artifact_id}
+    for _ in range(_LINEAGE_CHAIN_LIMIT):
+        if session.get(m.ArtifactEdge, (source_id, current_id)) is not None:
+            return True
+        parent = session.scalar(
+            select(m.Artifact)
+            .join(m.ArtifactEdge, m.ArtifactEdge.parent_artifact_id == m.Artifact.id)
+            .where(
+                m.ArtifactEdge.child_artifact_id == current_id,
+                m.Artifact.role == role,
+                m.Artifact.id.not_in(seen),
+            )
+            .order_by(m.Artifact.created_at.desc(), m.Artifact.id)
+            .limit(1)
+        )
+        if parent is None:
+            return False
+        metadata = parent.metadata_json if isinstance(parent.metadata_json, dict) else {}
+        if str(metadata.get("source_artifact_id") or "") == source_id:
+            return True
+        seen.add(parent.id)
+        current_id = parent.id
+    return False
+
+
+def _carry_primary_lineage(
+    session,
+    session_id: str,
+    old_primary_artifact_id: str | None,
+    new_primary_artifact_id: str | None,
+) -> None:
+    if (
+        not old_primary_artifact_id
+        or not new_primary_artifact_id
+        or old_primary_artifact_id == new_primary_artifact_id
+    ):
+        return
+
+    live_artifacts = list(
+        session.scalars(
+            select(m.Artifact).where(
+                m.Artifact.session_id == session_id,
+                m.Artifact.state != "deleted",
+                m.Artifact.id.not_in((old_primary_artifact_id, new_primary_artifact_id)),
+            )
+        )
+    )
+    if not live_artifacts:
+        return
+    live_ids = [artifact.id for artifact in live_artifacts]
+    old_linked = set(
+        session.scalars(
+            select(m.ArtifactEdge.child_artifact_id).where(
+                m.ArtifactEdge.parent_artifact_id == old_primary_artifact_id,
+                m.ArtifactEdge.child_artifact_id.in_(live_ids),
+            )
+        )
+    )
+    existing_new = set(
+        session.scalars(
+            select(m.ArtifactEdge.child_artifact_id).where(
+                m.ArtifactEdge.parent_artifact_id == new_primary_artifact_id,
+                m.ArtifactEdge.child_artifact_id.in_(live_ids),
+            )
+        )
+    )
+    for child in live_artifacts:
+        metadata = child.metadata_json if isinstance(child.metadata_json, dict) else {}
+        direct_child = (
+            child.id in old_linked
+            or str(metadata.get("source_artifact_id") or "") == old_primary_artifact_id
+        )
+        chained_cleaning = (
+            not direct_child
+            and child.role in ("extracted_text", "clean_text")
+            and _derives_from_in_session(
+                session, old_primary_artifact_id, child.id, child.role
+            )
+        )
+        if (direct_child or chained_cleaning) and child.id not in existing_new:
+            session.add(
+                m.ArtifactEdge(
+                    parent_artifact_id=new_primary_artifact_id,
+                    child_artifact_id=child.id,
+                    relation="derived_from",
+                )
+            )
+            existing_new.add(child.id)
+
+
+def _impact_with_base(
+    session,
+    session_id: str,
+    role: str,
+    new_source_asset_id: str | None,
+    *,
+    paths=None,
+    precomputed_text_match: tuple[tuple[str, ...], bool] | None = None,
+) -> tuple[dict[str, Any], str]:
+    asset = None
     if new_source_asset_id is not None:
         asset = session.get(m.SourceAsset, new_source_asset_id)
         if asset is None:
             raise KeyError(new_source_asset_id)
         validate_source_attachment(session, session_id, asset)
     status = _source_status(session, session_id)
+    cleaning_settings, cleaning_section = _effective_source_cleaning_settings(
+        session, session_id
+    )
     artifacts = list(
         session.scalars(
             select(m.Artifact).where(
@@ -281,7 +718,7 @@ def _impact(
         )
     )
     protected = _protected_artifacts(session, session_id)
-    result = {
+    base_result = {
         "session_revision": status["session_revision"],
         "role": role,
         "new_source_asset_id": new_source_asset_id,
@@ -305,30 +742,83 @@ def _impact(
             "usage records",
         ],
     }
-    result["impact_token"] = _digest(
-        {
-            "result": result,
-            "primary": status["primary"],
-            "media": status["media"],
-            "artifacts": sorted(
-                (a.id, a.state, a.content_hash, str(a.updated_at)) for a in artifacts
-            ),
-            "owned": sorted(revision_rows, key=str),
-            "segments": sorted(tuple(row) for row in segments),
-        }
+    token_payload = {
+        "result": base_result,
+        "primary": status["primary"],
+        "media": status["media"],
+        "replacement_asset": _asset_snapshot(asset),
+        "artifacts": sorted(
+            (a.id, a.state, a.content_hash, str(a.updated_at)) for a in artifacts
+        ),
+        "owned": sorted(revision_rows, key=str),
+        "segments": sorted(tuple(row) for row in segments),
+        "source_cleaning": cleaning_settings,
+        "source_cleaning_section": cleaning_section,
+    }
+    base_token = _digest({**token_payload, "text_unchanged": False})
+    text_unchanged = False
+    if (
+        paths is not None
+        and role == "primary"
+        and status["primary"] is not None
+        and asset is not None
+    ):
+        current_primary = resolve_primary_source(session, session_id)
+        text_unchanged = _same_extracted_text(
+            session,
+            paths,
+            current_primary,
+            asset,
+            cleaning_settings,
+            precomputed_text_match=precomputed_text_match,
+        )
+    impact_token = (
+        _digest({**token_payload, "text_unchanged": True})
+        if text_unchanged
+        else base_token
+    )
+    result = {
+        **base_result,
+        "text_unchanged": text_unchanged,
+        "impact_token": impact_token,
+    }
+    if text_unchanged:
+        result["destructive"] = False
+        result["counts"] = {}
+        result["artifact_counts"] = {}
+        result["derived_files"] = 0
+        result["shared_files_retained"] = 0
+    return result, base_token
+
+
+def _impact(
+    session,
+    session_id: str,
+    role: str,
+    new_source_asset_id: str | None,
+    *,
+    paths=None,
+) -> dict[str, Any]:
+    result, _base_token = _impact_with_base(
+        session, session_id, role, new_source_asset_id, paths=paths
     )
     return result
 
 
 def preview_source_change(
-    session, session_id: str, role: str, new_source_asset_id: str | None
+    session,
+    session_id: str,
+    role: str,
+    new_source_asset_id: str | None,
+    *,
+    paths=None,
 ) -> dict[str, Any]:
     require_source_change_access(session, session_id, source_asset_id=new_source_asset_id)
     if role not in {"primary", "media"}:
         raise ValueError(
             "Source changes support the primary source or associated media."
         )
-    return _impact(session, session_id, role, new_source_asset_id)
+    return _impact(session, session_id, role, new_source_asset_id, paths=paths)
 
 
 def _validate_source(services, session, source_asset_id: str | None, role: str):
@@ -495,6 +985,7 @@ def change_source_in_session(
     new_source_asset_id: str | None,
     expected_revision: int,
     impact_token: str,
+    _precomputed_text_match: tuple[tuple[str, ...], bool] | None = None,
 ) -> dict[str, Any]:
     require_source_change_access(session, session_id, source_asset_id=new_source_asset_id)
     status = _source_status(session, session_id)
@@ -502,28 +993,40 @@ def change_source_in_session(
         raise RevisionConflict(
             "The session changed. Review the source-change warning again."
         )
-    impact = _impact(session, session_id, role, new_source_asset_id)
-    if impact["impact_token"] != impact_token:
+    impact, base_token = _impact_with_base(
+        session,
+        session_id,
+        role,
+        new_source_asset_id,
+        paths=services.paths,
+        precomputed_text_match=_precomputed_text_match,
+    )
+    token_valid = impact["impact_token"] == impact_token or (
+        bool(impact.get("text_unchanged")) and base_token == impact_token
+    )
+    if not token_valid:
         raise RevisionConflict(
             "The affected work changed. Review the source-change warning again."
         )
     assert_session_idle(session, session_id)
     asset = _validate_source(services, session, new_source_asset_id, role)
     current = status[role]
+    text_unchanged = bool(impact.get("text_unchanged"))
     if current and asset and current["content_hash"] == asset.content_hash:
-        return {**status, "unchanged": True}
+        return {**status, "unchanged": True, "text_unchanged": text_unchanged}
     if role == "media" and not status["subtitle"]["supported"]:
         raise ValueError(
             "Separate associated media is available for subtitle-first sessions."
         )
     if role == "primary":
-        session.execute(
-            delete(m.SessionSetting).where(
-                m.SessionSetting.session_id == session_id,
-                m.SessionSetting.section == "_recording_timing_review",
+        if not text_unchanged:
+            session.execute(
+                delete(m.SessionSetting).where(
+                    m.SessionSetting.session_id == session_id,
+                    m.SessionSetting.section == "_recording_timing_review",
+                )
             )
-        )
-        _reset_results(session, session_id)
+            _reset_results(session, session_id)
     else:
         _invalidate_recording_outputs(
             session, session_id, current["artifact_id"] if current else None
@@ -550,8 +1053,24 @@ def change_source_in_session(
         }
         timing.revision = (timing.revision or 0) + 1
     if asset is not None:
-        services.source_library.attach_in_session(
-            session, session_id, asset.id, role=role
+        if role == "primary" and text_unchanged:
+            services.source_library.attach_in_session(
+                session,
+                session_id,
+                asset.id,
+                role=role,
+                preserve_stage_selections=True,
+            )
+        else:
+            services.source_library.attach_in_session(
+                session, session_id, asset.id, role=role
+            )
+    if role == "primary" and text_unchanged and current and asset is not None:
+        _carry_primary_lineage(
+            session,
+            session_id,
+            current["artifact_id"],
+            asset.artifact_id,
         )
     record = session.get(m.SessionRecord, session_id)
     record.revision += 1
@@ -561,6 +1080,7 @@ def change_source_in_session(
     return {
         **_source_status(session, session_id),
         "unchanged": False,
+        "text_unchanged": text_unchanged,
         "removed": impact["counts"],
     }
 
@@ -583,11 +1103,17 @@ def start_new_source_session_in_session(
     if role != "primary":
         raise ValueError("Starting a new session applies to a primary-source change.")
     original = session.get(m.SessionRecord, session_id)
-    impact = _impact(session, session_id, role, new_source_asset_id)
+    impact, base_token = _impact_with_base(
+        session,
+        session_id,
+        role,
+        new_source_asset_id,
+        paths=services.paths,
+    )
     if (
         original is None
         or original.revision != expected_revision
-        or impact["impact_token"] != impact_token
+        or impact_token not in {impact["impact_token"], base_token}
     ):
         raise RevisionConflict(
             "The source selection changed. Review the source-change dialog again."

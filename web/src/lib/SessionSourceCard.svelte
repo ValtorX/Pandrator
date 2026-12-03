@@ -26,6 +26,10 @@
     type SessionSourceItem,
     type SourceChangeImpact
   } from './session-flow';
+  import {
+    sourceChangeAppliedMessage,
+    sourceChangeDialogCopy
+  } from './source-change-copy';
 
   let {
     sessionId,
@@ -105,19 +109,22 @@
     error = '';
     try {
       const change = pending;
-      await sessionFlowAction(sessionId, 'sources/change', {
+      const result = await sessionFlowAction<{
+        unchanged?: boolean;
+        text_unchanged?: boolean;
+      }>(sessionId, 'sources/change', {
         role: change.role,
         new_source_asset_id: change.sourceId,
         expected_revision: change.impact.session_revision,
         impact_token: change.impact.impact_token
       });
       pending = null;
-      message =
-        change.role === 'primary'
-          ? change.sourceId
-            ? 'Source replaced. The previous derived workflow has been reset.'
-            : 'Source removed and derived workflow reset.'
-          : 'Associated recording updated. Text and reusable speech are preserved; recording-dependent results require regeneration.';
+      message = sourceChangeAppliedMessage(
+        change.role,
+        change.sourceId,
+        result,
+        change.impact.destructive
+      );
       await load();
       await onchanged(message);
     } catch (caught) {
@@ -404,6 +411,12 @@
     onclose={() => (preview = null)}
   />{/if}
 {#if pending}
+  {@const dialogCopy = sourceChangeDialogCopy(
+    pending.role,
+    pending.sourceId,
+    pending.impact.destructive,
+    Boolean(pending.impact.text_unchanged)
+  )}
   <div class="fixed inset-0 z-[85] grid place-items-center bg-black/45 p-4">
     <div
       use:modalFocus={{
@@ -417,20 +430,12 @@
       class="surface max-h-[90vh] w-full max-w-xl overflow-auto rounded-3xl p-6"
     >
       <h2 id="source-reset-heading" class="text-xl font-semibold">
-        {pending.role === 'primary'
-          ? pending.sourceId
-            ? 'Replace source and reset this project?'
-            : 'Remove source and reset this project?'
-          : pending.sourceId
-            ? 'Use this associated recording?'
-            : 'Remove the associated recording?'}
+        {dialogCopy.heading}
       </h2>
       <p class="mt-4 text-sm leading-6">
-        {pending.role === 'primary'
-          ? 'The current source’s derived text versions, speech plans, generated takes, assemblies and exports will be removed from this project. This cannot be undone.'
-          : 'Subtitle text, corrections, translations, speech plans and reusable raw takes will be kept. Results tied to the old recording’s timing or soundtrack will need regeneration.'}
+        {dialogCopy.body}
       </p>
-      {#if pending.role === 'primary'}
+      {#if dialogCopy.showResetCounts}
         <p class="mt-3 rounded-xl bg-[var(--accent-soft)] p-3 text-sm">
           {pending.impact.counts.documents ?? 0} text documents · {pending
             .impact.counts.generation_plans ?? 0} speech-plan histories · {pending
@@ -462,13 +467,7 @@
           >{#if busy}<LoaderCircle
               class="animate-spin"
               size={16}
-            />{/if}{pending.role === 'primary'
-            ? pending.sourceId
-              ? 'Replace source and reset'
-              : 'Remove source and reset'
-            : pending.sourceId
-              ? 'Use recording'
-              : 'Remove recording'}</button
+            />{/if}{dialogCopy.confirmLabel}</button
         >
       </div>
     </div>

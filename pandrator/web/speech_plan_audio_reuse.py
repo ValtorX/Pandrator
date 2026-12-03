@@ -274,9 +274,21 @@ def _source_document(
     if (
         not isinstance(source_artifact_id, str)
         or not source_artifact_id.strip()
-        or source_artifact_id != target_artifact_id
+        or not isinstance(target_artifact_id, str)
+        or not target_artifact_id.strip()
     ):
         return False, None
+    if source_artifact_id != target_artifact_id:
+        from .speech_plan_source import revision_source_compatibility
+
+        target_artifact = session.get(m.Artifact, target_artifact_id)
+        if (
+            revision_source_compatibility(
+                session, ancestor.settings_json or {}, target_artifact
+            )
+            != "exact"
+        ):
+            return False, None
     return True, None
 
 

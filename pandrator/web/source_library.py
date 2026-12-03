@@ -169,6 +169,7 @@ class SourceLibraryService:
         *,
         role: str = "primary",
         expected_session_revision: int | None = None,
+        preserve_stage_selections: bool = False,
     ) -> dict[str, Any]:
         require_current_session_access(session, session_id, ProjectAction.EDIT)
         require_source_asset_access(session, source_asset_id, project_session_id=session_id)
@@ -248,7 +249,8 @@ class SourceLibraryService:
                 subtitle_revision = adopt_subtitle_source_in_session(
                     session, self.artifacts, session_id, asset.artifact_id
                 )
-            select_source_path(session, session_id, asset.artifact_id)
+            if not preserve_stage_selections:
+                select_source_path(session, session_id, asset.artifact_id)
         if expected_session_revision is not None:
             session_record.revision += 1
             session_record.updated_at = utcnow()

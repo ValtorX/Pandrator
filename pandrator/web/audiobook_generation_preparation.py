@@ -155,11 +155,24 @@ def validate_automatic_narration_refresh(
         )
     clean_id = str(payload.get("source_artifact_id") or "")
     clean = session.get(m.Artifact, clean_id)
+    selected_prepared_id = str(guard.get("selected_prepared_artifact_id") or "")
+    lineage_matches = bool(session.get(m.ArtifactEdge, (clean_id, source.id)))
+    if not lineage_matches and selected_prepared_id and selected_prepared_id != source.id:
+        from .speech_plan_source import revision_source_compatibility
+
+        selected_prepared = session.get(m.Artifact, selected_prepared_id)
+        lineage_matches = (
+            revision_source_compatibility(
+                session, revision.settings_json or {}, selected_prepared
+            )
+            == "exact"
+            and bool(session.get(m.ArtifactEdge, (clean_id, selected_prepared_id)))
+        )
     if (
         clean is None
         or clean.state == "deleted"
         or clean.content_hash != guard.get("source_content_hash")
-        or not session.get(m.ArtifactEdge, (clean_id, source.id))
+        or not lineage_matches
     ):
         raise RevisionConflict("The source text changed during narration preparation.")
 
@@ -221,6 +234,7 @@ def prepare_audiobook_generation(
                 "message": reason
                 or "The original block-length setting is unavailable. This plan’s existing blocks have been kept.",
             }
+        revision_settings = dict(revision.settings_json or {})
         guard = _capture_guard(services, session, record, revision, source)
         parent_ids = set(
             session.scalars(
@@ -231,12 +245,39 @@ def prepare_audiobook_generation(
         )
 
     selected = selected_text(services, session_id)
-    if not selected or selected.get("artifact_id") != source_id:
+    selected_id = str(selected.get("artifact_id") or "") if isinstance(selected, dict) else ""
+    if not selected_id:
         return {
             **response,
             "status": "preserved",
             "message": "The selected generation text differs from this plan's prepared text; the selected plan was preserved.",
         }
+    if selected_id != source_id:
+        from .speech_plan_source import revision_source_compatibility
+
+        with services.database.snapshot_session() as session:
+            selected_artifact = session.get(m.Artifact, selected_id)
+            compatible = (
+                revision_source_compatibility(
+                    session, revision_settings, selected_artifact
+                )
+                == "exact"
+            )
+            if compatible:
+                parent_ids |= set(
+                    session.scalars(
+                        select(m.ArtifactEdge.parent_artifact_id).where(
+                            m.ArtifactEdge.child_artifact_id == selected_id
+                        )
+                    )
+                )
+                guard["selected_prepared_artifact_id"] = selected_id
+        if not compatible:
+            return {
+                **response,
+                "status": "preserved",
+                "message": "The selected generation text differs from this plan's prepared text; the selected plan was preserved.",
+            }
     stage = services.workflows.resolve_stage(session_id, "prepare_text")
     if stage.source_artifact_id not in parent_ids:
         return {

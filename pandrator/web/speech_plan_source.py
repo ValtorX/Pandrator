@@ -118,18 +118,73 @@ def source_plan_settings(session: Session, artifact: Artifact | None) -> dict[st
     return settings
 
 
+class _SignatureReader:
+    """Lazy reader for a source artifact's subtitle signatures and prepared-text hash."""
+
+    def __init__(self, session: Session, artifact: Artifact | None) -> None:
+        self._session = session
+        self._artifact = artifact
+        self._signatures_loaded = False
+        self._signatures: dict[str, Any] | None = None
+        self._current_loaded = False
+        self._current: Artifact | None = None
+        self._prepared_hashes: dict[str, str | None] = {}
+
+    def __call__(self) -> dict[str, Any] | None:
+        if not self._signatures_loaded:
+            self._signatures = source_signatures(self._session, self._artifact)
+            self._signatures_loaded = True
+        return self._signatures
+
+    def _live_current(self) -> Artifact | None:
+        if not self._current_loaded:
+            if self._artifact is not None:
+                stored = self._session.get(Artifact, self._artifact.id)
+                if (
+                    stored is not None
+                    and stored.state != "deleted"
+                    and stored.role == "prepared_text"
+                    and stored.session_id
+                    and stored.content_hash
+                ):
+                    self._current = stored
+            self._current_loaded = True
+        return self._current
+
+    def matches_current(self, current_id: Any, current_hash: Any) -> bool:
+        live = self._live_current()
+        return (
+            live is not None
+            and live.id == current_id
+            and live.content_hash == current_hash
+        )
+
+    def prepared_text_hash(self, stored_id: str) -> str | None:
+        if not stored_id:
+            return None
+        current = self._live_current()
+        if current is None:
+            return None
+        if stored_id not in self._prepared_hashes:
+            stored = self._session.get(Artifact, stored_id)
+            if (
+                stored is not None
+                and stored.state != "deleted"
+                and stored.role == "prepared_text"
+                and stored.session_id == current.session_id
+                and stored.content_hash
+            ):
+                self._prepared_hashes[stored_id] = stored.content_hash
+            else:
+                self._prepared_hashes[stored_id] = None
+        return self._prepared_hashes[stored_id]
+
+
 def signature_reader(
     session: Session, artifact: Artifact | None
 ) -> Callable[[], dict[str, Any] | None]:
     """A callable that reads the current signatures once, when a comparison needs them."""
-    cache: list[dict[str, Any] | None] = []
-
-    def read() -> dict[str, Any] | None:
-        if not cache:
-            cache.append(source_signatures(session, artifact))
-        return cache[0]
-
-    return read
+    return _SignatureReader(session, artifact)
 
 
 def _field(source: Any, name: str) -> Any:
@@ -156,7 +211,8 @@ def plan_source_compatibility(
     """How a plan revision's source relates to the current one.
 
     ``exact``: the same artifact and content hash, or the same text and timing
-    in another artifact. ``timing_only``: the same text with different cue
+    in another artifact, or a same-session ``prepared_text`` artifact with an
+    identical content hash. ``timing_only``: the same text with different cue
     windows. ``incompatible``: anything else. A revision without a recorded
     source artifact keeps the old "compatible" reading; a revision without
     signatures can only reach ``exact`` or ``incompatible``.
@@ -177,6 +233,23 @@ def plan_source_compatibility(
         and (stored_hash is None or stored_hash == current_hash)
     ):
         return "exact"
+    current_role = _field(current, "role")
+    current_state = _field(current, "state")
+    if (
+        isinstance(current_signatures, _SignatureReader)
+        and current_role == "prepared_text"
+        and current_state != "deleted"
+        and isinstance(current_hash, str)
+        and current_hash
+        and current_signatures.matches_current(current_id, current_hash)
+    ):
+        candidate_hash = current_signatures.prepared_text_hash(str(stored_id))
+        if (
+            candidate_hash
+            and candidate_hash == current_hash
+            and (stored_hash is None or stored_hash == current_hash)
+        ):
+            return "exact"
     signatures = current_signatures() if callable(current_signatures) else current_signatures
     stored_text = settings.get("_source_text_signature")
     stored_timing = settings.get("_source_timing_signature")

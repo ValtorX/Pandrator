@@ -14,6 +14,8 @@ from pandrator.web.auth import BootstrapTokenStore
 from pandrator.web.settings_policy import RevisionConflict
 from pandrator.web.speech_plan_source import (
     plan_source_compatibility,
+    revision_source_compatibility,
+    signature_reader,
     source_plan_settings,
     source_signatures,
 )
@@ -405,3 +407,701 @@ def test_generation_start_keeps_a_plan_whose_subtitles_were_only_retimed(app_cas
         _start_generation(services, session_id, retimed, revision_id)
     with pytest.raises(RevisionConflict, match="different generation input"):
         _start_generation(services, session_id, reworded, revision_id)
+
+
+def _prepared_text_artifact(services, session_id: str, name: str, payload: str) -> m.Artifact:
+    with services.database.session() as db:
+        record = db.get(m.SessionRecord, session_id)
+        directory = services.paths.sessions / record.storage_key
+    directory.mkdir(parents=True, exist_ok=True)
+    path = services.artifacts.next_available_path(directory / name)
+    path.write_text(payload, encoding="utf-8")
+    return services.artifacts.register(
+        path, kind="json", role="prepared_text", session_id=session_id
+    )
+
+
+def test_same_session_identical_prepared_text_is_exact_with_or_without_stored_hash(app_case):
+    services, session_id = app_case
+    payload = '[{"text": "Chapter one. A spoken paragraph."}]\n'
+    first = _prepared_text_artifact(services, session_id, "prepared-1.json", payload)
+    second = _prepared_text_artifact(services, session_id, "prepared-2.json", payload)
+    assert first.id != second.id
+    assert first.content_hash == second.content_hash
+
+    with services.database.session() as db:
+        live_second = db.get(m.Artifact, second.id)
+        assert source_signatures(db, first) is None
+        assert source_plan_settings(db, first) == {}
+        # Pre-existing revision storing only _source_artifact_id (no _source_content_hash).
+        preexisting = {"_source_artifact_id": first.id}
+        assert revision_source_compatibility(db, preexisting, live_second) == "exact"
+        assert (
+            plan_source_compatibility(
+                preexisting, live_second, signature_reader(db, live_second)
+            )
+            == "exact"
+        )
+        # Revision storing both _source_artifact_id and _source_content_hash.
+        with_hash = {
+            "_source_artifact_id": first.id,
+            "_source_content_hash": first.content_hash,
+        }
+        assert revision_source_compatibility(db, with_hash, live_second) == "exact"
+
+
+def test_different_prepared_text_remains_incompatible(app_case):
+    services, session_id = app_case
+    first = _prepared_text_artifact(
+        services, session_id, "prepared-1.json", '[{"text": "First version."}]\n'
+    )
+    second = _prepared_text_artifact(
+        services, session_id, "prepared-2.json", '[{"text": "Changed version."}]\n'
+    )
+    assert first.content_hash != second.content_hash
+
+    with services.database.session() as db:
+        live_second = db.get(m.Artifact, second.id)
+        assert (
+            revision_source_compatibility(
+                db, {"_source_artifact_id": first.id}, live_second
+            )
+            == "incompatible"
+        )
+        assert (
+            revision_source_compatibility(
+                db,
+                {
+                    "_source_artifact_id": first.id,
+                    "_source_content_hash": first.content_hash,
+                },
+                live_second,
+            )
+            == "incompatible"
+        )
+
+
+def test_cross_session_or_deleted_prepared_text_with_same_hash_is_incompatible(app_case):
+    services, session_id = app_case
+    payload = '[{"text": "Shared identical prepared text."}]\n'
+    other_session = services.sessions.create(
+        "Other session", workflow_kind="audiobook", source_language="en"
+    )
+    current = _prepared_text_artifact(services, session_id, "current.json", payload)
+    foreign = _prepared_text_artifact(services, other_session.id, "foreign.json", payload)
+    deleted = _prepared_text_artifact(services, session_id, "deleted.json", payload)
+    with services.database.immediate_session() as db:
+        db.get(m.Artifact, deleted.id).state = "deleted"
+        record = db.get(m.SessionRecord, session_id)
+        directory = services.paths.sessions / record.storage_key
+    clean_path = directory / "clean.json"
+    clean_path.write_text(payload, encoding="utf-8")
+    wrong_role = services.artifacts.register(
+        clean_path, kind="json", role="clean_text", session_id=session_id
+    )
+
+    with services.database.session() as db:
+        live_current = db.get(m.Artifact, current.id)
+        for stored in (foreign, deleted, wrong_role):
+            assert (
+                revision_source_compatibility(
+                    db, {"_source_artifact_id": stored.id}, live_current
+                )
+                == "incompatible"
+            )
+            assert (
+                revision_source_compatibility(
+                    db,
+                    {
+                        "_source_artifact_id": stored.id,
+                        "_source_content_hash": stored.content_hash,
+                    },
+                    live_current,
+                )
+                == "incompatible"
+            )
+
+
+def test_prepared_text_hash_matching_requires_signature_reader():
+    current = SimpleNamespace(
+        id="prepared-2",
+        role="prepared_text",
+        state="current",
+        content_hash="same-hash",
+    )
+    revision = {
+        "_source_artifact_id": "prepared-1",
+        "_source_content_hash": "same-hash",
+    }
+    assert plan_source_compatibility(revision, current, None) == "incompatible"
+    assert plan_source_compatibility(revision, current, lambda: None) == "incompatible"
+
+
+def test_stale_current_object_diverging_from_live_db_is_incompatible(app_case):
+    services, session_id = app_case
+    payload = '[{"text": "Live prepared text."}]\n'
+    first = _prepared_text_artifact(services, session_id, "p1.json", payload)
+    second = _prepared_text_artifact(services, session_id, "p2.json", payload)
+    revision = {"_source_artifact_id": first.id}
+    with services.database.session() as db:
+        live_second = db.get(m.Artifact, second.id)
+        reader = signature_reader(db, live_second)
+        stale_hash = SimpleNamespace(
+            id=second.id,
+            role="prepared_text",
+            state="current",
+            content_hash="stale-hash",
+        )
+        stale_id = SimpleNamespace(
+            id="different-artifact-id",
+            role="prepared_text",
+            state="current",
+            content_hash=second.content_hash,
+        )
+        assert plan_source_compatibility(revision, stale_hash, reader) == "incompatible"
+        assert plan_source_compatibility(revision, stale_id, reader) == "incompatible"
+
+
+def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_path):
+    import threading
+    from unittest.mock import patch
+
+    from pandrator.web.artifact_selection import choose_artifact
+    from pandrator.web.project_readiness import enrich_project_payload
+    from pandrator.web.speech_plan_workspace import (
+        select_speech_plan,
+        speech_plan_status,
+    )
+    from pandrator.web.workspace_settings import WorkspaceSettingsService
+
+    bootstrap = BootstrapTokenStore()
+    app = create_app(data_root=tmp_path, testing=True, bootstrap_tokens=bootstrap)
+    services = app.extensions["pandrator"]["services"]
+    try:
+        record = services.sessions.create(
+            "Narration prepared text", workflow_kind="audiobook", source_language="en"
+        )
+        sid = record.id
+        upload_path = services.paths.uploads / "book.txt"
+        upload_path.write_text(
+            "[[Chapter 1]]\n\nThe lantern burned beside the window. Rain tapped on the glass.\n",
+            encoding="utf-8",
+        )
+        uploaded = services.artifacts.register(
+            upload_path,
+            kind="txt",
+            role="upload",
+            session_id=sid,
+            metadata={"original_filename": "book.txt"},
+        )
+        asset = services.source_library.ensure_for_artifact(
+            uploaded.id, display_name="book.txt", kind="txt"
+        )
+        services.source_library.attach(sid, asset.id)
+        WorkspaceSettingsService(services.database).update(
+            sid, "text", 0, {"audiobook_chunking": "manual", "max_sentence_length": 120}
+        )
+
+        def _segment(text: str, _options: dict, progress_callback=None):
+            return [
+                {"original_sentence": line.strip()}
+                for line in text.splitlines()
+                if line.strip()
+            ]
+
+        from sqlalchemy import select
+
+        with patch("pandrator.logic.text_preprocessor.preprocess_text", side_effect=_segment):
+            clean1 = services.workflow_handlers.clean_source(
+                services.workflows.resolve_stage(sid, "clean_source").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            assert clean1["artifact_id"]
+            prep1 = services.workflow_handlers.prepare_text(
+                services.workflows.resolve_stage(sid, "prepare_text").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            p1_id = prep1["artifact_id"]
+            with services.database.session() as db:
+                rev1_id = db.scalar(
+                    select(m.GenerationPlan.active_revision_id).where(
+                        m.GenerationPlan.session_id == sid
+                    )
+                )
+
+            # Re-run Clean source and Segment narration with unchanged text -> new P2, identical hash.
+            clean2 = services.workflow_handlers.clean_source(
+                services.workflows.resolve_stage(sid, "clean_source").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            assert clean2["artifact_id"] != clean1["artifact_id"]
+            prep2 = services.workflow_handlers.prepare_text(
+                services.workflows.resolve_stage(sid, "prepare_text").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            p2_id = prep2["artifact_id"]
+            with services.database.session() as db:
+                rev2_id = db.scalar(
+                    select(m.GenerationPlan.active_revision_id).where(
+                        m.GenerationPlan.session_id == sid
+                    )
+                )
+
+        assert p1_id != p2_id
+        with services.database.session() as db:
+            p1 = db.get(m.Artifact, p1_id)
+            p2 = db.get(m.Artifact, p2_id)
+            assert p1.content_hash == p2.content_hash
+            p2_hash = p2.content_hash
+            rev1_settings = db.get(m.GenerationPlanRevision, rev1_id).settings_json
+            assert rev1_settings["_source_artifact_id"] == p1_id
+            assert "_source_content_hash" not in rev1_settings
+            project_id = db.get(m.SessionRecord, sid).project_id
+
+        # Select rev1 while P2 remains the current selected prepared_text input.
+        with services.database.immediate_session() as db:
+            select_speech_plan(
+                db, sid, revision_id=rev1_id, expected_plan_revision_id=rev2_id
+            )
+
+        # Seed reusable takes on rev1 so reuse counts and downstream readers can be verified.
+        from pandrator.web.generation_audio_identity import IDENTITY_KEY
+
+        start_prep = services.generation.prepare_start(
+            sid, speech_plan_revision_id=rev1_id, retain_speech_inputs=False
+        )
+        identities = start_prep["frozen_snapshot"]["generation_audio_identities"]
+        with services.database.session() as db:
+            rec = db.get(m.SessionRecord, sid)
+            session_dir = services.paths.sessions / rec.storage_key
+            block_ids = list(
+                db.scalars(
+                    select(m.GenerationSegment.id)
+                    .where(
+                        m.GenerationSegment.plan_revision_id == rev1_id,
+                        m.GenerationSegment.removed.is_(False),
+                    )
+                    .order_by(m.GenerationSegment.ordinal)
+                )
+            )
+        session_dir.mkdir(parents=True, exist_ok=True)
+        for seg_id in block_ids:
+            take_path = session_dir / f"take-{seg_id}.wav"
+            take_path.write_bytes(b"RIFF" + b"\x00" * 40)
+            take_art = services.artifacts.register(
+                take_path,
+                kind="audio",
+                role="audio_take",
+                session_id=sid,
+                metadata={IDENTITY_KEY: identities[seg_id]},
+            )
+            with services.database.immediate_session() as db:
+                db.get(m.GenerationSegment, (rev1_id, seg_id)).status = "completed"
+                db.add(
+                    m.AudioTake(
+                        generation_segment_id=seg_id,
+                        artifact_id=take_art.id,
+                        kind="tts",
+                        status="completed",
+                        is_active=True,
+                    )
+                )
+
+        # 1. speech_plan_status agrees on exact, no warning, can_generate True, and full reuse.
+        status = speech_plan_status(services, sid)
+        assert status["selected_revision_id"] == rev1_id
+        assert status["current_input"]["artifact_id"] == p2_id
+        assert status["source_compatibility"] == "exact"
+        assert status["warning"] is None
+        assert status["can_generate"] is True
+        rev1_item = next(item for item in status["items"] if item["id"] == rev1_id)
+        assert rev1_item["compatible"] is True
+        assert rev1_item["source_compatibility"] == "exact"
+        assert rev1_item["reusable_segment_count"] == len(block_ids)
+        assert rev1_item["stale_segment_count"] == 0
+
+        # 2. project_readiness agrees.
+        project_stub = {
+            "project": {
+                "id": project_id,
+                "source_session_id": sid,
+                "checkpoint_artifact_id": p2_id,
+                "source_content_hash": p2_hash,
+                "source_language": "en",
+                "source_media_edit_revision_id": None,
+                "source_media_edit_content_hash": None,
+                "branches": [
+                    {
+                        "id": sid,
+                        "session_id": sid,
+                        "workflow_kind": "audiobook",
+                        "source_checkpoint_artifact_id": p2_id,
+                        "target_language": "en",
+                    }
+                ],
+            }
+        }
+        payload = enrich_project_payload(services, project_stub)
+        speech_readiness = payload["project"]["branches"][0]["readiness"]["speech_plan"]
+        assert speech_readiness["source_compatibility"] == "exact"
+        assert speech_readiness["can_generate"] is True
+        assert speech_readiness["status"] != "stale"
+        assert speech_readiness["reasons"] == []
+
+        # 3. workflow_generation_preflight agrees (does not refuse compatibility).
+        with services.database.session() as db:
+            services.workflows.validate_generation_language_payload(
+                db,
+                {
+                    "session_id": sid,
+                    "target_stage": "generate_audio",
+                    "source_artifact_id": p2_id,
+                    "speech_plan_revision_id": rev1_id,
+                    "_tts_language_preflight_input_selected": True,
+                    "settings": {},
+                },
+            )
+
+        # 4. workflow_generation_start agrees (reaches materialize past the compatibility guard).
+        with services.database.session() as db:
+            p2_obj = db.get(m.Artifact, p2_id)
+            db.expunge(p2_obj)
+        with pytest.raises(_PastTheGuard):
+            _start_generation(services, sid, p2_obj, rev1_id)
+
+        # 5. workflow_generation_binding.refresh_generation_plan and generation.prepare_start agree on P2.
+        resolved_snapshot, _ = WorkspaceSettingsService(services.database).resolve(sid)
+        services.workflow_handlers.refresh_generation_plan(sid, dict(resolved_snapshot))
+        unpinned_prep = services.generation.prepare_start(sid, retain_speech_inputs=False)
+        assert unpinned_prep["frozen_snapshot"]["speech_plan_revision_id"] == rev1_id
+
+        # 6. project_operations._generation_capture agrees on exact for P2.
+        from pandrator.web.project_operations import (
+            TranslationProjectOperationService,
+        )
+        from pandrator.web.speech_plan_workspace import review_speech_plan
+
+        ops = TranslationProjectOperationService(services)
+
+        # Now select a different prepared_text P3 (changed text) while rev1 is unreviewed:
+        # unpinned prepare_start and refresh_generation_plan both refuse.
+        p3 = _prepared_text_artifact(
+            services,
+            sid,
+            "prepared-changed.json",
+            '[{"text": "A completely different chapter and paragraph."}]\n',
+        )
+        with services.database.immediate_session() as db:
+            choose_artifact(db, sid, "prepare_text", p3.id)
+
+        with pytest.raises(RevisionConflict, match="differs from the speech plan"):
+            services.workflow_handlers.refresh_generation_plan(
+                sid, dict(resolved_snapshot)
+            )
+        with pytest.raises(RevisionConflict, match="differs from the speech plan"):
+            services.generation.prepare_start(sid, retain_speech_inputs=False)
+
+        # Switch back to P2, review rev1, verify _generation_capture agrees on exact for P2, then refuses P3.
+        with services.database.immediate_session() as db:
+            choose_artifact(db, sid, "prepare_text", p2_id)
+            review_speech_plan(
+                db,
+                sid,
+                revision_id=rev1_id,
+                content_signature=status["content_signature"],
+            )
+        with patch.object(ops, "_authorize", return_value=None):
+            _captured_prep, captured_meta = ops._generation_capture(
+                project_id, None, {"session_id": sid}
+            )
+        assert captured_meta["source_compatibility"] == "exact"
+
+        with services.database.immediate_session() as db:
+            choose_artifact(db, sid, "prepare_text", p3.id)
+
+        changed_status = speech_plan_status(services, sid)
+        assert changed_status["current_input"]["artifact_id"] == p3.id
+        assert changed_status["source_compatibility"] == "incompatible"
+        assert (
+            changed_status["warning"]
+            == "This plan was prepared from a different text version. Select matching text or prepare a new plan."
+        )
+        assert changed_status["can_generate"] is False
+        changed_rev1_item = next(
+            item for item in changed_status["items"] if item["id"] == rev1_id
+        )
+        assert changed_rev1_item["compatible"] is False
+        assert changed_rev1_item["source_compatibility"] == "incompatible"
+
+        changed_payload = enrich_project_payload(services, project_stub)
+        changed_readiness = changed_payload["project"]["branches"][0]["readiness"]["speech_plan"]
+        assert changed_readiness["source_compatibility"] == "incompatible"
+        assert changed_readiness["status"] == "stale"
+        assert changed_readiness["can_generate"] is False
+
+        with services.database.session() as db:
+            with pytest.raises(ValueError, match="different generation input"):
+                services.workflows.validate_generation_language_payload(
+                    db,
+                    {
+                        "session_id": sid,
+                        "target_stage": "generate_audio",
+                        "source_artifact_id": p3.id,
+                        "speech_plan_revision_id": rev1_id,
+                        "_tts_language_preflight_input_selected": True,
+                        "settings": {},
+                    },
+                )
+
+        with services.database.session() as db:
+            p3_obj = db.get(m.Artifact, p3.id)
+            db.expunge(p3_obj)
+        with pytest.raises(RevisionConflict, match="different generation input"):
+            _start_generation(services, sid, p3_obj, rev1_id)
+
+        with patch.object(ops, "_authorize", return_value=None):
+            with pytest.raises(RevisionConflict, match="different text version"):
+                ops._generation_capture(project_id, None, {"session_id": sid})
+    finally:
+        services.database.dispose()
+
+
+def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tmp_path):
+    import threading
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from pandrator.web.artifact_selection import choose_artifact
+    from pandrator.web.audiobook_generation_preparation import (
+        prepare_audiobook_generation,
+    )
+    from pandrator.web.speech_plan_audio_reuse import inherit_rebuilt_plan_audio
+    from pandrator.web.speech_plan_workspace import select_speech_plan
+    from pandrator.web.workspace_settings import WorkspaceSettingsService
+
+    bootstrap = BootstrapTokenStore()
+    app = create_app(data_root=tmp_path, testing=True, bootstrap_tokens=bootstrap)
+    services = app.extensions["pandrator"]["services"]
+    try:
+        record = services.sessions.create(
+            "Reuse and prep", workflow_kind="audiobook", source_language="en"
+        )
+        sid = record.id
+        upload_path = services.paths.uploads / "book.txt"
+        upload_path.write_text(
+            "[[Chapter 1]]\n\nThe lantern burned beside the window. Rain tapped on the glass.\n",
+            encoding="utf-8",
+        )
+        uploaded = services.artifacts.register(
+            upload_path,
+            kind="txt",
+            role="upload",
+            session_id=sid,
+            metadata={"original_filename": "book.txt"},
+        )
+        asset = services.source_library.ensure_for_artifact(
+            uploaded.id, display_name="book.txt", kind="txt"
+        )
+        services.source_library.attach(sid, asset.id)
+        settings_svc = WorkspaceSettingsService(services.database)
+        text_rev = settings_svc.update(
+            sid, "text", 0, {"audiobook_chunking": "manual", "max_sentence_length": 120}
+        )["revision"]
+
+        def _segment(text: str, _options: dict, progress_callback=None):
+            return [
+                {"original_sentence": line.strip()}
+                for line in text.splitlines()
+                if line.strip()
+            ]
+
+        with patch("pandrator.logic.text_preprocessor.preprocess_text", side_effect=_segment):
+            services.workflow_handlers.clean_source(
+                services.workflows.resolve_stage(sid, "clean_source").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            prep1 = services.workflow_handlers.prepare_text(
+                services.workflows.resolve_stage(sid, "prepare_text").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            p1_id = prep1["artifact_id"]
+            with services.database.session() as db:
+                rev1_id = db.scalar(
+                    select(m.GenerationPlan.active_revision_id).where(
+                        m.GenerationPlan.session_id == sid
+                    )
+                )
+            services.workflow_handlers.clean_source(
+                services.workflows.resolve_stage(sid, "clean_source").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            prep2 = services.workflow_handlers.prepare_text(
+                services.workflows.resolve_stage(sid, "prepare_text").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            p2_id = prep2["artifact_id"]
+            with services.database.session() as db:
+                rev2_id = db.scalar(
+                    select(m.GenerationPlan.active_revision_id).where(
+                        m.GenerationPlan.session_id == sid
+                    )
+                )
+
+        assert p1_id != p2_id
+        # 1. Exercise inherit_rebuilt_plan_audio across rev1 (P1) -> rebuilt rev_same (P2) vs rev_diff (P3).
+        from pandrator.web.generation_audio_identity import (
+            IDENTITY_KEY,
+            AudioIdentityContext,
+        )
+
+        with services.database.immediate_session() as db:
+            select_speech_plan(
+                db, sid, revision_id=rev1_id, expected_plan_revision_id=rev2_id
+            )
+            snapshot, _ = settings_svc.resolve_in_session(db, sid)
+            audio_ctx = AudioIdentityContext(db, snapshot)
+            rec = db.get(m.SessionRecord, sid)
+            session_dir = services.paths.sessions / rec.storage_key
+            rev1_segments = list(
+                db.scalars(
+                    select(m.GenerationSegment)
+                    .where(
+                        m.GenerationSegment.plan_revision_id == rev1_id,
+                        m.GenerationSegment.removed.is_(False),
+                    )
+                    .order_by(m.GenerationSegment.ordinal)
+                )
+            )
+            rev1_specs = []
+            for idx, seg in enumerate(rev1_segments):
+                refs = list(seg.source_segment_ids_json or [f"unit-{idx}"])
+                if not seg.source_segment_ids_json:
+                    seg.source_segment_ids_json = refs
+                rev1_specs.append(
+                    (
+                        seg.id,
+                        seg.optimized_text or seg.text,
+                        seg.node_kind,
+                        refs,
+                        audio_ctx.for_segment(seg),
+                    )
+                )
+        session_dir.mkdir(parents=True, exist_ok=True)
+        for seg_id, spoken, _kind, _refs, identity in rev1_specs:
+            take_path = session_dir / f"reuse-take-{seg_id}.wav"
+            take_path.write_bytes(b"RIFF" + b"\x00" * 40)
+            take_art = services.artifacts.register(
+                take_path,
+                kind="audio",
+                role="audio_take",
+                session_id=sid,
+                metadata={"synthesized_text": spoken, IDENTITY_KEY: identity},
+            )
+            with services.database.immediate_session() as db:
+                db.get(m.GenerationSegment, (rev1_id, seg_id)).status = "completed"
+                db.add(
+                    m.AudioTake(
+                        generation_segment_id=seg_id,
+                        artifact_id=take_art.id,
+                        kind="tts",
+                        status="completed",
+                        is_active=True,
+                    )
+                )
+
+        p3 = _prepared_text_artifact(
+            services,
+            sid,
+            "prepared-different.json",
+            '[{"text": "Different book text entirely."}]\n',
+        )
+
+        def _store_fresh_revision(source_art_id: str, number: int) -> str:
+            with services.database.immediate_session() as db:
+                plan = db.scalar(
+                    select(m.GenerationPlan).where(m.GenerationPlan.session_id == sid)
+                )
+                rev = m.GenerationPlanRevision(
+                    plan_id=plan.id,
+                    parent_revision_id=rev1_id,
+                    revision_number=number,
+                    content_hash=f"fresh-{number}",
+                    settings_json={"_source_artifact_id": source_art_id},
+                )
+                db.add(rev)
+                db.flush()
+                for ordinal, (_old_id, spoken, node_kind, refs, _id) in enumerate(
+                    rev1_specs
+                ):
+                    db.add(
+                        m.GenerationSegment(
+                            plan_revision_id=rev.id,
+                            ordinal=ordinal,
+                            source_segment_ids_json=list(refs),
+                            node_kind=node_kind,
+                            text=spoken,
+                            status="ready",
+                        )
+                    )
+                db.flush()
+                return rev.id
+
+        rev_same_id = _store_fresh_revision(p2_id, 10)
+        rev_diff_id = _store_fresh_revision(p3.id, 11)
+        with services.database.immediate_session() as db:
+            plan = db.scalar(
+                select(m.GenerationPlan).where(m.GenerationPlan.session_id == sid)
+            )
+            resolved_snap, _ = settings_svc.resolve_in_session(db, sid)
+            plan.active_revision_id = rev_same_id
+            db.flush()
+            inherited_same = inherit_rebuilt_plan_audio(
+                db, rev1_id, rev_same_id, resolved_snap
+            )
+            plan.active_revision_id = rev_diff_id
+            db.flush()
+            inherited_diff = inherit_rebuilt_plan_audio(
+                db, rev1_id, rev_diff_id, resolved_snap
+            )
+            plan.active_revision_id = rev1_id
+            db.flush()
+        assert inherited_same["reused_audio_count"] == len(rev1_specs), inherited_same
+        assert inherited_diff["reused_audio_count"] == 0, inherited_diff
+        assert (
+            inherited_diff["reason_counts"].get("source_document_changed")
+            == len(rev1_specs)
+        ), inherited_diff
+
+        # 2. Exercise prepare_audiobook_generation with rev1 (P1) selected, budget changed, while P2 is selected.
+        with services.database.immediate_session() as db:
+            choose_artifact(db, sid, "prepare_text", p2_id)
+        settings_svc.update(
+            sid, "text", text_rev, {"audiobook_chunking": "manual", "max_sentence_length": 80}
+        )
+        queued = prepare_audiobook_generation(
+            services, sid, speech_plan_revision_id=rev1_id
+        )
+        assert queued["status"] == "queued", queued
+
+        # Cancel queued job, then select differing P3 -> prepare_audiobook_generation preserves rev1.
+        with services.database.immediate_session() as db:
+            job = db.get(m.Job, queued["job_id"])
+            if job is not None:
+                job.status = "canceled"
+            choose_artifact(db, sid, "prepare_text", p3.id)
+        preserved = prepare_audiobook_generation(
+            services, sid, speech_plan_revision_id=rev1_id
+        )
+        assert preserved["status"] == "preserved", preserved
+        assert "differs from this plan's prepared text" in preserved["message"]
+    finally:
+        services.database.dispose()

@@ -33,6 +33,7 @@ export type SourceChangeImpact = {
   session_revision: number;
   impact_token: string;
   destructive: boolean;
+  text_unchanged?: boolean;
   blocked_reason: string | null;
   counts: Record<string, number>;
   artifact_counts: Record<string, number>;
