@@ -27,6 +27,7 @@
     OutcomePlan,
     SessionRecord,
     SettingsPayload,
+    StageAudioImpact,
     StageRerunImpact,
     StageSettingsMismatch,
     WorkflowStage
@@ -279,9 +280,15 @@
 
   let sourceMessage = $state('');
 
-  let pendingRun = $state<{ stage: Stage; impact: StageRerunImpact } | null>(
-    null
-  );
+  let pendingRun = $state<{
+    stage: Stage;
+    impact: StageRerunImpact;
+    countingAudio: boolean;
+  } | null>(null);
+
+  // A stage run request is on its way: its buttons wait, so a second click
+  // cannot start a second run.
+  let runPending = $state(false);
 
   let pendingSettingsMismatch = $state<{
     stage: Stage;
@@ -398,7 +405,8 @@
   async function run(
     stage: Stage,
     confirmed = false,
-    reuseStages: string[] | null = null
+    reuseStages: string[] | null = null,
+    savedSettings = false
   ) {
     if (stage.key === 'edit_media') {
       location.href = `/sessions/${session.id}/edit`;
@@ -417,6 +425,56 @@
       await generateSelectedPlan();
       return;
     }
+    if (runPending) {
+      error = 'A run is already being started. Wait for it, then try again.';
+      return;
+    }
+    runPending = true;
+    try {
+      await sendRun(stage, confirmed, reuseStages, savedSettings);
+    } finally {
+      runPending = false;
+    }
+  }
+
+  // Which confirmation an audio count belongs to; a later one supersedes it.
+  let audioCountRequest = 0;
+
+  /** Fill the open confirmation in with the blocks a re-run would leave without audio. */
+  async function countAudioImpact(stage: Stage) {
+    const request = ++audioCountRequest;
+    let audioImpact: StageAudioImpact | null;
+    try {
+      audioImpact =
+        (await sessionApi.stageImpact(session.id, stage.key, { audio: true }))
+          .audio_impact ?? null;
+    } catch (caught) {
+      audioImpact = {
+        available: false,
+        reason: errorMessage(caught),
+        blocks: null,
+        blocks_with_audio: null,
+        blocks_losing_audio: null,
+        blocks_recut: null
+      };
+    }
+    // The dialog may have been closed, or opened again for another run.
+    if (!pendingRun || request !== audioCountRequest) return;
+    pendingRun = {
+      ...pendingRun,
+      impact: audioImpact
+        ? { ...pendingRun.impact, audio_impact: audioImpact }
+        : pendingRun.impact,
+      countingAudio: false
+    };
+  }
+
+  async function sendRun(
+    stage: Stage,
+    confirmed: boolean,
+    reuseStages: string[] | null,
+    savedSettings: boolean
+  ) {
     if (stage.key === 'generate_audio') {
       const serviceProblem = await generationServiceProblem();
       if (serviceProblem) {
@@ -427,7 +485,9 @@
     if (!confirmed && stage.artifact && (stage.artifacts?.length ?? 0) > 0) {
       try {
         const impact = await sessionApi.stageImpact(session.id, stage.key);
-        pendingRun = { stage, impact };
+        const countingAudio = stage.key === 'prepare_text';
+        pendingRun = { stage, impact, countingAudio };
+        if (countingAudio) void countAudioImpact(stage);
       } catch (caught) {
         error = errorMessage(caught);
       }
@@ -449,6 +509,8 @@
     }
     error = '';
     try {
+      // A counted re-run sends no settings: it resolves the saved settings
+      // the count was made with.
       const body =
         stage.key === 'generate_audio'
           ? {
@@ -456,7 +518,9 @@
               stage_settings: stageSettings,
               ...(reuseStages?.length ? { reuse_stages: reuseStages } : {})
             }
-          : (stageSettings[stage.key] ?? {});
+          : savedSettings
+            ? {}
+            : (stageSettings[stage.key] ?? {});
       await sessionApi.runStage(session.id, stage.key, body);
       await load();
     } catch (caught) {
@@ -1181,9 +1245,10 @@
           outputsOnly={outputHasInputPicker(stage.key)}
           onpreviewversion={previewVersion}
           {workspaceMode}
-          runDisabled={stage.key === 'generate_audio' &&
-            workspaceMode === 'review' &&
-            (planBusy || (!simpleMode && !speechPlan?.can_generate))}
+          runDisabled={runPending ||
+            (stage.key === 'generate_audio' &&
+              workspaceMode === 'review' &&
+              (planBusy || (!simpleMode && !speechPlan?.can_generate)))}
           runLabel={stage.key === 'generate_audio' && workspaceMode === 'review'
             ? simpleMode && !speechPlan?.selected_revision_id
               ? 'Prepare speech'
@@ -1299,14 +1364,19 @@
 
 <WorkflowRunDialogs
   {pendingRun}
+  {runPending}
   pendingMismatch={pendingSettingsMismatch}
   onclose={() => {
     pendingRun = null;
     pendingSettingsMismatch = null;
   }}
   onrerun={async (stage) => {
+    // A Segment narration confirmation asks for the count of the blocks
+    // losing audio; its run uses the saved settings the count resolved, not
+    // the stage dialog's client copy.
+    const counted = stage.key === 'prepare_text';
     pendingRun = null;
-    await run(stage, true);
+    await run(stage, true, null, counted);
   }}
   onreuse={async (pending) => {
     pendingSettingsMismatch = null;

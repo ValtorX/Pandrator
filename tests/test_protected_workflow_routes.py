@@ -294,3 +294,105 @@ def test_plans_require_actual_principal_actor(protected_case, malformed):
         with pytest.raises(AccessDenied):
             call()
         assert _counts(case) == before
+
+
+# A run of a stage that is already queued or running is refused, with the job
+# named and the way on: wait for it or cancel it, then run again.
+
+
+def _run(case, stage, body=None):
+    return case.client.post(
+        f"/api/v1/sessions/{case.sid}/stages/{stage}/run",
+        json=EXPORT if body is None else body,
+        headers=_headers(case.principal),
+    )
+
+
+def _session_jobs(case):
+    with case.database.session() as db:
+        return list(db.scalars(select(m.Job.id).where(m.Job.session_id == case.sid)))
+
+
+def test_a_second_run_of_a_queued_stage_is_refused_with_its_remedy(protected_case):
+    case = protected_case
+    first = _run(case, "translate", {})
+    assert first.status_code == 202, first.get_json()
+    job_id = first.get_json()["id"]
+    for status in ("queued", "running", "cancel_requested", "retrying"):
+        with case.database.immediate_session() as db:
+            db.get(m.Job, job_id).status = status
+        second = _run(case, "translate", {})
+        assert second.status_code == 409, second.get_json()
+        error = second.get_json()["error"]
+        assert error["code"] == "stage_already_running"
+        assert error["details"] == {"job_id": job_id, "stage_key": "translate"}
+        assert error["message"] == (
+            "Translate is already queued or running. Wait for it to finish, "
+            "or cancel it on its stage or in Activity & logs, then run it again."
+        )
+        assert _session_jobs(case) == [job_id]
+
+
+def test_a_run_of_another_stage_is_queued_behind_it(protected_case):
+    case = protected_case
+    assert _run(case, "translate", {}).status_code == 202
+    other = _run(case, "export")
+    assert other.status_code == 202, other.get_json()
+    assert len(_session_jobs(case)) == 2
+
+
+def test_exports_are_queued_side_by_side(protected_case):
+    case = protected_case
+    # Exports of other formats or versions, and book previews, run beside each other.
+    for _ in range(2):
+        response = _run(case, "export")
+        assert response.status_code == 202, response.get_json()
+    assert len(_session_jobs(case)) == 2
+
+
+def test_the_stage_runs_again_once_its_job_is_cancelled(protected_case):
+    case = protected_case
+    job_id = _run(case, "translate", {}).get_json()["id"]
+    assert _run(case, "translate", {}).status_code == 409
+    cancelled = case.client.post(
+        f"/api/v1/jobs/{job_id}/cancel", headers=_headers(case.principal)
+    )
+    assert cancelled.status_code in {200, 202}, cancelled.get_json()
+    with case.database.session() as db:
+        assert db.get(m.Job, job_id).status == "canceled"
+    again = _run(case, "translate", {})
+    assert again.status_code == 202, again.get_json()
+    assert len(_session_jobs(case)) == 2
+
+
+def test_a_continuation_is_refused_only_for_its_own_target_stage(protected_case):
+    case = protected_case
+    from pandrator.web.workflow_resolution_types import ResolvedWorkflowStage
+    from pandrator.web.workflows import StageAlreadyRunning
+
+    def continuation(target):
+        return ResolvedWorkflowStage(
+            job_kind="workflow.continue",
+            payload={"session_id": case.sid, "target_stage": target, "settings": {}},
+            resource_keys=(f"session:{case.sid}",),
+            session_revision=0,
+            workflow_kind="subtitles",
+            source_artifact_id=None,
+            source_content_hash=None,
+            outcome_revision=0,
+        )
+
+    workflows = case.services.workflows
+
+    def run(stage, target):
+        with patch.object(workflows, "resolve_stage", return_value=continuation(target)):
+            return workflows.run_stage_for_user(case.context, case.sid, stage)
+
+    first = run("generate_audio", "generate_audio")
+    with pytest.raises(StageAlreadyRunning) as refused:
+        run("generate_audio", "generate_audio")
+    assert refused.value.job_id == first.id
+    assert str(refused.value).startswith("Generate audio is already queued or running.")
+    other = run("translate", "translate")
+    assert other.id != first.id
+    assert len(_session_jobs(case)) == 2

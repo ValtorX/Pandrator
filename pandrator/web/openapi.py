@@ -1188,7 +1188,12 @@ def build_openapi_document() -> dict:
                             }
                         },
                     },
-                    "responses": {"202": {"description": "Queued"}},
+                    "responses": {
+                        "202": {"description": "Queued"},
+                        "409": {
+                            "description": "The stage is unavailable, or a run of it is already queued or running (stage_already_running, with details.job_id)."
+                        },
+                    },
                 }
             },
             "/api/v1/sessions/{sessionId}/stages/{stageKey}/artifacts": {
@@ -1270,6 +1275,15 @@ def build_openapi_document() -> dict:
             "/api/v1/sessions/{sessionId}/stages/{stageKey}/impact": {
                 "get": {
                     "operationId": "getStageRerunImpact",
+                    "parameters": [
+                        {
+                            "name": "audio",
+                            "in": "query",
+                            "required": False,
+                            "description": "1 also counts the active plan's blocks a Segment narration run would re-cut and leave without their audio (audio_impact). Only prepare_text has a count; it segments the text and writes nothing.",
+                            "schema": {"type": "string", "enum": ["0", "1"]},
+                        }
+                    ],
                     "responses": {"200": {"description": "Rerun lineage impact"}},
                 }
             },

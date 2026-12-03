@@ -486,6 +486,74 @@ class GenerationPreflightError(ValueError):
     """A generation request needs language or speech-plan preparation first."""
 
 
+# A job in one of these states has not ended: it still holds or awaits its run.
+ACTIVE_STAGE_JOB_STATUSES = ("queued", "running", "retrying", "cancel_requested")
+# Stages a second run of which is not refused. Exports of other formats or
+# versions, and the Output page's book previews, are queued side by side.
+UNGUARDED_STAGES = frozenset({"export"})
+
+
+class StageAlreadyRunning(Exception):
+    """A run of the stage is queued or running; a second one would repeat it."""
+
+    code = "stage_already_running"
+
+    def __init__(self, stage_key: str, title: str, job_id: str) -> None:
+        self.stage_key = stage_key
+        self.job_id = job_id
+        super().__init__(
+            f"{title} is already queued or running. Wait for it to finish, "
+            "or cancel it on its stage or in Activity & logs, then run it again."
+        )
+
+
+def _stage_title(workflow_kind: str, stage_key: str) -> str:
+    definitions = (
+        AUDIOBOOK_STAGES
+        if workflow_kind == "audiobook"
+        else MEDIA_EDIT_STAGES
+        if workflow_kind == "media_edit"
+        else DUBBING_STAGES
+    )
+    return next(
+        (definition.title for definition in definitions if definition.key == stage_key),
+        stage_key.replace("_", " ").capitalize(),
+    )
+
+
+def active_stage_job_id(
+    session: Session, session_id: str, stage_key: str, resolved: ResolvedWorkflowStage
+) -> str | None:
+    """The session's queued or running job of the stage a run resolved to, if any.
+
+    A stage is known by its job kind; the stages run as a workflow
+    continuation are told apart by the continuation's target stage.
+    """
+    if stage_key in UNGUARDED_STAGES:
+        return None
+    kinds = {resolved.job_kind}
+    target_stage = (
+        str(resolved.payload.get("target_stage") or "")
+        if resolved.job_kind == "workflow.continue"
+        else None
+    )
+    for job_id, kind, payload in session.execute(
+        select(Job.id, Job.kind, Job.payload_json)
+        .where(
+            Job.session_id == session_id,
+            Job.kind.in_(kinds),
+            Job.status.in_(ACTIVE_STAGE_JOB_STATUSES),
+        )
+        .order_by(Job.created_at, Job.id)
+    ):
+        if kind == "workflow.continue" and target_stage is not None and str(
+            (payload or {}).get("target_stage") or ""
+        ) != target_stage:
+            continue
+        return str(job_id)
+    return None
+
+
 class WorkflowService:
     def __init__(self, database: Database, jobs: JobQueue):
         self.database = database
@@ -867,6 +935,13 @@ class WorkflowService:
         )
         with self.database.immediate_session() as session:
             require_session_access(session, context, session_id, ProjectAction.RUN)
+            # Checked in the writer that enqueues, so two requests cannot both
+            # find the stage idle.
+            active_job_id = active_stage_job_id(session, session_id, stage_key, resolved)
+            if active_job_id is not None:
+                raise StageAlreadyRunning(
+                    stage_key, _stage_title(resolved.workflow_kind, stage_key), active_job_id
+                )
             with execution_actor_scope(context.actor):
                 if resolved.job_kind == "text.optimize_tts":
                     from .access.source_preparation_policy import require_speech_optimization_access

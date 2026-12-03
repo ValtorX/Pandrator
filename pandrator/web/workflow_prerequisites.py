@@ -18,6 +18,8 @@ from .database import Database
 from .models import (
     Artifact,
     ArtifactEdge,
+    GenerationPlan,
+    GenerationPlanRevision,
     OutcomePlan,
     SessionRecord,
     SessionSetting,
@@ -431,6 +433,26 @@ class WorkflowPrerequisiteService:
                             for key in set(stored_fingerprint) | set(current)
                             if stored_fingerprint.get(key) != current.get(key)
                         )
+        if stage_key == "prepare_text" and not fallback:
+            # The artifact's settings hash covers the run's private settings
+            # too, so it never equals the stage settings. The preparation
+            # settings it was segmented with are compared instead.
+            compared = self._preparation_settings(session_id, settings, existing)
+            if compared is not None:
+                stored_preparation, current_preparation = compared
+                differing = sorted(
+                    key
+                    for key in set(stored_preparation) | set(current_preparation)
+                    if stored_preparation.get(key) != current_preparation.get(key)
+                )
+                if not differing:
+                    settings_match = True
+                    settings_evidence = "preparation_settings"
+                else:
+                    settings_reason = "settings_changed"
+                    changed_fields = differing
+                    stored = {key: stored_preparation.get(key) for key in differing}
+                    current = {key: current_preparation.get(key) for key in differing}
         if (
             not settings_match
             and settings_reason is None
@@ -486,6 +508,101 @@ class WorkflowPrerequisiteService:
             "settings_evidence": settings_evidence,
         }
 
+    def _preparation_settings(
+        self,
+        session_id: str,
+        settings: dict[str, Any],
+        existing: Artifact,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """The preparation settings a prepared text was made with, and today's.
+
+        A prepared text records them; an older one is recovered from the plan
+        revision stored from it, whose settings are the run's own settings
+        when they hash to the artifact's settings hash. ``None`` when neither
+        holds, so the stage cannot be shown to be unchanged.
+        """
+        from pandrator.logic.audiobook_chunking import audiobook_chunk_budget
+
+        from .workflow_source import PREPARATION_SETTINGS_KEY, narration_preparation_settings
+
+        record = self._session_record(session_id)
+        source_language = str(record.source_language or "auto")
+        workflow_kind = str(record.workflow_kind or "")
+        metadata = existing.metadata_json if isinstance(existing.metadata_json, dict) else {}
+        stored = metadata.get(PREPARATION_SETTINGS_KEY)
+        if not isinstance(stored, dict):
+            recovered = self._recovered_preparation_run_settings(session_id, existing)
+            budget = recovered.get("_audiobook_chunk_budget") if recovered else None
+            if recovered is None or not isinstance(budget, dict):
+                return None
+            captured = recovered.get("_audiobook_tts_settings")
+            stored = narration_preparation_settings(
+                recovered,
+                captured if isinstance(captured, dict) else {},
+                budget,
+                source_language=source_language,
+                workflow_kind=workflow_kind,
+                policy_version=False,
+            )
+        current_settings = dict(settings)
+        captured_tts = current_settings.get("_audiobook_tts_settings")
+        if not isinstance(captured_tts, dict):
+            from .workspace_settings import WorkspaceSettingsService
+
+            resolved, _ = WorkspaceSettingsService(self.database).resolve(session_id, ["tts"])
+            captured_tts = dict(resolved.get("tts") or {})
+        # As the stage's run resolves them: the captured TTS section is not
+        # flattened into the preprocessor settings.
+        for key in captured_tts:
+            current_settings.pop(key, None)
+        current_settings["_audiobook_tts_settings"] = captured_tts
+        current = narration_preparation_settings(
+            current_settings,
+            captured_tts,
+            audiobook_chunk_budget(current_settings, captured_tts, source_language),
+            source_language=source_language,
+            workflow_kind=workflow_kind,
+            # A record made before the version was recorded is compared without it.
+            policy_version="segment_policy_version" in stored,
+        )
+        return stored, current
+
+    def _recovered_preparation_run_settings(
+        self, session_id: str, existing: Artifact
+    ) -> dict[str, Any] | None:
+        """A legacy prepared text's run settings, from a plan revision stored from it."""
+        from .performance_plans import SPEAKER_PLAN_WAIVER_KEY
+
+        if not existing.settings_hash:
+            return None
+        with self.database.session() as session:
+            candidates = session.scalars(
+                select(GenerationPlanRevision.settings_json)
+                .join(GenerationPlan, GenerationPlan.id == GenerationPlanRevision.plan_id)
+                .where(GenerationPlan.session_id == session_id)
+                .order_by(GenerationPlanRevision.revision_number.desc())
+            ).all()
+        for value in candidates:
+            if not isinstance(value, dict) or value.get("_source_artifact_id") != existing.id:
+                continue
+            settings = {
+                key: item
+                for key, item in value.items()
+                if key not in {"_source_artifact_id", SPEAKER_PLAN_WAIVER_KEY}
+            }
+            digest = hashlib.sha256(
+                json.dumps(
+                    settings,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                ).encode("utf-8")
+            ).hexdigest()
+            if digest == existing.settings_hash:
+                return settings
+        return None
+
     def _current_target_language(
         self, session_id: str, settings: dict[str, Any]
     ) -> str:
@@ -529,6 +646,7 @@ class WorkflowPrerequisiteService:
         One entry per prerequisite stage that has a selected artifact, in
         workflow order.  ``settings_evidence`` states what a reuse rests on:
         ``settings_hash``, ``settings_fingerprint``, ``dispatch_result``,
+        ``reviewed_revision``, ``preparation_settings``,
         ``current_settings_unavailable``, or ``None`` when nothing matched.
         """
         from .settings_policy import adapt_runtime_settings

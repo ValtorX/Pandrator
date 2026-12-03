@@ -404,6 +404,200 @@ def test_audiobook_historical_selection_is_read_without_files(owner: Any, graph:
         assert not (graph.paths.sessions / "voice").exists()
 
 
+def audiobook_prepared_text(graph: Graph) -> None:
+    """Make the session an audiobook whose Segment narration result is selected."""
+    with graph.database.session() as session:
+        record = session.get(SessionRecord, "voice")
+        assert record is not None
+        record.workflow_kind = "audiobook"
+        record.included_stages_json = ["prepare_text", "generate_audio"]
+        session.add(artifact(session, "prepared", "prepared_text"))
+        session.flush()
+        session.add(
+            SessionStageSelection(
+                session_id="voice", stage_key="prepare_text", artifact_id="prepared"
+            )
+        )
+
+
+def preparation_run_settings(graph: Graph, **text: Any) -> dict[str, Any]:
+    """The settings a Segment narration run of today's settings registers its result with."""
+    from pandrator.logic.audiobook_chunking import audiobook_chunk_budget
+
+    resolved, _ = WorkspaceSettingsService(graph.database).resolve(
+        "voice", ["text", "audio", "tts"]
+    )
+    settings: dict[str, Any] = {}
+    for section in ("text", "audio"):
+        settings.update(adapt_runtime_settings(section, resolved[section]))
+    settings.update(text)
+    for key in resolved["tts"]:
+        settings.pop(key, None)
+    settings["_audiobook_tts_settings"] = dict(resolved["tts"])
+    settings["_audiobook_chunk_budget"] = audiobook_chunk_budget(
+        settings, resolved["tts"], "auto"
+    )
+    return settings
+
+
+def settings_digest(settings: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            settings, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+        ).encode()
+    ).hexdigest()
+
+
+def store_plan_revision(graph: Graph, settings: dict[str, Any]) -> None:
+    from pandrator.web.models import GenerationPlan, GenerationPlanRevision
+
+    with graph.database.session() as session:
+        plan = GenerationPlan(session_id="voice")
+        session.add(plan)
+        session.flush()
+        session.add(
+            GenerationPlanRevision(
+                plan_id=plan.id,
+                revision_number=1,
+                settings_json=settings,
+                content_hash="fixture",
+            )
+        )
+
+
+def test_prepared_text_with_recorded_settings_is_reused(owner: Any, graph: Graph) -> None:
+    from pandrator.web.workflow_source import narration_preparation_settings
+
+    audiobook_prepared_text(graph)
+    run = preparation_run_settings(graph)
+    recorded = narration_preparation_settings(
+        run,
+        run["_audiobook_tts_settings"],
+        run["_audiobook_chunk_budget"],
+        source_language="auto",
+        workflow_kind="audiobook",
+    )
+    set_metadata(graph, "prepared", {"preparation_settings": recorded})
+    with graph.unmodified():
+        assert owner.settings_mismatches("voice") == []
+        entry = freshness_entry(owner, "prepare_text")
+        assert entry["settings_evidence"] == "preparation_settings"
+    changed = {**recorded, "max_sentence_length": 150, "sentence_silence_ms": 400}
+    set_metadata(graph, "prepared", {"preparation_settings": changed})
+    with graph.unmodified():
+        assert owner.settings_mismatches("voice") == mismatch(
+            stage="prepare_text",
+            stored={"max_sentence_length": 150, "sentence_silence_ms": 400},
+            current={
+                "max_sentence_length": recorded["max_sentence_length"],
+                "sentence_silence_ms": recorded["sentence_silence_ms"],
+            },
+            reasons=["settings_changed"],
+            fields=["max_sentence_length", "sentence_silence_ms"],
+        )
+
+
+def recorded_preparation_settings(graph: Graph, **budget: Any) -> dict[str, Any]:
+    from pandrator.web.workflow_source import narration_preparation_settings
+
+    run = preparation_run_settings(graph)
+    return narration_preparation_settings(
+        run,
+        run["_audiobook_tts_settings"],
+        {**run["_audiobook_chunk_budget"], **budget},
+        source_language="auto",
+        workflow_kind="audiobook",
+    )
+
+
+def test_a_budget_of_another_provider_with_the_same_lengths_is_reused(
+    owner: Any, graph: Graph
+) -> None:
+    audiobook_prepared_text(graph)
+    # A service change that leaves the lengths alone does not change the cut.
+    recorded = recorded_preparation_settings(
+        graph, profile="other_tts", reason="another provider", policy_limit_chars=9000
+    )
+    set_metadata(graph, "prepared", {"preparation_settings": recorded})
+    with graph.unmodified():
+        assert owner.settings_mismatches("voice") == []
+
+
+def test_a_prepared_text_of_another_segment_policy_reruns(owner: Any, graph: Graph) -> None:
+    from pandrator.web.workflow_handlers import GENERATION_SEGMENT_POLICY_VERSION
+
+    audiobook_prepared_text(graph)
+    recorded = recorded_preparation_settings(graph)
+    assert recorded["segment_policy_version"] == GENERATION_SEGMENT_POLICY_VERSION
+    older = GENERATION_SEGMENT_POLICY_VERSION - 1
+    set_metadata(
+        graph, "prepared", {"preparation_settings": {**recorded, "segment_policy_version": older}}
+    )
+    with graph.unmodified():
+        assert owner.settings_mismatches("voice") == mismatch(
+            stage="prepare_text",
+            stored={"segment_policy_version": older},
+            current={"segment_policy_version": GENERATION_SEGMENT_POLICY_VERSION},
+            reasons=["settings_changed"],
+            fields=["segment_policy_version"],
+        )
+
+
+@pytest.mark.parametrize("waiver", [False, True])
+def test_legacy_prepared_text_is_compared_by_its_plan_revision(
+    owner: Any, graph: Graph, waiver: bool
+) -> None:
+    audiobook_prepared_text(graph)
+    run = preparation_run_settings(graph)
+    with graph.database.session() as session:
+        row = session.get(Artifact, "prepared")
+        assert row is not None
+        row.settings_hash = settings_digest(run)
+    stored = {**run, "_source_artifact_id": "prepared"}
+    if waiver:
+        stored["_speaker_plan_waiver"] = {"acknowledged": True}
+    store_plan_revision(graph, stored)
+    with graph.unmodified():
+        assert owner.settings_mismatches("voice") == []
+        entry = freshness_entry(owner, "prepare_text")
+        assert entry["settings_evidence"] == "preparation_settings"
+
+
+def test_legacy_prepared_text_made_with_other_settings_reruns(owner: Any, graph: Graph) -> None:
+    audiobook_prepared_text(graph)
+    run = preparation_run_settings(graph, audiobook_chunking="manual", max_sentence_length=150)
+    with graph.database.session() as session:
+        row = session.get(Artifact, "prepared")
+        assert row is not None
+        row.settings_hash = settings_digest(run)
+    store_plan_revision(graph, {**run, "_source_artifact_id": "prepared"})
+    with graph.unmodified():
+        [entry] = owner.settings_mismatches("voice")
+    assert entry["stage"] == "prepare_text"
+    assert entry["reasons"] == ["settings_changed"]
+    assert {"audiobook_chunk_budget", "audiobook_chunking", "max_sentence_length"} <= set(
+        entry["changed_fields"]
+    )
+    assert entry["stored"]["max_sentence_length"] == 150
+
+
+def test_legacy_prepared_text_without_a_matching_revision_is_unverifiable(
+    owner: Any, graph: Graph
+) -> None:
+    audiobook_prepared_text(graph)
+    run = preparation_run_settings(graph)
+    with graph.database.session() as session:
+        row = session.get(Artifact, "prepared")
+        assert row is not None
+        row.settings_hash = settings_digest(run)
+    # The only revision was stored from another prepared text.
+    store_plan_revision(graph, {**run, "_source_artifact_id": "other"})
+    with graph.unmodified():
+        assert owner.settings_mismatches("voice") == mismatch(
+            stage="prepare_text", stored=None, current=None, reasons=["settings_unverifiable"]
+        )
+
+
 def test_real_stored_llm_hydration_and_instance_override(owner: Any, graph: Graph) -> None:
     settings = {"translation_model": "default"}
     with graph.unmodified():

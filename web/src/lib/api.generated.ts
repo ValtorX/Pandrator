@@ -23775,7 +23775,10 @@ export interface operations {
     };
     getStageRerunImpact: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 1 also counts the active plan's blocks a Segment narration run would re-cut and leave without their audio (audio_impact). Only prepare_text has a count; it segments the text and writes nothing. */
+                audio?: "0" | "1";
+            };
             header?: never;
             path: {
                 sessionId: string;
@@ -23814,6 +23817,13 @@ export interface operations {
         responses: {
             /** @description Queued */
             202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The stage is unavailable, or a run of it is already queued or running (stage_already_running, with details.job_id). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

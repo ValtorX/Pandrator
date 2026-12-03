@@ -19,7 +19,7 @@ from .sessions import SessionService
 from .subtitle_selection import SubtitleSelectionUnavailable
 from .workflow_handlers import WorkflowHandlers
 from .workflow_stage_types import stage_key_from_input
-from .workflows import WorkflowService
+from .workflows import StageAlreadyRunning, WorkflowService
 
 RouteResponse = Response | tuple[Response, int]
 
@@ -42,6 +42,12 @@ def workflow_summary(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class ErrorResponder(Protocol):
+    def __call__(
+        self, code: str, message: str, status: int, details: Any = None,
+    ) -> RouteResponse: ...
+
+
 class StageHistoryReader(Protocol):
     def __call__(
         self, session: Session, session_id: str, stage_key: str, *,
@@ -56,13 +62,16 @@ class WorkflowRouteContext:
     workflows: WorkflowService
     workflow_handlers: WorkflowHandlers
     require_auth: Callable[[Callable[..., Any]], Callable[..., Any]]
-    error_response: Callable[[str, str, int], RouteResponse]
+    error_response: ErrorResponder
     inline_credential_error: Callable[[dict[str, Any]], RouteResponse | None]
     jsonify: Callable[[Any], Response]
     request: Callable[[], Request]
     stage_history: StageHistoryReader
     trash_stage_artifact: Callable[[Session, str, str, str], dict[str, Any]]
     rerun_impact: Callable[[Session, str, str], dict[str, Any]]
+    # The blocks a run of the stage would leave without audio: read-only, and
+    # slow (it segments the text), so it is asked for apart from the impact.
+    audio_impact: Callable[[str, str], dict[str, Any] | None]
     choose_artifact: Callable[[Session, str, str, str], dict[str, Any]]
     clear_selection: Callable[[Session, str, str], dict[str, Any]]
     selection_update_type: Callable[[], type[StageSelectionUpdate]]
@@ -149,11 +158,17 @@ def register_workflow_session_routes(
         try:
             with database.snapshot_session() as db_session:
                 require_session_access(db_session, context.access_context(), session_id)
-                return context.jsonify(context.rerun_impact(db_session, session_id, stage_key))
+                impact = context.rerun_impact(db_session, session_id, stage_key)
         except KeyError:
             return error_response("not_found", "Session not found.", 404)
         except ValueError as error:
             return error_response("stage_unavailable", str(error), 409)
+        if context.request().args.get("audio") == "1":
+            # Counted after the snapshot ends: segmenting a book takes a while.
+            audio_impact = context.audio_impact(session_id, stage_key)
+            if audio_impact is not None:
+                impact = {**impact, "audio_impact": audio_impact}
+        return context.jsonify(impact)
 
     @app.get("/api/v1/sessions/<session_id>/stages/<stage_key>/settings-mismatches")
     @require_auth
@@ -230,6 +245,13 @@ def register_workflow_session_routes(
             return error_response("not_found", "Session not found.", 404)
         except SubtitleSelectionUnavailable as error:
             return error_response(error.code, str(error), 409)
+        except StageAlreadyRunning as error:
+            return error_response(
+                error.code,
+                str(error),
+                409,
+                {"job_id": error.job_id, "stage_key": error.stage_key},
+            )
         except ValueError as error:
             return error_response("stage_unavailable", str(error), 409)
         return context.jsonify(context.job_payload(job)), 202

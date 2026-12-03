@@ -1384,7 +1384,20 @@ export type ProviderModelRecord = {
   [key: string]: unknown;
 };
 
+/** The active plan's blocks a Segment narration run would leave without audio. */
+export type StageAudioImpact = {
+  available: boolean;
+  reason?: string;
+  blocks: number | null;
+  blocks_with_audio: number | null;
+  /** At most this many blocks with audio would be cut again and lose it. */
+  blocks_losing_audio: number | null;
+  /** Blocks the run would cut again; null when the text was not segmented. */
+  blocks_recut: number | null;
+};
+
 export type StageRerunImpact = {
+  audio_impact?: StageAudioImpact;
   dependent_selections?: {
     role: string;
     [key: string]: unknown;

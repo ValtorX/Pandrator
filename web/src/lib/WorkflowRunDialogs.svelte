@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Play, RefreshCw, X } from '@lucide/svelte';
   import type {
+    StageAudioImpact,
     StageRerunImpact,
     StageSettingsMismatch,
     WorkflowStage
@@ -11,6 +12,8 @@
   type PendingRun = {
     stage: WorkflowStage;
     impact: StageRerunImpact;
+    // The blocks a re-run would leave without audio are still being counted.
+    countingAudio?: boolean;
   };
 
   type PendingMismatch = {
@@ -20,6 +23,7 @@
 
   let {
     pendingRun,
+    runPending = false,
     pendingMismatch,
     onclose,
     onrerun,
@@ -27,6 +31,8 @@
     onrefresh
   }: {
     pendingRun: PendingRun | null;
+    // A run request is on its way; the run buttons wait for it.
+    runPending?: boolean;
     pendingMismatch: PendingMismatch | null;
     onclose: () => void;
     onrerun: (stage: WorkflowStage) => void | Promise<void>;
@@ -68,6 +74,29 @@
       source_lineage_changed:
         'This text was produced from a different source or earlier selected text.'
     })[reason] ?? reason.replaceAll('_', ' ');
+
+  const plural = (count: number, word: string) =>
+    `${count} ${word}${count === 1 ? '' : 's'}`;
+
+  function audioImpactText(impact: StageAudioImpact) {
+    if (!impact.available) {
+      const reason = impact.reason?.trim();
+      return `The blocks that would lose their audio could not be counted${
+        reason ? `: ${/[.!?]$/.test(reason) ? reason : `${reason}.`}` : '.'
+      } You can still run it.`;
+    }
+    const withAudio = impact.blocks_with_audio ?? 0;
+    const losing = impact.blocks_losing_audio ?? 0;
+    if (!withAudio) return 'No block has audio yet, so none would lose it.';
+    if (!losing)
+      return `No block with audio would be cut again: all ${plural(
+        withAudio,
+        'block'
+      )} with audio keep it.`;
+    return `Up to ${plural(losing, 'block')} of the ${withAudio} with audio would be cut again and lose ${
+      losing === 1 ? 'its' : 'their'
+    } audio. They need to be generated again.`;
+  }
 
   function changedSetting(
     mismatch: StageSettingsMismatch['mismatches'][number],
@@ -154,6 +183,26 @@
           remain available on the earlier path.
         </p>
       {/if}
+      {#if pendingRun.countingAudio}
+        <p
+          class="muted mt-4 text-sm"
+          data-testid="rerun-audio-impact"
+          aria-live="polite"
+        >
+          Counting the blocks that would lose their audio…
+        </p>
+      {:else if pendingRun.impact.audio_impact}
+        <p
+          class="mt-4 text-sm {pendingRun.impact.audio_impact
+            .blocks_losing_audio
+            ? 'rounded-xl border border-amber-400/40 bg-amber-500/10 p-4'
+            : 'muted'}"
+          data-testid="rerun-audio-impact"
+          aria-live="polite"
+        >
+          {audioImpactText(pendingRun.impact.audio_impact)}
+        </p>
+      {/if}
       <div class="mt-6 flex justify-end gap-2">
         <button
           onclick={onclose}
@@ -162,7 +211,8 @@
         >
         <button
           onclick={() => onrerun(pendingRun.stage)}
-          class="flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white"
+          disabled={runPending}
+          class="flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
         >
           <Play size={16} /> Run and switch when ready
         </button>
