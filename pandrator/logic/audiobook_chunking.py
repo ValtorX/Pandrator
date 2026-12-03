@@ -14,7 +14,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from .audio_cpp_segmentation import narration_character_policy
-from .narration_packing import validate_sentence_packing_settings
+from .narration_packing import (
+    validate_sentence_packing_settings,
+    validate_short_paragraph_words,
+)
 from .tts_handler import _audio_cpp_model_metadata, _audio_cpp_selected_model_options
 
 DEFAULT_MANUAL_LENGTH = 200
@@ -70,6 +73,7 @@ def validate_audiobook_chunking_settings(settings: Mapping[str, Any]) -> None:
     """Validate text settings that control audiobook chunk policy."""
 
     validate_sentence_packing_settings(settings)
+    validate_short_paragraph_words(settings)
     mode_value = settings.get("audiobook_chunking")
     mode = _normalise_mode(mode_value)
     if mode == "manual" and "max_sentence_length" in settings:

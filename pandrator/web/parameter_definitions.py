@@ -144,6 +144,7 @@ _DESCRIPTIONS: dict[str, dict[str, str]] = {
         "audiobook_sentence_packing": "Chooses whether split clauses can share narration blocks with neighbouring sentences. Automatic keeps complete sentences together when the effective character limit reaches the configured threshold. A sentence that alone exceeds a character, word or tokenizer budget still uses the existing splitting fallback.",
         "audiobook_sentence_packing_threshold": "Sets the effective segment length at which automatic packing starts keeping complete sentences separate from split clauses. Defaults to 300 characters. This changes packing, not the maximum segment length; explicit packing choices ignore this threshold.",
         "audiobook_dialogue_flow": "Recognizes short dialogue exchanges using language-specific quotation and dash rules for English, Polish, French, Dutch, Japanese and German, with conservative quotation rules for other languages. Uses sentence pauses between detected turns and groups compatible turns within the narration budget. Applies only to newly prepared audiobooks; voiceover timing is independent.",
+        "audiobook_short_paragraph_words": "Reads a narration paragraph of at most this many words in one take with the next paragraph, so a one-word line such as a name is not voiced alone. Applies only inside one chapter and not across a scene break, and never to a paragraph with quotation marks or dialogue dashes; the joined take is the next paragraph's first block and takes that block's pause. 0 turns it off. Applies only to newly prepared audiobooks.",
         "enable_sentence_appending": "Combines adjacent short narration sentences when their combined text stays within max_sentence_length.",
         "remove_diacritics": "Transliterates narration text to remove diacritics before segmentation; this can change spelling and pronunciation and should be used only when the TTS voice requires it.",
         "remove_quotation_marks": "Removes quotation-mark characters from narration text before segmentation and synthesis.",
@@ -482,6 +483,13 @@ _METADATA: dict[str, dict[str, dict[str, object]]] = {
         "audiobook_dialogue_flow": {
             "choices": ["auto", "off"],
             "label": "Dialogue flow",
+            "applicability": "Audiobook narration preparation only.",
+        },
+        "audiobook_short_paragraph_words": {
+            "minimum": 0,
+            "maximum": 10,
+            "unit": "words",
+            "label": "Short paragraph join",
             "applicability": "Audiobook narration preparation only.",
         },
         "remove_diacritics": {

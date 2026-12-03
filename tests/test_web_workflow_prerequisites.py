@@ -523,6 +523,52 @@ def test_a_budget_of_another_provider_with_the_same_lengths_is_reused(
         assert owner.settings_mismatches("voice") == []
 
 
+def test_the_short_paragraph_setting_is_left_out_when_off_and_compared_when_set(
+    graph: Graph,
+) -> None:
+    from pandrator.web.workflow_source import narration_preparation_settings
+
+    audiobook_prepared_text(graph)
+    run = preparation_run_settings(graph)
+    assert run["audiobook_short_paragraph_words"] == 0
+
+    def preparation(settings: dict[str, Any]) -> dict[str, Any]:
+        return narration_preparation_settings(
+            settings,
+            settings["_audiobook_tts_settings"],
+            settings["_audiobook_chunk_budget"],
+            source_language="auto",
+            workflow_kind="audiobook",
+        )
+
+    off = preparation(run)
+    absent = preparation({k: v for k, v in run.items() if k != "audiobook_short_paragraph_words"})
+    two = preparation({**run, "audiobook_short_paragraph_words": 2})
+    # The settings write accepts a numeric string; it is read as its number.
+    two_as_text = preparation({**run, "audiobook_short_paragraph_words": " 2 "})
+    assert "audiobook_short_paragraph_words" not in off
+    assert off == absent
+    assert two == {**off, "audiobook_short_paragraph_words": 2}
+    assert two_as_text == two
+
+
+def test_a_prepared_text_made_with_the_short_paragraph_setting_reruns(
+    owner: Any, graph: Graph
+) -> None:
+    audiobook_prepared_text(graph)
+    recorded = recorded_preparation_settings(graph)
+    set_metadata(
+        graph,
+        "prepared",
+        {"preparation_settings": {**recorded, "audiobook_short_paragraph_words": 2}},
+    )
+    with graph.unmodified():
+        [entry] = owner.settings_mismatches("voice")
+    assert entry["stage"] == "prepare_text"
+    assert entry["reasons"] == ["settings_changed"]
+    assert entry["changed_fields"] == ["audiobook_short_paragraph_words"]
+
+
 def test_a_prepared_text_of_another_segment_policy_reruns(owner: Any, graph: Graph) -> None:
     from pandrator.web.workflow_handlers import GENERATION_SEGMENT_POLICY_VERSION
 

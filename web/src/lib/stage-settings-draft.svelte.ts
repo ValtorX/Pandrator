@@ -83,6 +83,7 @@ export class StageSettingsDraft {
   audiobookChunking = $state<'model' | 'manual'>('model');
   audiobookSentencePacking = $state<'auto' | 'sentences' | 'clauses'>('auto');
   audiobookSentencePackingThreshold = $state<number | undefined>(300);
+  audiobookShortParagraphWords = $state<number | undefined>(0);
   nemoNormalization = $state(true);
   normalizeAllCaps = $state(true);
   removeDiacritics = $state(false);

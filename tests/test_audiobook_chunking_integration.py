@@ -222,6 +222,29 @@ class AudiobookChunkingIntegrationTests(unittest.TestCase):
                     self.assertTrue(blocks[0].startswith(first + " "))
                     self.assertTrue(blocks[-1].endswith(" " + last))
 
+    def test_short_paragraph_setting_reaches_real_preparation(self):
+        text = "Draconia.\n\nHer father's handwriting was immaculate.\n\nHe sat down."
+        source = self._register_clean_text(text, filename="short-paragraph.txt")
+        base = {
+            "audiobook_chunking": "model",
+            "enable_sentence_splitting": True,
+            "enable_sentence_appending": True,
+            "enable_nemo_normalization": False,
+            "normalize_all_caps": False,
+            "_audiobook_tts_settings": self._qwen_settings(language="en"),
+        }
+        for words, expected in (
+            (None, ["Draconia.", "Her father's handwriting was immaculate.", "He sat down."]),
+            (0, ["Draconia.", "Her father's handwriting was immaculate.", "He sat down."]),
+            (2, ["Draconia. Her father's handwriting was immaculate.", "He sat down."]),
+        ):
+            with self.subTest(words=words):
+                settings = dict(base)
+                if words is not None:
+                    settings["audiobook_short_paragraph_words"] = words
+                _result, _artifact, rows = self._prepare(source, settings)
+                self.assertEqual(expected, [row["original_sentence"] for row in rows])
+
     def test_model_budget_groups_paragraphs_and_manual_mode_keeps_two_hundred(self):
         sentence = (
             "Every evening, the quiet reader follows the narrator through the village, "

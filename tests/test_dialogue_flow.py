@@ -1,7 +1,10 @@
 import unittest
 from unittest.mock import patch
 
-from pandrator.logic.dialogue_flow import classify_dialogue_paragraphs
+from pandrator.logic.dialogue_flow import (
+    classify_dialogue_paragraphs,
+    has_dialogue_punctuation,
+)
 from pandrator.logic.text_preprocessor import preprocess_text
 
 
@@ -311,6 +314,37 @@ class DialogueFlowScannerTests(unittest.TestCase):
                         )
                     )
                 )
+
+
+class DialoguePunctuationTests(unittest.TestCase):
+    def test_quotation_marks_and_opening_dashes_count(self):
+        for paragraph, language in (
+            ('"Yes."', "en"),
+            ("“Yes,” she said.", "en"),
+            ("She said “no” and left.", "en"),
+            ("'Yes,' she said.", "en"),
+            ("«Oui», dit-il.", "fr"),
+            ("— Oui, dit-il.", "fr"),
+            ("– Tak, powiedziała.", "pl"),
+            ("「へえ」", "ja"),
+            ("An opening “quote that never closes.", "de"),
+            ("- Tak.", "pl"),
+            ("― Yes.", "en"),
+        ):
+            with self.subTest(paragraph=paragraph):
+                self.assertTrue(has_dialogue_punctuation(paragraph, language))
+
+    def test_internal_apostrophes_and_plain_prose_do_not_count(self):
+        for paragraph in (
+            "Her father's handwriting was immaculate.",
+            "Draconia.",
+            "It’s the dragon’s hoard, isn’t it.",
+            "The long-term plan - and a hyphen - held.",
+            "***",
+            "",
+        ):
+            with self.subTest(paragraph=paragraph):
+                self.assertFalse(has_dialogue_punctuation(paragraph, "en"))
 
 
 class DialogueFlowPreprocessorTests(unittest.TestCase):

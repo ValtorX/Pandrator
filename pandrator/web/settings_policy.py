@@ -47,6 +47,7 @@ BUILTIN_DEFAULTS: dict[str, dict[str, Any]] = {
         "audiobook_sentence_packing": "auto",
         "audiobook_sentence_packing_threshold": 300,
         "audiobook_dialogue_flow": "auto",
+        "audiobook_short_paragraph_words": 0,
         "enable_sentence_appending": True,
         "remove_diacritics": False,
         "remove_quotation_marks": False,

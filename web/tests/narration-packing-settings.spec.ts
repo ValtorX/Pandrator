@@ -86,6 +86,11 @@ test('packing choices persist through stage and speech-plan settings', async ({
     name: /^Whole-sentence threshold/
   });
   await expect(threshold).toHaveValue('300');
+  const shortParagraphs = packing.getByRole('spinbutton', {
+    name: /^Join short paragraphs/
+  });
+  await expect(shortParagraphs).toHaveValue('0');
+  await shortParagraphs.fill('2');
   await threshold.fill('450');
   await packing
     .getByRole('combobox', { name: /^Packing mode/ })
@@ -99,6 +104,7 @@ test('packing choices persist through stage and speech-plan settings', async ({
   ).json();
   expect(stored.effective.audiobook_sentence_packing).toBe('clauses');
   expect(stored.effective.audiobook_sentence_packing_threshold).toBe(450);
+  expect(stored.effective.audiobook_short_paragraph_words).toBe(2);
 
   await expect(
     narration.getByRole('combobox', { name: /^Packing mode/ })
@@ -106,6 +112,12 @@ test('packing choices persist through stage and speech-plan settings', async ({
   await expect(
     narration.getByRole('spinbutton', { name: /^Whole-sentence threshold/ })
   ).toHaveValue('450');
+  await expect(
+    narration.getByRole('spinbutton', { name: /^Join short paragraphs/ })
+  ).toHaveValue('2');
+  await narration
+    .getByRole('spinbutton', { name: /^Join short paragraphs/ })
+    .fill('3');
   await narration
     .getByRole('combobox', { name: /^Packing mode/ })
     .selectOption('auto');
@@ -128,6 +140,7 @@ test('packing choices persist through stage and speech-plan settings', async ({
   ).json();
   expect(stored.effective.audiobook_sentence_packing).toBe('sentences');
   expect(stored.effective.audiobook_sentence_packing_threshold).toBe(325);
+  expect(stored.effective.audiobook_short_paragraph_words).toBe(3);
   await page.reload();
   dialog = await openPacking(page);
   await expect(
@@ -136,6 +149,9 @@ test('packing choices persist through stage and speech-plan settings', async ({
   await expect(
     dialog.getByRole('spinbutton', { name: /^Whole-sentence threshold/ })
   ).toHaveValue('325');
+  await expect(
+    dialog.getByRole('spinbutton', { name: /^Join short paragraphs/ })
+  ).toHaveValue('3');
 });
 
 test('threshold validation and controls work on a narrow screen', async ({
@@ -153,10 +169,22 @@ test('threshold validation and controls work on a narrow screen', async ({
   });
   await threshold.fill('');
   await expect(save).toBeDisabled();
-  await expect(dialog.getByRole('alert')).toContainText('between 1 and 8,192');
+  await expect(
+    dialog.getByRole('alert').filter({ hasText: 'between 1 and 8,192' })
+  ).toBeVisible();
   await threshold.fill('0');
   await expect(save).toBeDisabled();
   await threshold.fill('350');
+  await expect(save).toBeEnabled();
+  const shortParagraphs = dialog.getByRole('spinbutton', {
+    name: /^Join short paragraphs/
+  });
+  await shortParagraphs.fill('11');
+  await expect(save).toBeDisabled();
+  await expect(
+    dialog.getByRole('alert').filter({ hasText: 'from 0 to 10' })
+  ).toBeVisible();
+  await shortParagraphs.fill('0');
   await expect(save).toBeEnabled();
   await threshold.focus();
   await expect(threshold).toBeFocused();

@@ -403,3 +403,28 @@ def classify_dialogue_paragraphs(
         index = end
 
     return metadata
+
+
+def has_dialogue_punctuation(paragraph: str, language: object) -> bool:
+    """Whether a paragraph carries a quotation mark or an opening dialogue dash.
+
+    A quotation mark inside a word (an internal apostrophe) does not count. The
+    check reads punctuation only, so it also holds for a paragraph that
+    ``classify_dialogue_paragraphs`` leaves unclassified, such as a quote that
+    never closes.
+    """
+    rule_language = _rule_language(language)
+    marks = {
+        mark
+        for pairs in (_QUOTE_PAIRS[rule_language], _COMMON_PAIRS)
+        for pair in pairs
+        for mark in pair
+    }
+    for index, character in enumerate(paragraph):
+        if character not in marks:
+            continue
+        if character in {"'", "‘", "’"} and _is_internal_apostrophe(paragraph, index):
+            continue
+        return True
+    stripped = paragraph.lstrip()
+    return bool(stripped) and stripped[0] in {"—", "–", "―", "-"}

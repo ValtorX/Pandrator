@@ -300,6 +300,7 @@ const SETTING_ORDER: Record<string, string[]> = {
     'audiobook_sentence_packing_threshold',
     'enable_sentence_appending',
     'audiobook_dialogue_flow',
+    'audiobook_short_paragraph_words',
     'disable_paragraph_detection',
     'remove_diacritics',
     'remove_quotation_marks',
@@ -839,6 +840,7 @@ export function isMultiline(key: string): boolean {
 export function numberPresentation(key: string): NumberPresentation {
   const meta: Record<string, NumberPresentation> = {
     audiobook_sentence_packing_threshold: { min: 1, max: 8192, step: 1 },
+    audiobook_short_paragraph_words: { min: 0, max: 10, step: 1 },
     caption_alignment_padding_ms: { min: 250, max: 5000, step: 50 },
     caption_alignment_batch_seconds: { min: 5, max: 60, step: 1 },
     caption_alignment_min_confidence: {
@@ -950,6 +952,7 @@ export function settingLabel(key: string): string {
     audiobook_sentence_packing_threshold:
       'Whole-sentence threshold (characters)',
     audiobook_dialogue_flow: 'Dialogue flow for new audiobooks',
+    audiobook_short_paragraph_words: 'Join short paragraphs (words)',
     max_attempts: 'Maximum attempts per request',
     retry_timeout_seconds: 'Retry time limit (seconds)',
     language_defaults: 'Automatic language limits',

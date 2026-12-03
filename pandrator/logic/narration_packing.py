@@ -14,6 +14,12 @@ _PACKING_ERROR = "audiobook_sentence_packing must be 'auto', 'sentences' or 'cla
 _THRESHOLD_ERROR = (
     "audiobook_sentence_packing_threshold must be an integer between 1 and 8192."
 )
+MAX_SHORT_PARAGRAPH_WORDS = 10
+_SHORT_PARAGRAPH_ERROR = (
+    "audiobook_short_paragraph_words must be an integer between 0 and "
+    f"{MAX_SHORT_PARAGRAPH_WORDS}; enter a whole number from 0 to "
+    f"{MAX_SHORT_PARAGRAPH_WORDS} (0 turns it off)."
+)
 
 
 def validate_sentence_packing_settings(settings: Mapping[str, Any]) -> None:
@@ -40,6 +46,42 @@ def validate_sentence_packing_settings(settings: Mapping[str, Any]) -> None:
         raise ValueError(_THRESHOLD_ERROR)
 
 
+def validate_short_paragraph_words(settings: Mapping[str, Any]) -> None:
+    """Validate the optional short-paragraph word limit (0 is off)."""
+
+    if "audiobook_short_paragraph_words" not in settings:
+        return
+
+    value: object = settings["audiobook_short_paragraph_words"]
+    if isinstance(value, str):
+        try:
+            value = int(value.strip())
+        except ValueError as error:
+            raise ValueError(_SHORT_PARAGRAPH_ERROR) from error
+    elif type(value) is not int:
+        raise ValueError(_SHORT_PARAGRAPH_ERROR)
+
+    if not isinstance(value, int) or not 0 <= value <= MAX_SHORT_PARAGRAPH_WORDS:
+        raise ValueError(_SHORT_PARAGRAPH_ERROR)
+
+
+def short_paragraph_words(settings: Mapping[str, Any]) -> int:
+    """The ``audiobook_short_paragraph_words`` limit; 0 (off) when unset or unusable.
+
+    A numeric string counts as its number, as the validator accepts it.
+    """
+
+    value = settings.get("audiobook_short_paragraph_words")
+    if isinstance(value, str):
+        try:
+            value = int(value.strip())
+        except ValueError:
+            return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return min(max(value, 0), MAX_SHORT_PARAGRAPH_WORDS)
+
+
 def preserve_sentence_boundaries(
     settings: Mapping[str, Any], target_chars: int
 ) -> bool:
@@ -64,7 +106,10 @@ __all__ = [
     "DEFAULT_SENTENCE_PACKING",
     "DEFAULT_SENTENCE_PACKING_THRESHOLD",
     "MAX_SENTENCE_PACKING_THRESHOLD",
+    "MAX_SHORT_PARAGRAPH_WORDS",
     "SENTENCE_PACKING_MODES",
     "preserve_sentence_boundaries",
+    "short_paragraph_words",
     "validate_sentence_packing_settings",
+    "validate_short_paragraph_words",
 ]

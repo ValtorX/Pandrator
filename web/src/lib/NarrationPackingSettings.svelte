@@ -3,10 +3,12 @@
 
   let {
     policy = $bindable('auto'),
-    threshold = $bindable<number | undefined>()
+    threshold = $bindable<number | undefined>(),
+    shortParagraphWords = $bindable<number | undefined>(0)
   }: {
     policy?: 'auto' | 'sentences' | 'clauses';
     threshold?: number;
+    shortParagraphWords?: number;
   } = $props();
   const componentId = $props.id();
   const helpId = `${componentId}-packing-help`;
@@ -14,6 +16,11 @@
     Number.isInteger(threshold) &&
       Number(threshold) >= 1 &&
       Number(threshold) <= 8192
+  );
+  const validShortParagraphWords = $derived(
+    Number.isInteger(shortParagraphWords) &&
+      Number(shortParagraphWords) >= 0 &&
+      Number(shortParagraphWords) <= 10
   );
 </script>
 
@@ -56,10 +63,34 @@
         aria-describedby={helpId}
       />
     </label>
+    <label class="text-sm font-semibold">
+      <ParameterLabel
+        section="text"
+        name="audiobook_short_paragraph_words"
+        label="Join short paragraphs (words)"
+        description="A paragraph of at most this many words, such as a name on a line of its own, is read in one take with the paragraph after it, so it is not voiced alone. It never joins across a chapter or a scene break, or a paragraph with quotation marks. 0 turns it off."
+      />
+      <input
+        class="input mt-2 w-full"
+        type="number"
+        min="0"
+        max="10"
+        step="1"
+        required
+        bind:value={shortParagraphWords}
+        aria-invalid={!validShortParagraphWords}
+        aria-describedby={helpId}
+      />
+    </label>
   </div>
   {#if !validThreshold}
     <p role="alert" class="mt-2 text-xs text-red-700">
       Enter a whole-sentence threshold between 1 and 8,192 characters.
+    </p>
+  {/if}
+  {#if !validShortParagraphWords}
+    <p role="alert" class="mt-2 text-xs text-red-700">
+      Enter a whole number from 0 to 10 for the short-paragraph join.
     </p>
   {/if}
   <p id={helpId} class="muted mt-3 text-xs leading-relaxed">
@@ -69,6 +100,7 @@
         ? 'Start a new block for the next sentence when needed.'
         : 'Allow clause-sized pieces to share a block.'}
     A sentence too long for one block still splits. Existing plans keep their boundaries.
-    The threshold applies only in Automatic mode.
+    The threshold applies only in Automatic mode. A short paragraph joins the next
+    one only inside a chapter and when neither has quotation marks; 0 turns that off.
   </p>
 </fieldset>

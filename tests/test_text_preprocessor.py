@@ -945,6 +945,284 @@ class AudiobookSegmentationTests(unittest.TestCase):
         )
 
 
+class ShortParagraphJoinTests(unittest.TestCase):
+    """A narration paragraph of a few words is read with the next paragraph."""
+
+    @staticmethod
+    def _split(text: str) -> list[str]:
+        return [part for part in re.split(r"(?<=[.!?])\s+", text) if part]
+
+    def prepare(self, text, words=2, **overrides):
+        settings = {
+            "language": "en",
+            "max_sentence_length": 300,
+            "enable_nemo_normalization": False,
+            "enable_sentence_splitting": True,
+            "enable_sentence_appending": True,
+            "audiobook_preparation": True,
+            "audiobook_dialogue_flow": "auto",
+            "audiobook_dialogue_merge_allowed": True,
+            "tts_service": "XTTS",
+        }
+        if words is not None:
+            settings["audiobook_short_paragraph_words"] = words
+        settings.update(overrides)
+        with patch(
+            "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+            side_effect=self._split,
+        ):
+            return preprocess_text(text, settings)
+
+    def texts(self, text, **kwargs):
+        return [row["original_sentence"] for row in self.prepare(text, **kwargs)]
+
+    def test_pov_name_is_read_with_the_next_paragraph(self):
+        rows = self.prepare(
+            "Monday morning \u2014 The Slytherin table.\n\n"
+            "Draconia.\n\n"
+            "Her father's handwriting was immaculate."
+        )
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            [
+                "Monday morning \u2014 The Slytherin table.",
+                "Draconia. Her father's handwriting was immaculate.",
+            ],
+        )
+        self.assertEqual([row["paragraph"] for row in rows], ["yes", "yes"])
+        self.assertTrue(all("_join_next_paragraph" not in row for row in rows))
+
+    def test_two_words_without_a_full_stop_get_one(self):
+        self.assertEqual(
+            self.texts("Harry Potter\n\nHe sat down."), ["Harry Potter. He sat down."]
+        )
+
+    def test_three_words_are_not_joined(self):
+        self.assertEqual(
+            self.texts("He looked up.\n\nThe room was quiet."),
+            ["He looked up.", "The room was quiet."],
+        )
+
+    def test_setting_off_or_absent_gives_the_records_of_today(self):
+        text = "Draconia.\n\nHer father wrote.\n\nHarry.\n\nHe sat."
+        absent = self.prepare(text, words=None)
+
+        self.assertEqual(absent, self.prepare(text, words=0))
+        self.assertEqual(
+            [row["original_sentence"] for row in absent],
+            ["Draconia.", "Her father wrote.", "Harry.", "He sat."],
+        )
+
+    def test_a_chapter_marker_stops_the_join(self):
+        rows = self.prepare("He came home.\n\nHarry.\n\n[[Chapter]]Two\n\nThe door opened.")
+
+        self.assertEqual(
+            [(row["original_sentence"], row["chapter"]) for row in rows],
+            [("He came home.", "no"), ("Harry.", "no"), ("Two.", "yes"), ("The door opened.", "no")],
+        )
+        self.assertEqual(rows[1]["paragraph"], "yes")
+
+    def test_a_short_chapter_title_stays_a_chapter_row(self):
+        rows = self.prepare("[[Chapter]]One\n\nThe door opened.")
+
+        self.assertEqual(
+            [(row["original_sentence"], row["chapter"]) for row in rows],
+            [("One.", "yes"), ("The door opened.", "no")],
+        )
+
+    def test_a_scene_gap_stops_the_join(self):
+        self.assertEqual(
+            self.texts("Harry.\n\n\n\nThe door opened."), ["Harry.", "The door opened."]
+        )
+
+    def test_dialogue_punctuation_stops_the_join_on_either_side(self):
+        self.assertEqual(
+            self.texts('"Yes."\n\nThe door opened.'), ['"Yes."', "The door opened."]
+        )
+        self.assertEqual(
+            self.texts('Harry.\n\n"Come here," she said.'),
+            ["Harry.", '"Come here," she said.'],
+        )
+
+    def test_an_internal_apostrophe_is_not_dialogue(self):
+        self.assertEqual(
+            self.texts("Draconia.\n\nHer father's handwriting was immaculate."),
+            ["Draconia. Her father's handwriting was immaculate."],
+        )
+
+    def test_a_paragraph_without_a_letter_is_not_joined(self):
+        self.assertEqual(
+            self.texts("***\n\nThe door opened."), ["***.", "The door opened."]
+        )
+
+    def test_two_short_paragraphs_in_a_row_make_one_block(self):
+        rows = self.prepare("Harry.\n\nDraconia.\n\nHer father wrote.")
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            ["Harry. Draconia. Her father wrote."],
+        )
+
+    def test_the_last_paragraph_of_the_text_stays_alone(self):
+        self.assertEqual(
+            self.texts("The door opened.\n\nHarry."), ["The door opened.", "Harry."]
+        )
+
+    def test_a_full_first_block_is_repacked_with_the_short_row_first(self):
+        first = "Her father wrote a long letter."
+        second = "He sealed it."
+        budget = len(first)
+        self.assertGreater(len(f"Harry. {first}"), budget)
+
+        rows = self.prepare(
+            f"Harry.\n\n{first} {second}", max_sentence_length=budget + len(" ") + len(second)
+        )
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows], [f"Harry. {first}", second]
+        )
+        self.assertEqual([row["paragraph"] for row in rows], ["no", "yes"])
+
+    def test_the_short_paragraph_stays_alone_when_the_first_sentence_fills_the_budget(self):
+        first = "Her father wrote a long letter."
+        rows = self.prepare(f"Harry.\n\n{first}", max_sentence_length=len(first))
+
+        self.assertEqual([row["original_sentence"] for row in rows], ["Harry.", first])
+        self.assertEqual([row["paragraph"] for row in rows], ["yes", "yes"])
+
+    def test_cjk_paragraphs_count_each_character_as_a_word(self):
+        long_line = "東京の朝が来た。"
+        name = "東京。"
+        rows = self.prepare(f"{long_line}\n\n{name}\n\n{long_line}", language="ja")
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            [long_line, name + long_line],
+        )
+
+    def test_a_next_paragraph_that_yields_no_rows_leaves_the_short_one_alone(self):
+        # The emoji line has no letter, no dialogue punctuation and no text left
+        # once diacritics are removed; the short row must not skip over it and
+        # join a paragraph whose eligibility was never checked.
+        rows = self.prepare(
+            'Harry.\n\n😀\n\n"Come here," she said.', remove_diacritics=True
+        )
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            ["Harry.", '"Come here," she said.'],
+        )
+
+    def test_a_divider_line_after_the_short_paragraph_is_not_joined(self):
+        self.assertEqual(
+            self.texts("Harry.\n\n***\n\nHe sat."), ["Harry.", "***.", "He sat."]
+        )
+        self.assertEqual(self.texts("Harry.\n\n***"), ["Harry.", "***."])
+
+    def test_korean_words_are_counted_by_spaces(self):
+        two = self.prepare("해리 포터.\n\n그는 앉았다.", language="ko")
+        three = self.prepare("오늘 아침 일찍.\n\n그는 앉았다.", language="ko")
+
+        self.assertEqual(1, len(two))
+        self.assertTrue(two[0]["original_sentence"].startswith("해리 포터."))
+        self.assertEqual(2, len(three))
+
+    def test_the_joined_take_is_the_next_paragraphs_first_block(self):
+        rows = self.prepare(
+            "Harry.\n\nHe sat down slowly. She did not look up.", max_sentence_length=30
+        )
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            ["Harry. He sat down slowly.", "She did not look up."],
+        )
+        self.assertEqual([row["paragraph"] for row in rows], ["no", "yes"])
+
+    def test_the_join_respects_the_word_budget(self):
+        rows = self.prepare(
+            "Harry.\n\nHe sat. She stood up now.", max_segment_words=6
+        )
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            ["Harry. He sat.", "She stood up now."],
+        )
+        self.assertTrue(all(len(row["original_sentence"].split()) <= 6 for row in rows))
+
+    def test_the_join_respects_the_tokenizer_byte_budget(self):
+        def cost(text):
+            return sum(3 if c == " " else len(c.encode("utf-8")) for c in text)
+
+        rows = self.prepare(
+            "Harry.\n\nHe sat. She stood up now.", max_segment_tokenizer_bytes=40
+        )
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            ["Harry. He sat.", "She stood up now."],
+        )
+        self.assertTrue(all(cost(row["original_sentence"]) <= 40 for row in rows))
+
+    def test_the_short_paragraph_is_not_glued_onto_a_split_fragment(self):
+        long_sentence = (
+            "The travelers followed a narrow track through the valley, carrying "
+            "provisions and maps while the last light faded behind the hills."
+        )
+        rows = self.prepare(
+            f"Harry.\n\n{long_sentence}",
+            max_sentence_length=70,
+            audiobook_sentence_packing="sentences",
+        )
+
+        self.assertEqual(rows[0]["original_sentence"], "Harry.")
+        self.assertGreater(len(rows), 2)
+        self.assertTrue(all(row["split_part"] is not None for row in rows[1:]))
+        self.assertTrue(all(len(row["original_sentence"]) <= 70 for row in rows))
+        self.assertEqual(
+            " ".join(row["original_sentence"] for row in rows[1:]).split(),
+            long_sentence.split(),
+        )
+
+    def test_nothing_joins_when_sentence_appending_is_off(self):
+        rows = self.prepare("Harry.\n\nHe sat.", enable_sentence_appending=False)
+
+        self.assertEqual([row["original_sentence"] for row in rows], ["Harry.", "He sat."])
+        self.assertTrue(all("_join_next_paragraph" not in row for row in rows))
+
+    def test_the_setting_keeps_a_large_text_in_one_sequential_pass(self):
+        settings = {
+            "language": "en",
+            "max_sentence_length": 200,
+            "enable_nemo_normalization": False,
+            "enable_sentence_appending": True,
+            "audiobook_preparation": True,
+            "audiobook_dialogue_flow": "off",
+            "audiobook_short_paragraph_words": 2,
+            "tts_service": "XTTS",
+        }
+        with (
+            patch("pandrator.logic.text_preprocessor.CHUNK_SIZE", 8),
+            patch(
+                "pandrator.logic.text_preprocessor.sentence_segmenter.is_available",
+                return_value=False,
+            ),
+            patch(
+                "pandrator.logic.text_preprocessor._parallel_preprocess_text",
+                side_effect=AssertionError("a short paragraph needs the whole text"),
+            ),
+            patch(
+                "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+                side_effect=self._split,
+            ),
+        ):
+            rows = preprocess_text("Harry.\n\nHe sat down slowly.", settings)
+
+        self.assertEqual(
+            [row["original_sentence"] for row in rows], ["Harry. He sat down slowly."]
+        )
+
+
 class TextPipelineCacheSeamTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

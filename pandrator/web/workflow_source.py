@@ -620,10 +620,12 @@ def narration_preprocess_options(
     workflow_kind: str,
 ) -> dict[str, Any]:
     """The options ``preprocess_text`` segments a narration text with."""
+    from pandrator.logic.narration_packing import short_paragraph_words
+
     from .settings_policy import BUILTIN_DEFAULTS
 
     text_defaults = BUILTIN_DEFAULTS["text"]
-    return {
+    options: dict[str, Any] = {
         "language": source_language,
         # Segmentation is intentionally provider-independent.  This
         # selects the shared multilingual sentence tokenizer only.
@@ -678,6 +680,19 @@ def narration_preprocess_options(
             settings.get("normalize_all_caps", text_defaults["normalize_all_caps"])
         ),
     }
+    # Left out when off, so a stored plan prepared without the setting reads
+    # the same as one prepared with it set to 0.
+    short_words = short_paragraph_words(
+        {
+            "audiobook_short_paragraph_words": settings.get(
+                "audiobook_short_paragraph_words",
+                text_defaults["audiobook_short_paragraph_words"],
+            )
+        }
+    )
+    if short_words > 0:
+        options["audiobook_short_paragraph_words"] = short_words
+    return options
 
 
 def narration_preparation_settings(
