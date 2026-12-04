@@ -61,6 +61,15 @@
   let method = $state<'ctc' | 'ctc_asr_fallback'>('ctc');
   let loadId = 0;
 
+  function bodyPortal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return {
+      destroy() {
+        node.remove();
+      }
+    };
+  }
+
   async function load() {
     const id = ++loadId;
     try {
@@ -393,83 +402,87 @@
   </div>
 </section>
 
-{#if picker}<AddSourceDialog
-    {sessionId}
-    sourceRole={picker}
-    onpick={(sourceId) => propose(picker ?? 'primary', sourceId)}
-    onclose={() => (picker = null)}
-    onadded={() => {}}
-  />{/if}
-{#if preview}<ArtifactPreview
-    artifact={{
-      id: preview.artifact_id,
-      relative_path: preview.filename,
-      content_hash: preview.content_hash,
-      size_bytes: preview.size_bytes,
-      role: 'source'
-    }}
-    onclose={() => (preview = null)}
-  />{/if}
-{#if pending}
-  {@const dialogCopy = sourceChangeDialogCopy(
-    pending.role,
-    pending.sourceId,
-    pending.impact.destructive,
-    Boolean(pending.impact.text_unchanged)
-  )}
-  <div class="fixed inset-0 z-[85] grid place-items-center bg-black/45 p-4">
-    <div
-      use:modalFocus={{
-        onclose: () => {
-          if (!busy) pending = null;
-        }
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="source-reset-heading"
-      class="surface max-h-[90vh] w-full max-w-xl overflow-auto rounded-3xl p-6"
-    >
-      <h2 id="source-reset-heading" class="text-xl font-semibold">
-        {dialogCopy.heading}
-      </h2>
-      <p class="mt-4 text-sm leading-6">
-        {dialogCopy.body}
-      </p>
-      {#if dialogCopy.showResetCounts}
-        <p class="mt-3 rounded-xl bg-[var(--accent-soft)] p-3 text-sm">
-          {pending.impact.counts.documents ?? 0} text documents · {pending
-            .impact.counts.generation_plans ?? 0} speech-plan histories · {pending
-            .impact.counts.generation_runs ?? 0} audio runs · {pending.impact
-            .derived_files} derived files
-        </p>
-        <p class="muted mt-3 text-sm">
-          Source-library originals, files shared with other projects, settings,
-          voices and usage records are retained.
-        </p>
-      {/if}
-      {#if error}<p role="alert" class="mt-3 text-sm text-red-600">
-          {error}
-        </p>{/if}
-      <div class="mt-5 flex flex-wrap justify-end gap-2">
-        <button class="btn" disabled={busy} onclick={() => (pending = null)}
-          >Cancel</button
+{#if picker || preview || pending}
+  <div use:bodyPortal>
+    {#if picker}<AddSourceDialog
+        {sessionId}
+        sourceRole={picker}
+        onpick={(sourceId) => propose(picker ?? 'primary', sourceId)}
+        onclose={() => (picker = null)}
+        onadded={() => {}}
+      />{/if}
+    {#if preview}<ArtifactPreview
+        artifact={{
+          id: preview.artifact_id,
+          relative_path: preview.filename,
+          content_hash: preview.content_hash,
+          size_bytes: preview.size_bytes,
+          role: 'source'
+        }}
+        onclose={() => (preview = null)}
+      />{/if}
+    {#if pending}
+      {@const dialogCopy = sourceChangeDialogCopy(
+        pending.role,
+        pending.sourceId,
+        pending.impact.destructive,
+        Boolean(pending.impact.text_unchanged)
+      )}
+      <div class="fixed inset-0 z-[85] grid place-items-center bg-black/45 p-4">
+        <div
+          use:modalFocus={{
+            onclose: () => {
+              if (!busy) pending = null;
+            }
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="source-reset-heading"
+          class="surface max-h-[90vh] w-full max-w-xl overflow-auto rounded-3xl p-6"
         >
-        {#if pending.role === 'primary' && !appState.projectLink}<button
-            class="btn"
-            disabled={busy}
-            onclick={() => void startNewSession()}
-            >Use a new project instead</button
-          >{/if}
-        <button
-          class="btn btn-primary"
-          disabled={busy}
-          onclick={() => void apply()}
-          >{#if busy}<LoaderCircle
-              class="animate-spin"
-              size={16}
-            />{/if}{dialogCopy.confirmLabel}</button
-        >
+          <h2 id="source-reset-heading" class="text-xl font-semibold">
+            {dialogCopy.heading}
+          </h2>
+          <p class="mt-4 text-sm leading-6">
+            {dialogCopy.body}
+          </p>
+          {#if dialogCopy.showResetCounts}
+            <p class="mt-3 rounded-xl bg-[var(--accent-soft)] p-3 text-sm">
+              {pending.impact.counts.documents ?? 0} text documents · {pending
+                .impact.counts.generation_plans ?? 0} speech-plan histories · {pending
+                .impact.counts.generation_runs ?? 0} audio runs · {pending
+                .impact.derived_files} derived files
+            </p>
+            <p class="muted mt-3 text-sm">
+              Source-library originals, files shared with other projects,
+              settings, voices and usage records are retained.
+            </p>
+          {/if}
+          {#if error}<p role="alert" class="mt-3 text-sm text-red-600">
+              {error}
+            </p>{/if}
+          <div class="mt-5 flex flex-wrap justify-end gap-2">
+            <button class="btn" disabled={busy} onclick={() => (pending = null)}
+              >Cancel</button
+            >
+            {#if pending.role === 'primary' && !appState.projectLink}<button
+                class="btn"
+                disabled={busy}
+                onclick={() => void startNewSession()}
+                >Use a new project instead</button
+              >{/if}
+            <button
+              class="btn btn-primary"
+              disabled={busy}
+              onclick={() => void apply()}
+              >{#if busy}<LoaderCircle
+                  class="animate-spin"
+                  size={16}
+                />{/if}{dialogCopy.confirmLabel}</button
+            >
+          </div>
+        </div>
       </div>
-    </div>
+    {/if}
   </div>
 {/if}
