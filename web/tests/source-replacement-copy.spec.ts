@@ -206,3 +206,41 @@ test('changed-text primary replacement keeps destructive reset warning and statu
     'Source replaced. The previous derived workflow has been reset.'
   );
 });
+
+test('source preview opens in the modal top layer even inside a locked stage', async ({
+  page
+}) => {
+  await login(page);
+  const id = await createSession(page);
+  await page.route(`**/api/v1/sessions/${id}/sources/status`, (route: Route) =>
+    route.fulfill({ json: mockSourceState(id) })
+  );
+  await page.route(
+    '**/api/v1/artifacts/art-primary-1/content*',
+    (route: Route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/plain',
+        body: 'Chapter 1\n\nPreview content.'
+      })
+  );
+
+  await page.goto(`/sessions/${id}`);
+  await expect(page.getByTestId('session-workflow-root')).toHaveAttribute(
+    'data-initialized',
+    'true',
+    { timeout: 60_000 }
+  );
+
+  const sourceCard = page.getByRole('region', { name: 'Project source' });
+  await expect(sourceCard.getByText('book-v1.epub')).toBeVisible();
+  await sourceCard
+    .getByRole('button', { name: 'Preview', exact: true })
+    .click();
+
+  const previewDialog = page.locator('dialog[data-review-workspace]');
+  await expect(previewDialog).toBeVisible();
+  expect(await previewDialog.evaluate((node) => node.matches(':modal'))).toBe(
+    true
+  );
+});

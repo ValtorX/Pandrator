@@ -402,7 +402,17 @@
   </div>
 </section>
 
-{#if picker || preview || pending}
+{#if preview}<ArtifactPreview
+    artifact={{
+      id: preview.artifact_id,
+      relative_path: preview.filename,
+      content_hash: preview.content_hash,
+      size_bytes: preview.size_bytes,
+      role: 'source'
+    }}
+    onclose={() => (preview = null)}
+  />{/if}
+{#if picker || pending}
   <div use:bodyPortal>
     {#if picker}<AddSourceDialog
         {sessionId}
@@ -410,16 +420,6 @@
         onpick={(sourceId) => propose(picker ?? 'primary', sourceId)}
         onclose={() => (picker = null)}
         onadded={() => {}}
-      />{/if}
-    {#if preview}<ArtifactPreview
-        artifact={{
-          id: preview.artifact_id,
-          relative_path: preview.filename,
-          content_hash: preview.content_hash,
-          size_bytes: preview.size_bytes,
-          role: 'source'
-        }}
-        onclose={() => (preview = null)}
       />{/if}
     {#if pending}
       {@const dialogCopy = sourceChangeDialogCopy(
