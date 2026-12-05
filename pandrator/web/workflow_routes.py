@@ -155,15 +155,19 @@ def register_workflow_session_routes(
     @require_auth
     def workflow_stage_impact(session_id: str, stage_key: str):
         stage_key = stage_key_from_input(stage_key)
+        include_audio = context.request().args.get("audio") == "1"
+        action = ProjectAction.RUN if include_audio else ProjectAction.READ
         try:
             with database.snapshot_session() as db_session:
-                require_session_access(db_session, context.access_context(), session_id)
+                require_session_access(
+                    db_session, context.access_context(), session_id, action
+                )
                 impact = context.rerun_impact(db_session, session_id, stage_key)
         except KeyError:
             return error_response("not_found", "Session not found.", 404)
         except ValueError as error:
             return error_response("stage_unavailable", str(error), 409)
-        if context.request().args.get("audio") == "1":
+        if include_audio:
             # Counted after the snapshot ends: segmenting a book takes a while.
             audio_impact = context.audio_impact(session_id, stage_key)
             if audio_impact is not None:

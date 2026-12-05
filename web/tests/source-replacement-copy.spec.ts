@@ -244,3 +244,307 @@ test('source preview opens in the modal top layer even inside a locked stage', a
     true
   );
 });
+
+test('cancelling the source picker discards a late preview and overlapping previews stay blocked', async ({
+  page
+}) => {
+  await login(page);
+  const id = await createSession(page);
+  await page.route(`**/api/v1/sessions/${id}/sources/status`, (route: Route) =>
+    route.fulfill({ json: mockSourceState(id) })
+  );
+  await page.route('**/api/v1/sources*', (route: Route) =>
+    route.fulfill({ json: { items: [replacementAsset], total: 1 } })
+  );
+
+  let releaseFirst: () => void = () => {};
+  const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+  let releaseSecond: () => void = () => {};
+  const secondHeld = new Promise<void>((resolve) => (releaseSecond = resolve));
+  let previewCalls = 0;
+  await page.route(
+    `**/api/v1/sessions/${id}/sources/change-preview`,
+    async (route: Route) => {
+      const call = ++previewCalls;
+      if (call === 1) {
+        await firstHeld;
+        return route.fulfill({
+          json: {
+            session_revision: 4,
+            impact_token: 'tok-late',
+            destructive: false,
+            text_unchanged: true,
+            blocked_reason: null,
+            counts: {},
+            artifact_counts: {},
+            derived_files: 0,
+            shared_files_retained: 0
+          }
+        });
+      }
+      if (call === 2) {
+        await secondHeld;
+        return route.fulfill({
+          status: 500,
+          json: { error: { message: 'late preview failure' } }
+        });
+      }
+      return route.fulfill({
+        json: {
+          session_revision: 4,
+          impact_token: 'tok-remove',
+          destructive: true,
+          text_unchanged: false,
+          blocked_reason: null,
+          counts: {},
+          artifact_counts: {},
+          derived_files: 0,
+          shared_files_retained: 0
+        }
+      });
+    }
+  );
+
+  await page.goto(`/sessions/${id}`);
+  await expect(page.getByTestId('session-workflow-root')).toHaveAttribute(
+    'data-initialized',
+    'true',
+    { timeout: 60_000 }
+  );
+
+  const sourceCard = page.getByRole('region', { name: 'Project source' });
+  await sourceCard.getByRole('button', { name: 'Replace source…' }).click();
+  await page.getByRole('button', { name: /Source library/ }).click();
+  const reusableSelect = page.getByLabel('Reusable source');
+  await expect(reusableSelect).toBeEnabled();
+  await reusableSelect.selectOption(replacementAsset.id);
+  await page.getByRole('button', { name: 'Review replacement' }).click();
+  await expect.poll(() => previewCalls).toBe(1);
+
+  // Close the picker while the first preview is still in flight; late response must be discarded.
+  const firstPreviewDone = page.waitForResponse((response) =>
+    response.url().includes(`/api/v1/sessions/${id}/sources/change-preview`)
+  );
+  await page.getByRole('button', { name: 'Close source picker' }).click();
+  releaseFirst();
+  await firstPreviewDone;
+  await expect(
+    page.getByRole('dialog', { name: /Replace source/ })
+  ).toHaveCount(0);
+
+  // Repeat with a late rejection after picker close: no error alert leaks onto the card.
+  await sourceCard.getByRole('button', { name: 'Replace source…' }).click();
+  await page.getByRole('button', { name: /Source library/ }).click();
+  await expect(page.getByLabel('Reusable source')).toBeEnabled();
+  await page.getByLabel('Reusable source').selectOption(replacementAsset.id);
+  const secondPreviewDone = page.waitForResponse((response) =>
+    response.url().includes(`/api/v1/sessions/${id}/sources/change-preview`)
+  );
+  await page.getByRole('button', { name: 'Review replacement' }).click();
+  await expect.poll(() => previewCalls).toBe(2);
+  await page.getByRole('button', { name: 'Close source picker' }).click();
+  releaseSecond();
+  await secondPreviewDone;
+  await expect(sourceCard.getByRole('alert')).toHaveCount(0);
+
+  // Overlapping clicks on Remove source while a preview is in flight stay disabled/blocked.
+  let releaseThird: () => void = () => {};
+  const thirdHeld = new Promise<void>((resolve) => (releaseThird = resolve));
+  await page.unroute(`**/api/v1/sessions/${id}/sources/change-preview`);
+  let removeCalls = 0;
+  await page.route(
+    `**/api/v1/sessions/${id}/sources/change-preview`,
+    async (route: Route) => {
+      removeCalls++;
+      await thirdHeld;
+      return route.fulfill({
+        json: {
+          session_revision: 4,
+          impact_token: 'tok-remove',
+          destructive: true,
+          text_unchanged: false,
+          blocked_reason: null,
+          counts: {},
+          artifact_counts: {},
+          derived_files: 0,
+          shared_files_retained: 0
+        }
+      });
+    }
+  );
+  const removeBtn = sourceCard.getByRole('button', { name: 'Remove source…' });
+  const replaceBtn = sourceCard.getByRole('button', {
+    name: 'Replace source…'
+  });
+  await removeBtn.click();
+  await expect(removeBtn).toBeDisabled();
+  await expect(replaceBtn).toBeDisabled();
+  await removeBtn.click({ force: true });
+  expect(removeCalls).toBe(1);
+  releaseThird();
+  await expect(
+    page.getByRole('dialog', { name: 'Remove source and reset this project?' })
+  ).toBeVisible();
+});
+
+test('source picker and replacement confirmation dialogs portal outside stage-locked onto document.body', async ({
+  page
+}) => {
+  await login(page);
+  const id = await createSession(page);
+  await page.route(`**/api/v1/sessions/${id}/sources/status`, (route: Route) =>
+    route.fulfill({ json: mockSourceState(id) })
+  );
+  await page.route('**/api/v1/sources*', (route: Route) =>
+    route.fulfill({ json: { items: [replacementAsset], total: 1 } })
+  );
+  await page.route(
+    `**/api/v1/sessions/${id}/sources/change-preview`,
+    (route: Route) =>
+      route.fulfill({
+        json: {
+          session_revision: 4,
+          impact_token: 'tok-portal',
+          destructive: false,
+          text_unchanged: true,
+          blocked_reason: null,
+          counts: {},
+          artifact_counts: {},
+          derived_files: 0,
+          shared_files_retained: 0
+        }
+      })
+  );
+
+  await page.goto(`/sessions/${id}`);
+  await expect(page.getByTestId('session-workflow-root')).toHaveAttribute(
+    'data-initialized',
+    'true',
+    { timeout: 60_000 }
+  );
+
+  // Confirm the source card itself lives inside a .stage-locked ancestor.
+  const sourceCard = page.getByRole('region', { name: 'Project source' });
+  await expect(sourceCard.getByText('book-v1.epub')).toBeVisible();
+  expect(
+    await sourceCard.evaluate((node) => node.closest('.stage-locked') !== null)
+  ).toBe(true);
+
+  // Open AddSourceDialog and verify it is portaled out of .stage-locked onto document.body.
+  await sourceCard.getByRole('button', { name: 'Replace source…' }).click();
+  const pickerDialog = page.getByRole('dialog', { name: 'Add a source' });
+  await expect(pickerDialog).toBeVisible();
+  const pickerPlacement = await pickerDialog.evaluate((node) => ({
+    insideLocked: node.closest('.stage-locked') !== null,
+    portalIsDirectChildOfBody:
+      node.parentElement?.parentElement?.parentElement === document.body
+  }));
+  expect(pickerPlacement).toEqual({
+    insideLocked: false,
+    portalIsDirectChildOfBody: true
+  });
+
+  // Proceed to the confirmation dialog and verify it is also portaled onto document.body.
+  await page.getByRole('button', { name: /Source library/ }).click();
+  const reusableSelect = page.getByLabel('Reusable source');
+  await expect(reusableSelect).toBeEnabled();
+  await reusableSelect.selectOption(replacementAsset.id);
+  await page.getByRole('button', { name: 'Review replacement' }).click();
+  const confirmDialog = page.getByRole('dialog', {
+    name: 'Replace source without resetting?'
+  });
+  await expect(confirmDialog).toBeVisible();
+  const confirmPlacement = await confirmDialog.evaluate((node) => ({
+    insideLocked: node.closest('.stage-locked') !== null,
+    portalIsDirectChildOfBody:
+      node.parentElement?.parentElement?.parentElement === document.body
+  }));
+  expect(confirmPlacement).toEqual({
+    insideLocked: false,
+    portalIsDirectChildOfBody: true
+  });
+});
+
+test('closing the source picker while an upload is in flight skips preview and confirmation', async ({
+  page
+}) => {
+  await login(page);
+  const id = await createSession(page);
+  await page.route(`**/api/v1/sessions/${id}/sources/status`, (route: Route) =>
+    route.fulfill({ json: mockSourceState(id) })
+  );
+
+  let releaseUpload: () => void = () => {};
+  const uploadHeld = new Promise<void>((resolve) => (releaseUpload = resolve));
+  let uploadCalls = 0;
+  await page.route('**/api/v1/uploads', async (route: Route) => {
+    uploadCalls += 1;
+    await uploadHeld;
+    return route.fulfill({
+      status: 201,
+      json: {
+        artifact_id: replacementAsset.artifact_id,
+        source_asset_id: replacementAsset.id
+      }
+    });
+  });
+
+  let previewCalls = 0;
+  await page.route(
+    `**/api/v1/sessions/${id}/sources/change-preview`,
+    (route: Route) => {
+      previewCalls += 1;
+      return route.fulfill({
+        json: {
+          session_revision: 4,
+          impact_token: 'tok-upload-late',
+          destructive: false,
+          text_unchanged: true,
+          blocked_reason: null,
+          counts: {},
+          artifact_counts: {},
+          derived_files: 0,
+          shared_files_retained: 0
+        }
+      });
+    }
+  );
+
+  await page.goto(`/sessions/${id}`);
+  await expect(page.getByTestId('session-workflow-root')).toHaveAttribute(
+    'data-initialized',
+    'true',
+    { timeout: 60_000 }
+  );
+
+  const sourceCard = page.getByRole('region', { name: 'Project source' });
+  await sourceCard.getByRole('button', { name: 'Replace source…' }).click();
+  await page.getByRole('button', { name: /Paste text/ }).click();
+  await page
+    .getByPlaceholder('Paste text here…')
+    .fill('Chapter 1\n\nLate upload text.');
+  const uploadDone = page.waitForResponse((response) =>
+    response.url().includes('/api/v1/uploads')
+  );
+  await page.getByRole('button', { name: 'Review replacement' }).click();
+  await expect.poll(() => uploadCalls).toBe(1);
+
+  // Close the picker before uploadManagedFile resolves, then reopen it to verify
+  // the late upload resolution neither triggers change-preview nor closes the reopened picker.
+  await page.getByRole('button', { name: 'Close source picker' }).click();
+  await expect(page.getByRole('dialog', { name: 'Add a source' })).toHaveCount(
+    0
+  );
+  await sourceCard.getByRole('button', { name: 'Replace source…' }).click();
+  const reopenedPicker = page.getByRole('dialog', { name: 'Add a source' });
+  await expect(reopenedPicker).toBeVisible();
+
+  // Resolve the upload; late onpick/onclose must be ignored with zero change-preview calls.
+  releaseUpload();
+  await uploadDone;
+  await expect(reopenedPicker).toBeVisible();
+  expect(previewCalls).toBe(0);
+  await expect(
+    page.getByRole('dialog', { name: /Replace source/ })
+  ).toHaveCount(0);
+});

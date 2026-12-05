@@ -990,3 +990,131 @@ def test_cli_queues_native_reuse_job_without_full_handlers(
         assert job is not None and job.status == "queued"
         assert job.payload_json["reuse_stages"] == ["translate"]
     assert "Reusing the existing translate output even though target_language changed" in output.err
+
+
+def test_corrupt_audiobook_chunking_settings_return_none_from_preparation_settings(
+    owner: Any, graph: Graph
+) -> None:
+    with graph.database.session() as session:
+        existing = artifact(
+            session,
+            "prepared-corrupt",
+            "prepared_text",
+            metadata={"preparation_settings": {"max_sentence_length": 200}},
+        )
+        session.add(existing)
+    with graph.unmodified():
+        result = owner._preparation_settings(
+            "voice",
+            {
+                "audiobook_chunking": "not-a-valid-mode",
+                "max_sentence_length": 0,
+                "_audiobook_tts_settings": {"service": "XTTS"},
+            },
+            existing,
+        )
+    assert result is None
+
+
+def test_preparation_settings_uses_supplied_audiobook_tts_settings_and_pops_flattened_keys(
+    owner: Any, graph: Graph
+) -> None:
+    with graph.database.session() as session:
+        record = session.get(SessionRecord, "voice")
+        assert record is not None
+        record.workflow_kind = "audiobook"
+        record.source_language = "en"
+        session.add(
+            SessionSetting(
+                session_id="voice",
+                section="tts",
+                value_json={"service": "XTTS", "casting_enabled": False},
+            )
+        )
+        existing = artifact(
+            session,
+            "prepared-tts-override",
+            "prepared_text",
+            metadata={"preparation_settings": {"max_sentence_length": 200}},
+        )
+        session.add(existing)
+    with graph.unmodified():
+        result = owner._preparation_settings(
+            "voice",
+            {
+                "audiobook_chunking": "model",
+                "remove_diacritics": True,
+                "_audiobook_tts_settings": {
+                    "service": "audio_cpp",
+                    "model": "qwen3_tts_1_7b_base_q8_0",
+                    "casting_enabled": True,
+                    "remove_diacritics": True,
+                },
+            },
+            existing,
+        )
+    assert result is not None
+    _stored, current = result
+    # Supplied _audiobook_tts_settings wins over DB tts (casting_enabled=True -> merge off,
+    # audio_cpp model budget=350 instead of XTTS default).
+    assert current["audiobook_dialogue_merge_allowed"] is False
+    assert current["audiobook_chunk_budget"]["target_chars"] == 350
+    # Keys from _audiobook_tts_settings are popped rather than flattened into preprocessor settings.
+    assert current["remove_diacritics"] is False
+
+
+def test_corrupt_recovered_chunk_budget_missing_target_chars_returns_none(
+    owner: Any, graph: Graph
+) -> None:
+    import hashlib
+
+    from pandrator.web.models import GenerationPlan, GenerationPlanRevision
+
+    recovered_settings = {
+        "audiobook_chunking": "manual",
+        "_audiobook_chunk_budget": {"provider_profile": "xtts"},
+        "_audiobook_tts_settings": {"service": "XTTS"},
+    }
+    digest = hashlib.sha256(
+        json.dumps(
+            recovered_settings,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    with graph.database.session() as session:
+        existing = artifact(
+            session,
+            "prepared-corrupt-budget",
+            "prepared_text",
+            metadata={},
+        )
+        existing.settings_hash = digest
+        session.add(existing)
+        plan = GenerationPlan(session_id="voice")
+        session.add(plan)
+        session.flush()
+        session.add(
+            GenerationPlanRevision(
+                plan_id=plan.id,
+                revision_number=1,
+                content_hash="corrupt-budget-rev",
+                settings_json={
+                    **recovered_settings,
+                    "_source_artifact_id": existing.id,
+                },
+            )
+        )
+    with graph.unmodified():
+        result = owner._preparation_settings(
+            "voice",
+            {
+                "audiobook_chunking": "manual",
+                "max_sentence_length": 200,
+                "_audiobook_tts_settings": {"service": "XTTS"},
+            },
+            existing,
+        )
+    assert result is None

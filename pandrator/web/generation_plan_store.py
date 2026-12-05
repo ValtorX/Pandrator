@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -426,9 +427,22 @@ def store_generation_plan(
 
 
 _HISTORY_CHUNK = 500
-# The keys a reviewed spoken form writes into a block's speech plan, as the
-# segment edit writes them.
-_SPOKEN_FORM_PLAN_KEYS = ("version", "status", "compiled_text", "reviewed")
+# Keys owned by pause overrides or speech markup rather than a reviewed spoken form.
+_SPOKEN_FORM_EXCLUDED_PLAN_KEYS = frozenset(
+    {"pause_kind", "silence_override_ms", "speech_xml"}
+)
+# Topology keys tied to a specific earlier block; preserved when matching an
+# unchanged block, stripped when inserting a fresh replacement block.
+_SPOKEN_FORM_INSERT_EXCLUDED_PLAN_KEYS = frozenset(
+    {
+        "parent_segment_id",
+        "parent_segment_ids",
+        "parent_revision_id",
+        "parent_revision_ids",
+        "parent_speech_plan_ids",
+        "removed_boundary_before",
+    }
+)
 _SPOKEN_FORM_FIELDS = (
     "optimization_status",
     "optimization_source_hash",
@@ -513,10 +527,19 @@ def _carried_edits(
     ):
         carried["optimized_text"] = block.optimized_text
         carried.update({field: getattr(block, field) for field in _SPOKEN_FORM_FIELDS})
+        excluded_plan_keys = _SPOKEN_FORM_EXCLUDED_PLAN_KEYS | {PAUSE_BEFORE_OVERRIDE_KEY}
         speech_plan.update(
-            {key: old_plan[key] for key in _SPOKEN_FORM_PLAN_KEYS if key in old_plan}
+            {
+                key: deepcopy(value)
+                for key, value in old_plan.items()
+                if key not in excluded_plan_keys
+            }
         )
-    inserted_plan = speech_plan
+    inserted_plan = {
+        key: value
+        for key, value in speech_plan.items()
+        if key not in _SPOKEN_FORM_INSERT_EXCLUDED_PLAN_KEYS
+    }
     # A pause a record supplied has no pause from before it; only the segment
     # edit's manual pause records one.
     if (
@@ -526,7 +549,11 @@ def _carried_edits(
     ):
         carried["silence_after_ms"] = block.silence_after_ms
         speech_plan["silence_override_ms"] = old_plan["silence_override_ms"]
-        inserted_plan = {**speech_plan, PAUSE_BEFORE_OVERRIDE_KEY: row["silence_after_ms"]}
+        inserted_plan = {
+            **inserted_plan,
+            "silence_override_ms": old_plan["silence_override_ms"],
+            PAUSE_BEFORE_OVERRIDE_KEY: row["silence_after_ms"],
+        }
         speech_plan[PAUSE_BEFORE_OVERRIDE_KEY] = old_plan[PAUSE_BEFORE_OVERRIDE_KEY]
     if not carried:
         return row, row

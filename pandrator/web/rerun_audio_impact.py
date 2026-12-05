@@ -87,7 +87,7 @@ def _unavailable(reason: str) -> dict[str, Any]:
 
 def _reason(error: Exception) -> str:
     """Why the count failed, in words for the dialog; no file paths."""
-    if isinstance(error, OSError):
+    if isinstance(error, (OSError, UnicodeError)):
         return "The cleaned text file could not be read."
     if isinstance(error, KeyError):
         # Its argument may be a raw artifact id.

@@ -62,6 +62,16 @@ def test_key_semantics_and_known_caveats_are_explained():
         in PARAMETER_DEFINITIONS["tts"]["kokoro_default_voices"]["caveat"].lower()
     )
     assert PARAMETER_DEFINITIONS["tts"]["speed"]["unit"] == "provider-defined"
+    assert (
+        PARAMETER_DEFINITIONS["text"]["audiobook_short_paragraph_words"]["label"]
+        == "Join short paragraphs (words)"
+    )
+    assert (
+        "opening dialogue dashes"
+        in PARAMETER_DEFINITIONS["text"]["audiobook_short_paragraph_words"][
+            "description"
+        ]
+    )
     assert "destructive" in PARAMETER_DEFINITIONS["text"]["remove_diacritics"]["caveat"]
     assert PARAMETER_DEFINITIONS["correction"]["timing_context_mode"]["choices"] == [
         "full",

@@ -536,14 +536,17 @@ class WorkflowPrerequisiteService:
             if recovered is None or not isinstance(budget, dict):
                 return None
             captured = recovered.get("_audiobook_tts_settings")
-            stored = narration_preparation_settings(
-                recovered,
-                captured if isinstance(captured, dict) else {},
-                budget,
-                source_language=source_language,
-                workflow_kind=workflow_kind,
-                policy_version=False,
-            )
+            try:
+                stored = narration_preparation_settings(
+                    recovered,
+                    captured if isinstance(captured, dict) else {},
+                    budget,
+                    source_language=source_language,
+                    workflow_kind=workflow_kind,
+                    policy_version=False,
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
         current_settings = dict(settings)
         captured_tts = current_settings.get("_audiobook_tts_settings")
         if not isinstance(captured_tts, dict):
@@ -556,15 +559,18 @@ class WorkflowPrerequisiteService:
         for key in captured_tts:
             current_settings.pop(key, None)
         current_settings["_audiobook_tts_settings"] = captured_tts
-        current = narration_preparation_settings(
-            current_settings,
-            captured_tts,
-            audiobook_chunk_budget(current_settings, captured_tts, source_language),
-            source_language=source_language,
-            workflow_kind=workflow_kind,
-            # A record made before the version was recorded is compared without it.
-            policy_version="segment_policy_version" in stored,
-        )
+        try:
+            current = narration_preparation_settings(
+                current_settings,
+                captured_tts,
+                audiobook_chunk_budget(current_settings, captured_tts, source_language),
+                source_language=source_language,
+                workflow_kind=workflow_kind,
+                # A record made before the version was recorded is compared without it.
+                policy_version="segment_policy_version" in stored,
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
         return stored, current
 
     def _recovered_preparation_run_settings(

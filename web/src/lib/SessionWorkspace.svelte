@@ -459,7 +459,13 @@
       };
     }
     // The dialog may have been closed, or opened again for another run.
-    if (!pendingRun || request !== audioCountRequest) return;
+    if (
+      disposed ||
+      !pendingRun ||
+      pendingRun.stage.key !== stage.key ||
+      request !== audioCountRequest
+    )
+      return;
     pendingRun = {
       ...pendingRun,
       impact: audioImpact
@@ -486,6 +492,7 @@
       try {
         const impact = await sessionApi.stageImpact(session.id, stage.key);
         const countingAudio = stage.key === 'prepare_text';
+        if (!countingAudio) ++audioCountRequest;
         pendingRun = { stage, impact, countingAudio };
         if (countingAudio) void countAudioImpact(stage);
       } catch (caught) {
@@ -997,6 +1004,7 @@
 
   onDestroy(() => {
     disposed = true;
+    ++audioCountRequest;
   });
 </script>
 
@@ -1367,6 +1375,7 @@
   {runPending}
   pendingMismatch={pendingSettingsMismatch}
   onclose={() => {
+    ++audioCountRequest;
     pendingRun = null;
     pendingSettingsMismatch = null;
   }}
@@ -1375,20 +1384,27 @@
     // losing audio; its run uses the saved settings the count resolved, not
     // the stage dialog's client copy.
     const counted = stage.key === 'prepare_text';
+    ++audioCountRequest;
     pendingRun = null;
     await run(stage, true, null, counted);
   }}
   onreuse={async (pending) => {
-    pendingSettingsMismatch = null;
-    await run(
-      pending.stage,
-      true,
-      pending.mismatches.map((item) => item.stage)
-    );
+    try {
+      await run(
+        pending.stage,
+        true,
+        pending.mismatches.map((item) => item.stage)
+      );
+    } finally {
+      pendingSettingsMismatch = null;
+    }
   }}
   onrefresh={async (pending) => {
-    pendingSettingsMismatch = null;
-    await run(pending.stage, true, []);
+    try {
+      await run(pending.stage, true, []);
+    } finally {
+      pendingSettingsMismatch = null;
+    }
   }}
 />
 

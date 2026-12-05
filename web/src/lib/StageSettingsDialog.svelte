@@ -1876,8 +1876,13 @@
     const stage = settingsStage;
     const key = settingsStage.key;
     if (key === 'prepare_text' && !narrationPackingValid) {
-      error =
-        'Enter a whole-sentence threshold between 1 and 8,192 characters.';
+      const thresholdValid =
+        Number.isInteger(draft.audiobookSentencePackingThreshold) &&
+        Number(draft.audiobookSentencePackingThreshold) >= 1 &&
+        Number(draft.audiobookSentencePackingThreshold) <= 8192;
+      error = thresholdValid
+        ? 'Enter a whole number from 0 to 10 for the short-paragraph join.'
+        : 'Enter a whole-sentence threshold between 1 and 8,192 characters.';
       return;
     }
     if (

@@ -232,4 +232,23 @@ for (const fail of [false, true]) {
   assert.equal(f.writes.length, 0);
   assert.match(f.env.error, /Reload/);
 }
-console.log('stage-settings-save: 6 ownership/snapshot/revision cases passed');
+{
+  const f = fixture('prepare_text');
+  f.env.audiobookSentencePackingThreshold = 250;
+  f.env.audiobookShortParagraphWords = 11;
+  f.env.narrationPackingValid = false;
+  await f.env.saveSettings();
+  assert.equal(f.writes.length, 0);
+  assert.match(f.env.error, /0 to 10/);
+  assert.doesNotMatch(f.env.error, /8,192/);
+}
+{
+  const f = fixture('prepare_text');
+  f.env.audiobookSentencePackingThreshold = 0;
+  f.env.audiobookShortParagraphWords = 2;
+  f.env.narrationPackingValid = false;
+  await f.env.saveSettings();
+  assert.equal(f.writes.length, 0);
+  assert.match(f.env.error, /1 and 8,192/);
+}
+console.log('stage-settings-save: 8 ownership/snapshot/revision cases passed');

@@ -68,7 +68,7 @@
         section="text"
         name="audiobook_short_paragraph_words"
         label="Join short paragraphs (words)"
-        description="A paragraph of at most this many words, such as a name on a line of its own, is read in one take with the paragraph after it, so it is not voiced alone. It never joins across a chapter or a scene break, or a paragraph with quotation marks. 0 turns it off."
+        description="A paragraph of at most this many words, such as a name on a line of its own, is read in one take with the paragraph after it, so it is not voiced alone. It never joins across a chapter or a scene break, or a paragraph with quotation marks or opening dialogue dashes. 0 turns it off."
       />
       <input
         class="input mt-2 w-full"
@@ -101,6 +101,7 @@
         : 'Allow clause-sized pieces to share a block.'}
     A sentence too long for one block still splits. Existing plans keep their boundaries.
     The threshold applies only in Automatic mode. A short paragraph joins the next
-    one only inside a chapter and when neither has quotation marks; 0 turns that off.
+    one only inside a chapter, never across a scene break, and never when either paragraph
+    has quotation marks or an opening dialogue dash; 0 turns that off.
   </p>
 </fieldset>

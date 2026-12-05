@@ -302,3 +302,294 @@ test('a counted re-run posts no settings, so it resolves the counted ones', asyn
   await expect.poll(() => bodies.length).toBe(1);
   expect(bodies).toEqual([{}]);
 });
+
+test('a stale Segment narration audio count does not leak into another stages confirmation', async ({
+  page
+}) => {
+  await login(page);
+  const id = await createSession(page);
+  const cleaned = {
+    ...prepared,
+    id: 'clean-1',
+    kind: 'text',
+    role: 'clean_text',
+    raw_role: 'clean_text',
+    path: '/fake/clean.txt',
+    relative_path: 'clean.txt',
+    mime_type: 'text/plain',
+    content_hash: 'hash-clean'
+  };
+  await page.route(`**/api/v1/sessions/${id}/workflow`, (route: Route) =>
+    route.fulfill({
+      json: {
+        session_id: id,
+        workflow_kind: 'audiobook',
+        workflow_preset: 'default',
+        revision: 1,
+        sources: [],
+        stages: [
+          {
+            number: 1,
+            key: 'clean_source',
+            title: 'Clean source',
+            explanation: 'Clean source explanation.',
+            status: 'completed',
+            executable: true,
+            included: true,
+            artifacts: [cleaned],
+            artifact: cleaned,
+            selected_artifact_id: cleaned.id,
+            selection_revision: 1,
+            job_id: null,
+            progress: null,
+            detail: null,
+            usage: null,
+            run_metrics: null
+          },
+          {
+            number: 2,
+            key: 'prepare_text',
+            title: 'Segment narration',
+            explanation: 'Segment narration explanation.',
+            status: 'completed',
+            executable: true,
+            included: true,
+            artifacts: [prepared],
+            artifact: prepared,
+            selected_artifact_id: prepared.id,
+            selection_revision: 1,
+            job_id: null,
+            progress: null,
+            detail: null,
+            usage: null,
+            run_metrics: null
+          }
+        ]
+      }
+    })
+  );
+  const heldAudioCount = held();
+  await page.route(
+    `**/api/v1/sessions/${id}/stages/prepare_text/impact*`,
+    async (route: Route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('audio') !== '1')
+        return route.fulfill({ json: plainImpact });
+      await heldAudioCount.released;
+      return route.fulfill({
+        json: {
+          ...plainImpact,
+          audio_impact: {
+            available: true,
+            blocks: 100,
+            blocks_with_audio: 90,
+            blocks_losing_audio: 5,
+            blocks_recut: 5
+          }
+        }
+      });
+    }
+  );
+  await page.route(
+    `**/api/v1/sessions/${id}/stages/clean_source/impact*`,
+    (route: Route) =>
+      route.fulfill({
+        json: { ...plainImpact, stage_key: 'clean_source' }
+      })
+  );
+
+  const staleAudioDone = page.waitForResponse(
+    (response) =>
+      response
+        .url()
+        .includes(`/api/v1/sessions/${id}/stages/prepare_text/impact`) &&
+      new URL(response.url()).searchParams.get('audio') === '1'
+  );
+  const prepareRunAgain = await gotoSegmentNarration(page, id);
+  await prepareRunAgain.click();
+  const prepareDialog = page.getByRole('dialog', {
+    name: 'Run segment narration again?'
+  });
+  await expect(prepareDialog).toBeVisible();
+  await expect(prepareDialog.getByTestId('rerun-audio-impact')).toHaveText(
+    'Counting the blocks that would lose their audio…'
+  );
+  // Cancel Segment narration dialog while ?audio=1 is still in flight.
+  await prepareDialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(prepareDialog).toBeHidden();
+
+  // Open Clean source Run again, then release the held prepare_text ?audio=1 response.
+  const cleanCard = page.locator('article').filter({
+    has: page.getByRole('heading', { name: 'Clean source', exact: true })
+  });
+  const cleanToggle = cleanCard.getByTestId('stage-disclosure-toggle');
+  await cleanToggle.click();
+  await expect(cleanToggle).toHaveAttribute('aria-expanded', 'true');
+  await cleanCard
+    .getByRole('button', { name: 'Run again', exact: true })
+    .click();
+  const cleanDialog = page.getByRole('dialog', {
+    name: 'Run clean source again?'
+  });
+  await expect(cleanDialog).toBeVisible();
+
+  heldAudioCount.release();
+  await staleAudioDone;
+  await expect(cleanDialog.getByTestId('rerun-audio-impact')).toHaveCount(0);
+});
+
+test('an HTTP 500 audio impact response leaves counting state and still allows running', async ({
+  page
+}) => {
+  const id = await openSession(page);
+  await page.route(
+    `**/api/v1/sessions/${id}/stages/prepare_text/impact*`,
+    (route: Route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('audio') !== '1')
+        return route.fulfill({ json: plainImpact });
+      return route.fulfill({
+        status: 500,
+        json: {
+          error: {
+            code: 'internal_error',
+            message: 'Segmentation worker crashed.'
+          }
+        }
+      });
+    }
+  );
+  const runAgain = await gotoSegmentNarration(page, id);
+  await runAgain.click();
+  const dialog = page.getByRole('dialog', {
+    name: 'Run segment narration again?'
+  });
+  await expect(dialog).toBeVisible();
+  const line = dialog.getByTestId('rerun-audio-impact');
+  await expect(line).toContainText(
+    'The blocks that would lose their audio could not be counted'
+  );
+  await expect(line).toContainText('You can still run it.');
+  await expect(
+    dialog.getByRole('button', { name: 'Run and switch when ready' })
+  ).toBeEnabled();
+});
+
+test('settings mismatch dialog shows Segment narration labels and disables actions while run is pending', async ({
+  page
+}) => {
+  await login(page);
+  const id = await createSession(page);
+  await page.route(`**/api/v1/sessions/${id}/workflow`, (route: Route) =>
+    route.fulfill({
+      json: {
+        session_id: id,
+        workflow_kind: 'audiobook',
+        workflow_preset: 'default',
+        revision: 1,
+        sources: [],
+        stages: [
+          {
+            number: 2,
+            key: 'prepare_text',
+            title: 'Segment narration',
+            explanation: 'Segment narration explanation.',
+            status: 'completed',
+            executable: true,
+            included: true,
+            artifacts: [prepared],
+            artifact: prepared,
+            selected_artifact_id: prepared.id,
+            selection_revision: 1,
+            job_id: null,
+            progress: null,
+            detail: null,
+            usage: null,
+            run_metrics: null
+          },
+          {
+            number: 4,
+            key: 'generate_audio',
+            title: 'Generate audio',
+            explanation: 'Generate audio explanation.',
+            status: 'failed',
+            executable: true,
+            included: true,
+            artifacts: [],
+            artifact: null,
+            selected_artifact_id: null,
+            selection_revision: 0,
+            job_id: null,
+            progress: null,
+            detail: null,
+            usage: null,
+            run_metrics: null
+          }
+        ]
+      }
+    })
+  );
+  await page.route(
+    `**/api/v1/sessions/${id}/stages/generate_audio/settings-mismatches`,
+    (route: Route) =>
+      route.fulfill({
+        json: {
+          mismatches: [
+            {
+              stage: 'prepare_text',
+              reasons: ['settings_changed'],
+              changed_fields: ['audiobook_short_paragraph_words'],
+              stored: { audiobook_short_paragraph_words: null },
+              current: { audiobook_short_paragraph_words: 2 }
+            }
+          ]
+        }
+      })
+  );
+  const runReply = held();
+  const runPosts: unknown[] = [];
+  await page.route(
+    `**/api/v1/sessions/${id}/stages/generate_audio/run`,
+    async (route: Route) => {
+      runPosts.push(route.request().postDataJSON());
+      await runReply.released;
+      return route.fulfill({
+        status: 202,
+        json: { id: 'job-mismatch-1', status: 'queued' }
+      });
+    }
+  );
+
+  await page.goto(`/sessions/${id}`);
+  await expect(page.getByTestId('session-workflow-root')).toHaveAttribute(
+    'data-initialized',
+    'true',
+    { timeout: 60_000 }
+  );
+  await page.getByRole('button', { name: 'Automatic workflow' }).click();
+  const genCard = page.locator('article').filter({
+    has: page.getByRole('heading', { name: 'Generate audio', exact: true })
+  });
+  await genCard.getByRole('button', { name: 'Retry' }).click();
+
+  const dialog = page.getByRole('dialog', {
+    name: 'Generate with the selected text?'
+  });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Segment narration');
+  await expect(dialog).toContainText('Join short paragraphs (words): 0 → 2');
+
+  const refreshBtn = dialog.getByRole('button', { name: 'Refresh text first' });
+  const reuseBtn = dialog.getByRole('button', {
+    name: 'Generate with selected text'
+  });
+  await refreshBtn.click();
+  await expect.poll(() => runPosts.length).toBe(1);
+  await expect(refreshBtn).toBeDisabled();
+  await expect(reuseBtn).toBeDisabled();
+  await reuseBtn.click({ force: true });
+
+  runReply.release();
+  await expect(dialog).toBeHidden();
+  expect(runPosts).toHaveLength(1);
+});

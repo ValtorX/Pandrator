@@ -365,18 +365,21 @@ def test_the_stage_runs_again_once_its_job_is_cancelled(protected_case):
     assert len(_session_jobs(case)) == 2
 
 
-def test_a_continuation_is_refused_only_for_its_own_target_stage(protected_case):
+def test_a_continuation_refuses_overlapping_targets_and_aliases(protected_case):
     case = protected_case
     from pandrator.web.workflow_resolution_types import ResolvedWorkflowStage
     from pandrator.web.workflows import StageAlreadyRunning
 
-    def continuation(target):
+    def continuation(target, *, workflow_kind="dubbing"):
+        payload = {"session_id": case.sid, "settings": {}}
+        if target is not None:
+            payload["target_stage"] = target
         return ResolvedWorkflowStage(
             job_kind="workflow.continue",
-            payload={"session_id": case.sid, "target_stage": target, "settings": {}},
+            payload=payload,
             resource_keys=(f"session:{case.sid}",),
             session_revision=0,
-            workflow_kind="subtitles",
+            workflow_kind=workflow_kind,
             source_artifact_id=None,
             source_content_hash=None,
             outcome_revision=0,
@@ -384,15 +387,158 @@ def test_a_continuation_is_refused_only_for_its_own_target_stage(protected_case)
 
     workflows = case.services.workflows
 
-    def run(stage, target):
-        with patch.object(workflows, "resolve_stage", return_value=continuation(target)):
+    def run(stage, target, *, workflow_kind="dubbing"):
+        with patch.object(
+            workflows,
+            "resolve_stage",
+            return_value=continuation(target, workflow_kind=workflow_kind),
+        ):
             return workflows.run_stage_for_user(case.context, case.sid, stage)
 
+    # In dubbing, generate_audio continuation covers translate too (bidirectional overlap).
     first = run("generate_audio", "generate_audio")
     with pytest.raises(StageAlreadyRunning) as refused:
         run("generate_audio", "generate_audio")
     assert refused.value.job_id == first.id
     assert str(refused.value).startswith("Generate audio is already queued or running.")
-    other = run("translate", "translate")
-    assert other.id != first.id
-    assert len(_session_jobs(case)) == 2
+    with pytest.raises(StageAlreadyRunning) as refused_overlap:
+        run("translate", "translate")
+    assert refused_overlap.value.job_id == first.id
+
+    with case.database.immediate_session() as db:
+        db.get(m.Job, first.id).status = "canceled"
+
+    # Retired alias "optimize_document" normalizes to "optimize_tts", and omitted
+    # target_stage defaults to "generate_audio".
+    alias_job = run("optimize_tts", "optimize_document", workflow_kind="audiobook")
+    with pytest.raises(StageAlreadyRunning) as refused_default:
+        run("generate_audio", None, workflow_kind="audiobook")
+    assert refused_default.value.job_id == alias_job.id
+
+    with case.database.immediate_session() as db:
+        db.get(m.Job, alias_job.id).status = "canceled"
+
+    # A workflow.continue targeting "export" still respects active guarded prerequisites
+    # (prepare_text), while direct export.create remains unguarded.
+    direct_prep = ResolvedWorkflowStage(
+        job_kind="text.prepare",
+        payload={"session_id": case.sid, "settings": {}},
+        resource_keys=(f"session:{case.sid}",),
+        session_revision=0,
+        workflow_kind="audiobook",
+        source_artifact_id=None,
+        source_content_hash=None,
+        outcome_revision=0,
+    )
+    direct_export = ResolvedWorkflowStage(
+        job_kind="export.create",
+        payload={"session_id": case.sid, "settings": {}},
+        resource_keys=(f"session:{case.sid}",),
+        session_revision=0,
+        workflow_kind="audiobook",
+        source_artifact_id=None,
+        source_content_hash=None,
+        outcome_revision=0,
+    )
+    with patch.object(workflows, "resolve_stage", return_value=direct_prep):
+        prep_job = workflows.run_stage_for_user(case.context, case.sid, "prepare_text")
+    with pytest.raises(StageAlreadyRunning) as refused_export_cont:
+        run("export", "export", workflow_kind="audiobook")
+    assert refused_export_cont.value.job_id == prep_job.id
+    with patch.object(workflows, "resolve_stage", return_value=direct_export):
+        export_job = workflows.run_stage_for_user(case.context, case.sid, "export")
+    assert export_job.id != prep_job.id
+
+
+def test_continuation_and_direct_stage_guard_overlap_bidirectionally(protected_case):
+    case = protected_case
+    from pandrator.web.workflow_resolution_types import ResolvedWorkflowStage
+    from pandrator.web.workflows import StageAlreadyRunning
+
+    workflows = case.services.workflows
+
+    def resolved(stage_key: str, job_kind: str, payload: dict):
+        return ResolvedWorkflowStage(
+            job_kind=job_kind,
+            payload={"session_id": case.sid, **payload},
+            resource_keys=(f"session:{case.sid}",),
+            session_revision=0,
+            workflow_kind="audiobook",
+            source_artifact_id=None,
+            source_content_hash=None,
+            outcome_revision=0,
+        )
+
+    def run_as(stage_key: str, job_kind: str, payload: dict):
+        with patch.object(
+            workflows, "resolve_stage", return_value=resolved(stage_key, job_kind, payload)
+        ):
+            return workflows.run_stage_for_user(case.context, case.sid, stage_key)
+
+    # Direction 1: active workflow.continue(generate_audio) blocks direct prepare_text,
+    # while unguarded export is still allowed.
+    cont_job = run_as(
+        "generate_audio", "workflow.continue", {"target_stage": "generate_audio", "settings": {}}
+    )
+    with pytest.raises(StageAlreadyRunning) as refused_direct:
+        run_as("prepare_text", "text.prepare", {"settings": {}})
+    assert refused_direct.value.job_id == cont_job.id
+    assert "Segment narration is already queued or running." in str(refused_direct.value)
+    assert "Wait for it to finish, or cancel it" in str(refused_direct.value)
+
+    export_job = run_as("export", "export.create", {"settings": {}})
+    assert export_job.id != cont_job.id
+
+    with case.database.immediate_session() as db:
+        db.get(m.Job, cont_job.id).status = "canceled"
+        db.get(m.Job, export_job.id).status = "canceled"
+
+    # Direction 2: active direct prepare_text (text.prepare) blocks generate_audio continuation,
+    # while non-overlapping clean_source and unguarded export are still allowed.
+    prep_job = run_as("prepare_text", "text.prepare", {"settings": {}})
+    with pytest.raises(StageAlreadyRunning) as refused_cont:
+        run_as(
+            "generate_audio",
+            "workflow.continue",
+            {"target_stage": "generate_audio", "settings": {}},
+        )
+    assert refused_cont.value.job_id == prep_job.id
+    assert "Generate audio is already queued or running." in str(refused_cont.value)
+    assert "Wait for it to finish, or cancel it" in str(refused_cont.value)
+
+    clean_job = run_as("clean_source", "source.clean", {"settings": {}})
+    assert clean_job.id != prep_job.id
+
+
+def test_read_only_viewer_is_forbidden_from_audio_impact_count_but_keeps_plain_impact(
+    protected_case,
+):
+    case = protected_case
+    headers = _headers(case.principal)
+    # Authorized workspace member with RUN is allowed on ?audio=1.
+    allowed = case.client.get(
+        f"/api/v1/sessions/{case.sid}/stages/translate/impact?audio=1", headers=headers
+    )
+    assert allowed.status_code == 200, allowed.get_json()
+
+    _remove(case)
+    with case.database.immediate_session() as db:
+        db.add(
+            ProjectMembership(
+                project_id=case.source.project_id,
+                user_id=case.principal.user_id,
+                role="viewer",
+            )
+        )
+    plain = case.client.get(
+        f"/api/v1/sessions/{case.sid}/stages/translate/impact", headers=headers
+    )
+    assert plain.status_code == 200, plain.get_json()
+    audio_off = case.client.get(
+        f"/api/v1/sessions/{case.sid}/stages/translate/impact?audio=0", headers=headers
+    )
+    assert audio_off.status_code == 200, audio_off.get_json()
+    audio = case.client.get(
+        f"/api/v1/sessions/{case.sid}/stages/translate/impact?audio=1", headers=headers
+    )
+    assert audio.status_code == 403, audio.get_json()

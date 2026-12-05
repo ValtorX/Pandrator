@@ -690,7 +690,7 @@ def narration_preprocess_options(
             )
         }
     )
-    if short_words > 0:
+    if options["enable_sentence_appending"] and short_words > 0:
         options["audiobook_short_paragraph_words"] = short_words
     return options
 

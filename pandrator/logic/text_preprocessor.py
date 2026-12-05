@@ -1514,25 +1514,31 @@ def _append_audiobook_sentences(
             continue
 
         packed = pack(group)
+        single_row_group = len(packed) == 1
         if carry is not None:
             first = packed[0]
-            joined = _join_narration_fragments(
-                (carry["original_sentence"], first["original_sentence"])
-            )
-            if first.get("split_part") is None and _audiobook_candidate_fits(
-                joined,
-                max_sentence_length,
-                max_segment_words,
-                max_segment_tokenizer_bytes,
-            ):
-                packed[0] = {**first, "original_sentence": joined}
+            if group[0].get("split_part") is not None:
+                packed = [carry, *packed]
             else:
-                # The short row goes first in the next paragraph's packing; it
-                # stays alone only when nothing fits next to it.
-                packed = pack([carry, *group])
+                joined = _join_narration_fragments(
+                    (carry["original_sentence"], first["original_sentence"])
+                )
+                if first.get("split_part") is None and _audiobook_candidate_fits(
+                    joined,
+                    max_sentence_length,
+                    max_segment_words,
+                    max_segment_tokenizer_bytes,
+                ):
+                    packed[0] = {**first, "original_sentence": joined}
+                else:
+                    # The short row goes first in the next paragraph's packing; it
+                    # stays alone only when nothing fits next to it.
+                    packed = pack([carry, *group])
             carry = None
-        if group[-1].get(_JOIN_NEXT_PARAGRAPH_KEY) and len(packed) == 1:
+        if group[-1].get(_JOIN_NEXT_PARAGRAPH_KEY) and single_row_group:
             carry = packed.pop()
+            if packed:
+                result.extend(packed)
             previous_group_type = "paragraph"
             continue
 

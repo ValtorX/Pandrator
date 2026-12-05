@@ -90,6 +90,19 @@ test('packing choices persist through stage and speech-plan settings', async ({
     name: /^Join short paragraphs/
   });
   await expect(shortParagraphs).toHaveValue('0');
+  const inlineHelpId = await shortParagraphs.getAttribute('aria-describedby');
+  expect(inlineHelpId).toBeTruthy();
+  const inlineHelp = page.locator(`#${inlineHelpId}`);
+  await expect(inlineHelp).toContainText(/scene break/i);
+  await expect(inlineHelp).toContainText(/opening dialogue dash/i);
+  const tooltipTrigger = packing.getByRole('button', {
+    name: 'About Join short paragraphs (words)'
+  });
+  const tooltipId = await tooltipTrigger.getAttribute('aria-describedby');
+  expect(tooltipId).toBeTruthy();
+  const tooltip = page.locator(`#${tooltipId}`);
+  await expect(tooltip).toContainText(/scene break/i);
+  await expect(tooltip).toContainText(/opening dialogue dashes/i);
   await shortParagraphs.fill('2');
   await threshold.fill('450');
   await packing

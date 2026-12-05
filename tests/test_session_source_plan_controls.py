@@ -1552,3 +1552,101 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         segments = self.services.generation.list_segments(book["sid"])["items"]
         self.assertEqual([item["id"] for item in segments], book["block_ids"])
         self.assertTrue(all(item["audio_reuse_reason"] == "reusable" for item in segments))
+
+    def test_change_preview_and_start_new_session_extract_outside_db_sessions_and_write_lock(self):
+        from contextlib import contextmanager
+
+        from pandrator.logic import file_handler
+
+        chapters = [("Chapter One", ["The lantern burned beside the window."])]
+        original = self._build_epub_bytes(chapters, shift_days=0)
+        repacked = self._build_epub_bytes(chapters, shift_days=8)
+        book = self._create_voiced_audiobook(original, "lock-orig.epub")
+        replacement = self.upload(repacked, "lock-repacked.epub")
+
+        in_session = {"read": False, "snapshot": False, "write": False}
+        observed_during_extract: list[tuple[bool, bool, bool]] = []
+        real_session = self.services.database.session
+        real_snapshot = self.services.database.snapshot_session
+        real_immediate = self.services.database.immediate_session
+        real_extract = file_handler.extract_text_from_epub
+
+        @contextmanager
+        def tracked_session():
+            prev = in_session["read"]
+            in_session["read"] = True
+            try:
+                with real_session() as db:
+                    yield db
+            finally:
+                in_session["read"] = prev
+
+        @contextmanager
+        def tracked_snapshot():
+            prev = in_session["snapshot"]
+            in_session["snapshot"] = True
+            try:
+                with real_snapshot() as db:
+                    yield db
+            finally:
+                in_session["snapshot"] = prev
+
+        @contextmanager
+        def tracked_immediate():
+            prev = in_session["write"]
+            in_session["write"] = True
+            try:
+                with real_immediate() as db:
+                    yield db
+            finally:
+                in_session["write"] = prev
+
+        def tracked_extract(*args, **kwargs):
+            observed_during_extract.append(
+                (in_session["read"], in_session["snapshot"], in_session["write"])
+            )
+            return real_extract(*args, **kwargs)
+
+        with (
+            patch.object(self.services.database, "session", side_effect=tracked_session),
+            patch.object(
+                self.services.database,
+                "snapshot_session",
+                side_effect=tracked_snapshot,
+            ),
+            patch.object(
+                self.services.database,
+                "immediate_session",
+                side_effect=tracked_immediate,
+            ),
+            patch.object(
+                file_handler,
+                "extract_text_from_epub",
+                side_effect=tracked_extract,
+            ) as spy,
+        ):
+            preview = self._preview(book["base"], replacement["source_asset_id"])
+            self.assertTrue(preview["text_unchanged"])
+            self.assertEqual(spy.call_count, 2)
+            self.assertEqual(
+                observed_during_extract, [(False, False, False), (False, False, False)]
+            )
+
+            spy.reset_mock()
+            observed_during_extract.clear()
+            started = self.client.post(
+                book["base"] + "/sources/start-new-session",
+                json={
+                    "role": "primary",
+                    "new_source_asset_id": replacement["source_asset_id"],
+                    "expected_revision": preview["session_revision"],
+                    "impact_token": preview["impact_token"],
+                },
+                headers={**self.headers, "Idempotency-Key": uuid.uuid4().hex},
+            )
+            self.assertEqual(started.status_code, 200, started.get_json())
+            self.assertTrue(started.get_json().get("session_id"))
+            self.assertEqual(spy.call_count, 2)
+            self.assertEqual(
+                observed_during_extract, [(False, False, False), (False, False, False)]
+            )

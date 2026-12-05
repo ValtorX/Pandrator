@@ -528,6 +528,19 @@ class DialogueFlowPreprocessorTests(unittest.TestCase):
             )
         self.assertTrue(all("dialogue_flow" not in row for row in ordinary))
 
+    def test_ascii_single_quoted_dialogue_detected_across_languages_while_ignoring_apostrophes(self):
+        from pandrator.logic.dialogue_flow import has_dialogue_punctuation
+
+        for language in ("en", "auto", "pl", "fr", "unknown"):
+            with self.subTest(language=language):
+                self.assertTrue(has_dialogue_punctuation("'Wait,' he said.", language))
+                self.assertFalse(has_dialogue_punctuation("It's fine.", language))
+        # classify_dialogue_paragraphs itself stays language-scoped.
+        self.assertEqual(
+            classify_dialogue_paragraphs(["'Wait,' he said.", "'Now?' she asked."], "pl"),
+            [None, None],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

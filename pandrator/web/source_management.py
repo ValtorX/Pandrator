@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -387,12 +388,122 @@ def _extract_comparable_text(
     return normalized if normalized.strip() else None
 
 
+@dataclass(frozen=True, slots=True)
+class _ComparableSourcePair:
+    current_path: Path
+    current_kind: str
+    current_name: str
+    current_ext: str
+    current_content_hash: str
+    replacement_path: Path
+    replacement_kind: str
+    replacement_name: str
+    replacement_ext: str
+    replacement_content_hash: str
+    cleaning_settings: dict[str, Any]
+    cache_key: tuple[str, ...]
+
+
+def _resolve_comparable_source_pair(
+    session,
+    paths,
+    current_primary,
+    replacement_asset: m.SourceAsset,
+    cleaning_settings: dict[str, Any],
+) -> _ComparableSourcePair | None:
+    if (
+        paths is None
+        or current_primary.artifact is None
+        or current_primary.artifact.state == "deleted"
+        or current_primary.profile != "document"
+        or replacement_asset.state != "current"
+        or not replacement_asset.artifact_id
+    ):
+        return None
+    replacement_profile = classify_source(
+        name=replacement_asset.display_name,
+        kind=replacement_asset.kind,
+        mime_type=replacement_asset.mime_type or "",
+    )
+    if replacement_profile != "document":
+        return None
+    replacement_artifact = session.get(m.Artifact, replacement_asset.artifact_id)
+    if replacement_artifact is None or replacement_artifact.state == "deleted":
+        return None
+    try:
+        current_path = paths.managed_path(current_primary.artifact.relative_path)
+        replacement_path = paths.managed_path(replacement_artifact.relative_path)
+    except (OSError, ValueError):
+        return None
+    if not current_path.is_file() or not replacement_path.is_file():
+        return None
+    current_ext = _comparable_extension(
+        kind=current_primary.kind, name=current_primary.name, path=current_path
+    )
+    replacement_ext = _comparable_extension(
+        kind=replacement_asset.kind,
+        name=replacement_asset.display_name,
+        path=replacement_path,
+    )
+    current_content_hash = str(current_primary.artifact.content_hash or "")
+    replacement_content_hash = str(replacement_artifact.content_hash or "")
+    cache_key = _text_match_cache_key(
+        current_primary.artifact.id,
+        current_content_hash,
+        replacement_artifact.id,
+        replacement_content_hash,
+        current_ext,
+        replacement_ext,
+        cleaning_settings,
+    )
+    return _ComparableSourcePair(
+        current_path=current_path,
+        current_kind=current_primary.kind,
+        current_name=current_primary.name,
+        current_ext=current_ext,
+        current_content_hash=current_content_hash,
+        replacement_path=replacement_path,
+        replacement_kind=replacement_asset.kind,
+        replacement_name=replacement_asset.display_name,
+        replacement_ext=replacement_ext,
+        replacement_content_hash=replacement_content_hash,
+        cleaning_settings=cleaning_settings,
+        cache_key=cache_key,
+    )
+
+
+def _compare_comparable_source_pair(pair: _ComparableSourcePair) -> bool:
+    if (
+        pair.current_content_hash
+        and pair.current_content_hash == pair.replacement_content_hash
+    ):
+        return True
+    if not pair.current_ext or pair.current_ext != pair.replacement_ext:
+        return False
+    current_text = _extract_comparable_text(
+        pair.current_path,
+        kind=pair.current_kind,
+        name=pair.current_name,
+        settings=pair.cleaning_settings,
+    )
+    if current_text is None:
+        return False
+    replacement_text = _extract_comparable_text(
+        pair.replacement_path,
+        kind=pair.replacement_kind,
+        name=pair.replacement_name,
+        settings=pair.cleaning_settings,
+    )
+    return replacement_text is not None and current_text == replacement_text
+
+
 def precompute_source_change_text_match(
     services,
     session_id: str,
     *,
     role: str,
     new_source_asset_id: str | None,
+    require_session_creation: bool = False,
 ) -> tuple[tuple[str, ...], bool] | None:
     """Compute primary-document extracted-text equality outside a write transaction."""
     if role != "primary" or not new_source_asset_id:
@@ -402,82 +513,24 @@ def precompute_source_change_text_match(
             require_source_change_access(
                 session, session_id, source_asset_id=new_source_asset_id
             )
+            if require_session_creation:
+                require_source_session_creation_access(session, session_id)
             asset = session.get(m.SourceAsset, new_source_asset_id)
             if asset is None or asset.state != "current" or not asset.artifact_id:
                 return None
             validate_source_attachment(session, session_id, asset)
             current_primary = resolve_primary_source(session, session_id)
-            if (
-                current_primary.artifact is None
-                or current_primary.artifact.state == "deleted"
-                or current_primary.profile != "document"
-            ):
-                return None
-            replacement_profile = classify_source(
-                name=asset.display_name,
-                kind=asset.kind,
-                mime_type=asset.mime_type or "",
-            )
-            if replacement_profile != "document":
-                return None
-            replacement_artifact = session.get(m.Artifact, asset.artifact_id)
-            if replacement_artifact is None or replacement_artifact.state == "deleted":
-                return None
-            current_path = services.paths.managed_path(
-                current_primary.artifact.relative_path
-            )
-            replacement_path = services.paths.managed_path(
-                replacement_artifact.relative_path
-            )
-            current_artifact_id = current_primary.artifact.id
-            current_content_hash = str(current_primary.artifact.content_hash or "")
-            current_kind = current_primary.kind
-            current_name = current_primary.name
-            replacement_artifact_id = replacement_artifact.id
-            replacement_content_hash = str(replacement_artifact.content_hash or "")
-            replacement_kind = asset.kind
-            replacement_name = asset.display_name
             cleaning_settings, _ = _effective_source_cleaning_settings(
                 session, session_id
             )
+            pair = _resolve_comparable_source_pair(
+                session, services.paths, current_primary, asset, cleaning_settings
+            )
     except (AccessDenied, KeyError, OSError, ValueError):
         return None
-    if not current_path.is_file() or not replacement_path.is_file():
+    if pair is None:
         return None
-    current_ext = _comparable_extension(
-        kind=current_kind, name=current_name, path=current_path
-    )
-    replacement_ext = _comparable_extension(
-        kind=replacement_kind, name=replacement_name, path=replacement_path
-    )
-    key = _text_match_cache_key(
-        current_artifact_id,
-        current_content_hash,
-        replacement_artifact_id,
-        replacement_content_hash,
-        current_ext,
-        replacement_ext,
-        cleaning_settings,
-    )
-    if current_content_hash and current_content_hash == replacement_content_hash:
-        return (key, True)
-    if not current_ext or current_ext != replacement_ext:
-        return (key, False)
-    current_text = _extract_comparable_text(
-        current_path,
-        kind=current_kind,
-        name=current_name,
-        settings=cleaning_settings,
-    )
-    if current_text is None:
-        return (key, False)
-    replacement_text = _extract_comparable_text(
-        replacement_path,
-        kind=replacement_kind,
-        name=replacement_name,
-        settings=cleaning_settings,
-    )
-    return (key, replacement_text is not None and current_text == replacement_text)
+    return (pair.cache_key, _compare_comparable_source_pair(pair))
 
 
 def _same_extracted_text(
@@ -489,75 +542,14 @@ def _same_extracted_text(
     *,
     precomputed_text_match: tuple[tuple[str, ...], bool] | None = None,
 ) -> bool:
-    if (
-        paths is None
-        or current_primary.artifact is None
-        or current_primary.artifact.state == "deleted"
-        or current_primary.profile != "document"
-        or replacement_asset.state != "current"
-        or not replacement_asset.artifact_id
-    ):
-        return False
-    replacement_profile = classify_source(
-        name=replacement_asset.display_name,
-        kind=replacement_asset.kind,
-        mime_type=replacement_asset.mime_type or "",
+    pair = _resolve_comparable_source_pair(
+        session, paths, current_primary, replacement_asset, cleaning_settings
     )
-    if replacement_profile != "document":
+    if pair is None:
         return False
-    replacement_artifact = session.get(m.Artifact, replacement_asset.artifact_id)
-    if replacement_artifact is None or replacement_artifact.state == "deleted":
-        return False
-    try:
-        current_path = paths.managed_path(current_primary.artifact.relative_path)
-        replacement_path = paths.managed_path(replacement_artifact.relative_path)
-    except (OSError, ValueError):
-        return False
-    if not current_path.is_file() or not replacement_path.is_file():
-        return False
-    current_ext = _comparable_extension(
-        kind=current_primary.kind, name=current_primary.name, path=current_path
-    )
-    replacement_ext = _comparable_extension(
-        kind=replacement_asset.kind,
-        name=replacement_asset.display_name,
-        path=replacement_path,
-    )
-    cache_key = _text_match_cache_key(
-        current_primary.artifact.id,
-        str(current_primary.artifact.content_hash or ""),
-        replacement_artifact.id,
-        str(replacement_artifact.content_hash or ""),
-        current_ext,
-        replacement_ext,
-        cleaning_settings,
-    )
-    if precomputed_text_match is not None and precomputed_text_match[0] == cache_key:
+    if precomputed_text_match is not None and precomputed_text_match[0] == pair.cache_key:
         return precomputed_text_match[1]
-    if (
-        current_primary.artifact.content_hash
-        and current_primary.artifact.content_hash == replacement_artifact.content_hash
-    ):
-        return True
-    if not current_ext or current_ext != replacement_ext:
-        return False
-    current_text = _extract_comparable_text(
-        current_path,
-        kind=current_primary.kind,
-        name=current_primary.name,
-        settings=cleaning_settings,
-    )
-    if current_text is None:
-        return False
-    replacement_text = _extract_comparable_text(
-        replacement_path,
-        kind=replacement_asset.kind,
-        name=replacement_asset.display_name,
-        settings=cleaning_settings,
-    )
-    if replacement_text is None:
-        return False
-    return current_text == replacement_text
+    return _compare_comparable_source_pair(pair)
 
 
 _LINEAGE_CHAIN_LIMIT = 50
@@ -798,9 +790,15 @@ def _impact(
     new_source_asset_id: str | None,
     *,
     paths=None,
+    _precomputed_text_match: tuple[tuple[str, ...], bool] | None = None,
 ) -> dict[str, Any]:
     result, _base_token = _impact_with_base(
-        session, session_id, role, new_source_asset_id, paths=paths
+        session,
+        session_id,
+        role,
+        new_source_asset_id,
+        paths=paths,
+        precomputed_text_match=_precomputed_text_match,
     )
     return result
 
@@ -812,13 +810,21 @@ def preview_source_change(
     new_source_asset_id: str | None,
     *,
     paths=None,
+    _precomputed_text_match: tuple[tuple[str, ...], bool] | None = None,
 ) -> dict[str, Any]:
     require_source_change_access(session, session_id, source_asset_id=new_source_asset_id)
     if role not in {"primary", "media"}:
         raise ValueError(
             "Source changes support the primary source or associated media."
         )
-    return _impact(session, session_id, role, new_source_asset_id, paths=paths)
+    return _impact(
+        session,
+        session_id,
+        role,
+        new_source_asset_id,
+        paths=paths,
+        _precomputed_text_match=_precomputed_text_match,
+    )
 
 
 def _validate_source(services, session, source_asset_id: str | None, role: str):
@@ -1094,6 +1100,7 @@ def start_new_source_session_in_session(
     new_source_asset_id: str | None,
     expected_revision: int,
     impact_token: str,
+    _precomputed_text_match: tuple[tuple[str, ...], bool] | None = None,
 ) -> dict[str, Any]:
     """Start a clean session with the same configuration; never alter old work."""
     require_source_change_access(session, session_id, source_asset_id=new_source_asset_id)
@@ -1109,6 +1116,7 @@ def start_new_source_session_in_session(
         role,
         new_source_asset_id,
         paths=services.paths,
+        precomputed_text_match=_precomputed_text_match,
     )
     if (
         original is None

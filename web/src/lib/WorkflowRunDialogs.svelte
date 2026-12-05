@@ -40,30 +40,61 @@
     onrefresh: (pending: PendingMismatch) => void | Promise<void>;
   } = $props();
 
-  const mismatchFieldLabel = (field: string) =>
-    ({
-      backend: 'backend',
-      target_language: 'target language',
-      model: 'model',
-      reasoning_effort: 'reasoning level',
-      instructions: 'guidance',
-      correction_style: 'correction style',
-      char_limit: 'characters per batch',
-      max_segments_per_batch: 'segments per batch',
-      llm_concurrent_calls: 'parallel requests',
-      web_research: 'web research',
-      glossary: 'glossary'
-    })[field] ?? field.replaceAll('_', ' ');
+  function mismatchFieldLabel(field: string) {
+    return (
+      {
+        backend: 'backend',
+        target_language: 'target language',
+        model: 'model',
+        reasoning_effort: 'reasoning level',
+        instructions: 'guidance',
+        correction_style: 'correction style',
+        char_limit: 'characters per batch',
+        max_segments_per_batch: 'segments per batch',
+        llm_concurrent_calls: 'parallel requests',
+        web_research: 'web research',
+        glossary: 'glossary',
+        audiobook_short_paragraph_words: 'Join short paragraphs (words)',
+        audiobook_sentence_packing: 'Narration packing',
+        audiobook_sentence_packing_threshold: 'Whole-sentence threshold',
+        audiobook_chunking: 'Chunking mode',
+        max_sentence_length: 'Maximum sentence length',
+        audiobook_chunk_budget: 'Chunk budget',
+        audiobook_dialogue_flow: 'Dialogue flow',
+        audiobook_dialogue_merge_allowed: 'Dialogue turn merging',
+        audiobook_preparation: 'Audiobook preparation',
+        language: 'Language',
+        paragraph_silence_ms: 'Paragraph pause (ms)',
+        sentence_silence_ms: 'Sentence pause (ms)',
+        clause_silence_ms: 'Clause pause (ms)',
+        speech_block_merge_threshold: 'Block merge threshold',
+        speech_block_min_chars: 'Minimum block length',
+        speech_block_max_chars: 'Maximum block length',
+        speech_block_continuation_threshold_ms: 'Continuation threshold (ms)',
+        speech_block_max_internal_gap_ms: 'Maximum internal gap (ms)',
+        enable_sentence_appending: 'Sentence appending',
+        enable_sentence_splitting: 'Sentence splitting',
+        enable_nemo_normalization: 'Text normalization',
+        remove_diacritics: 'Remove diacritics',
+        remove_quotation_marks: 'Remove quotation marks',
+        normalize_all_caps: 'Normalize all caps',
+        segment_policy_version: 'Segmentation policy'
+      }[field] ?? field.replaceAll('_', ' ')
+    );
+  }
 
-  const mismatchStageLabel = (key: string) =>
-    ({
-      clean_source: 'Source cleanup',
-      transcribe: 'Transcription',
-      correct: 'Correction',
-      translate: 'Translation',
-      optimize_tts: 'Speech optimization',
-      prepare_text: 'Text preparation'
-    })[key] ?? key.replaceAll('_', ' ');
+  function mismatchStageLabel(key: string) {
+    return (
+      {
+        clean_source: 'Source cleanup',
+        transcribe: 'Transcription',
+        correct: 'Correction',
+        translate: 'Translation',
+        optimize_tts: 'Speech optimization',
+        prepare_text: 'Segment narration'
+      }[key] ?? key.replaceAll('_', ' ')
+    );
+  }
 
   const mismatchReasonLabel = (reason: string) =>
     ({
@@ -111,18 +142,26 @@
       return `${label} changed`;
     const before = mismatch.stored[field];
     const after = mismatch.current[field];
-    if (typeof before === 'object' || typeof after === 'object')
+    if (
+      (before !== null && typeof before === 'object') ||
+      (after !== null && typeof after === 'object')
+    )
       return `${label} changed`;
     const display = (value: unknown) =>
-      value === undefined
-        ? 'not recorded'
-        : value === ''
+      field === 'audiobook_short_paragraph_words' &&
+      (value === null || value === undefined)
+        ? '0'
+        : value === null
           ? 'default'
-          : typeof value === 'boolean'
-            ? value
-              ? 'on'
-              : 'off'
-            : String(value);
+          : value === undefined
+            ? 'not recorded'
+            : value === ''
+              ? 'default'
+              : typeof value === 'boolean'
+                ? value
+                  ? 'on'
+                  : 'off'
+                : String(value);
     return `${label}: ${display(before)} → ${display(after)}`;
   }
 </script>
@@ -291,14 +330,16 @@
         >
         <button
           onclick={() => onrefresh(pendingMismatch)}
-          class="flex items-center gap-2 rounded-xl border border-[var(--line)] px-4 py-2.5 text-sm font-semibold"
+          disabled={runPending}
+          class="flex items-center gap-2 rounded-xl border border-[var(--line)] px-4 py-2.5 text-sm font-semibold disabled:opacity-60"
         >
           <RefreshCw size={16} /> Refresh text first
         </button>
         <button
           data-generate-selected-text
           onclick={() => onreuse(pendingMismatch)}
-          class="flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white"
+          disabled={runPending}
+          class="flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
         >
           <Play size={16} /> Generate with selected text
         </button>

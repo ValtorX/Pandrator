@@ -415,10 +415,13 @@ def has_dialogue_punctuation(paragraph: str, language: object) -> bool:
     """
     rule_language = _rule_language(language)
     marks = {
-        mark
-        for pairs in (_QUOTE_PAIRS[rule_language], _COMMON_PAIRS)
-        for pair in pairs
-        for mark in pair
+        "'",
+        *(
+            mark
+            for pairs in (_QUOTE_PAIRS[rule_language], _COMMON_PAIRS)
+            for pair in pairs
+            for mark in pair
+        ),
     }
     for index, character in enumerate(paragraph):
         if character not in marks:

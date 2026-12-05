@@ -250,12 +250,24 @@ def register_session_flow_routes(app: DomainBlueprints, context: RouteContext) -
     @require_auth
     @require_session_action(context, ProjectAction.EDIT)
     def session_source_change_preview(session_id):
-        payload = SourceChangePreviewRequest.model_validate(request.get_json(silent=True) or {})
+        payload = SourceChangePreviewRequest.model_validate(
+            request.get_json(silent=True) or {}
+        ).model_dump()
+        precomputed = precompute_source_change_text_match(
+            services,
+            session_id,
+            role=payload["role"],
+            new_source_asset_id=payload.get("new_source_asset_id"),
+        )
         try:
             with services.database.session() as session:
                 return jsonify(
                     preview_source_change(
-                        session, session_id, **payload.model_dump(), paths=services.paths
+                        session,
+                        session_id,
+                        **payload,
+                        paths=services.paths,
+                        _precomputed_text_match=precomputed,
                     )
                 )
         except (KeyError, ValueError) as error:
@@ -297,12 +309,23 @@ def register_session_flow_routes(app: DomainBlueprints, context: RouteContext) -
         payload = SourceChangeRequest.model_validate(
             request.get_json(silent=True) or {}
         ).model_dump()
+        precomputed = precompute_source_change_text_match(
+            services,
+            session_id,
+            role=payload["role"],
+            new_source_asset_id=payload.get("new_source_asset_id"),
+            require_session_creation=True,
+        )
         return mutate(
             session_id,
             "startNewSourceSession",
             payload,
             lambda session: start_new_source_session_in_session(
-                services, session, session_id, **payload
+                services,
+                session,
+                session_id,
+                **payload,
+                _precomputed_text_match=precomputed,
             ),
         )
 

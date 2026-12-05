@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import {
     FileInput,
@@ -60,6 +60,32 @@
   let alignmentOpen = $state(false);
   let method = $state<'ctc' | 'ctc_asr_fallback'>('ctc');
   let loadId = 0;
+  let proposeId = 0;
+  let pickerToken = $state(0);
+
+  function openPicker(role: 'primary' | 'media') {
+    if (busy) return;
+    ++pickerToken;
+    picker = role;
+  }
+
+  function closePicker(token?: number) {
+    if (picker !== null && (token === undefined || token === pickerToken)) {
+      ++pickerToken;
+      ++proposeId;
+      picker = null;
+      busy = false;
+    }
+  }
+
+  async function pickFromDialog(
+    token: number,
+    role: 'primary' | 'media',
+    sourceId: string
+  ) {
+    if (picker !== role || token !== pickerToken) return;
+    await propose(role, sourceId);
+  }
 
   function bodyPortal(node: HTMLElement) {
     document.body.appendChild(node);
@@ -93,17 +119,33 @@
     })
   );
 
+  onDestroy(() => {
+    ++pickerToken;
+    ++proposeId;
+  });
+
   async function propose(role: 'primary' | 'media', sourceId: string | null) {
+    if (busy) return;
+    const id = ++proposeId;
+    busy = true;
     error = '';
-    const impact = await sessionFlowAction<SourceChangeImpact>(
-      sessionId,
-      'sources/change-preview',
-      { role, new_source_asset_id: sourceId },
-      false
-    );
-    if (impact.blocked_reason) throw new Error(impact.blocked_reason);
-    pending = { role, sourceId, impact };
-    picker = null;
+    try {
+      const impact = await sessionFlowAction<SourceChangeImpact>(
+        sessionId,
+        'sources/change-preview',
+        { role, new_source_asset_id: sourceId },
+        false
+      );
+      if (id !== proposeId) return;
+      if (impact.blocked_reason) throw new Error(impact.blocked_reason);
+      pending = { role, sourceId, impact };
+      picker = null;
+    } catch (caught) {
+      if (id !== proposeId) return;
+      throw caught;
+    } finally {
+      if (id === proposeId) busy = false;
+    }
   }
   async function proposeRemoval(role: 'primary' | 'media') {
     try {
@@ -282,7 +324,7 @@
           <button
             class="btn btn-sm"
             disabled={busy || Boolean(sourceInfo.blocked_reason)}
-            onclick={() => (picker = 'primary')}
+            onclick={() => openPicker('primary')}
             ><Replace size={14} /> Replace source…</button
           >
           {#if !simpleMode}<button
@@ -319,7 +361,7 @@
           <button
             class="btn btn-sm"
             disabled={busy || Boolean(sourceInfo.blocked_reason)}
-            onclick={() => (picker = 'media')}
+            onclick={() => openPicker('media')}
             ><Link2 size={14} />
             {sourceInfo.media
               ? 'Replace recording…'
@@ -414,13 +456,17 @@
   />{/if}
 {#if picker || pending}
   <div use:bodyPortal>
-    {#if picker}<AddSourceDialog
+    {#if picker}
+      {@const activeRole = picker}
+      {@const activeToken = pickerToken}
+      <AddSourceDialog
         {sessionId}
-        sourceRole={picker}
-        onpick={(sourceId) => propose(picker ?? 'primary', sourceId)}
-        onclose={() => (picker = null)}
+        sourceRole={activeRole}
+        onpick={(sourceId) => pickFromDialog(activeToken, activeRole, sourceId)}
+        onclose={() => closePicker(activeToken)}
         onadded={() => {}}
-      />{/if}
+      />
+    {/if}
     {#if pending}
       {@const dialogCopy = sourceChangeDialogCopy(
         pending.role,

@@ -59,6 +59,7 @@ from .workflow_resolution import (
 from .workflow_resolution_types import ResolvedWorkflowStage as ResolvedWorkflowStage
 from .workflow_snapshot import WorkflowSnapshotContext, build_workflow_snapshot
 from .workflow_stage_types import StageDefinition as StageDefinition
+from .workflow_stage_types import stage_key_from_input
 
 WORKFLOW_HISTORY_PREVIEW_LIMIT = 10
 MAX_CORRECTION_ANCESTRY_EDGES = 512
@@ -507,36 +508,84 @@ class StageAlreadyRunning(Exception):
         )
 
 
+def _workflow_definitions(workflow_kind: str) -> tuple[StageDefinition, ...]:
+    if workflow_kind == "audiobook":
+        return AUDIOBOOK_STAGES
+    if workflow_kind == "subtitles":
+        return SUBTITLE_STAGES
+    if workflow_kind == "media_edit":
+        return MEDIA_EDIT_STAGES
+    return DUBBING_STAGES
+
+
 def _stage_title(workflow_kind: str, stage_key: str) -> str:
-    definitions = (
-        AUDIOBOOK_STAGES
-        if workflow_kind == "audiobook"
-        else MEDIA_EDIT_STAGES
-        if workflow_kind == "media_edit"
-        else DUBBING_STAGES
-    )
     return next(
-        (definition.title for definition in definitions if definition.key == stage_key),
+        (
+            definition.title
+            for definition in _workflow_definitions(workflow_kind)
+            if definition.key == stage_key
+        ),
         stage_key.replace("_", " ").capitalize(),
     )
+
+
+def _covered_stage_keys(
+    workflow_kind: str,
+    job_kind: str,
+    payload: dict[str, Any] | None,
+    *,
+    stage_key: str | None = None,
+) -> set[str]:
+    definitions = _workflow_definitions(workflow_kind)
+    if job_kind == "workflow.continue":
+        raw_target = (payload or {}).get("target_stage") or stage_key or "generate_audio"
+        target_stage = stage_key_from_input(str(raw_target))
+        if not target_stage:
+            return set()
+        covered: list[str] = []
+        for definition in definitions:
+            if definition.executable and definition.key not in UNGUARDED_STAGES:
+                covered.append(definition.key)
+            if definition.key == target_stage:
+                return set(covered)
+        return {target_stage} if target_stage not in UNGUARDED_STAGES else set()
+    matching = {
+        definition.key
+        for definition in definitions
+        if definition.executable
+        and definition.key not in UNGUARDED_STAGES
+        and definition.job_kind == job_kind
+    }
+    if matching:
+        return matching
+    return {stage_key} if stage_key and stage_key not in UNGUARDED_STAGES else set()
 
 
 def active_stage_job_id(
     session: Session, session_id: str, stage_key: str, resolved: ResolvedWorkflowStage
 ) -> str | None:
-    """The session's queued or running job of the stage a run resolved to, if any.
+    """The session's queued or running job that overlaps the resolved stage, if any.
 
-    A stage is known by its job kind; the stages run as a workflow
-    continuation are told apart by the continuation's target stage.
+    A direct stage job covers its own stage; a ``workflow.continue`` job covers
+    every executable guarded stage up to and including its ``target_stage``.
+    Any overlap in either direction is refused.
     """
-    if stage_key in UNGUARDED_STAGES:
+    if stage_key in UNGUARDED_STAGES and resolved.job_kind != "workflow.continue":
         return None
-    kinds = {resolved.job_kind}
-    target_stage = (
-        str(resolved.payload.get("target_stage") or "")
-        if resolved.job_kind == "workflow.continue"
-        else None
+    requested = _covered_stage_keys(
+        resolved.workflow_kind, resolved.job_kind, resolved.payload, stage_key=stage_key
     )
+    if not requested:
+        return None
+    kinds = {
+        definition.job_kind
+        for definition in _workflow_definitions(resolved.workflow_kind)
+        if definition.executable
+        and definition.key not in UNGUARDED_STAGES
+        and definition.job_kind
+    }
+    kinds.add(resolved.job_kind)
+    kinds.add("workflow.continue")
     for job_id, kind, payload in session.execute(
         select(Job.id, Job.kind, Job.payload_json)
         .where(
@@ -546,11 +595,11 @@ def active_stage_job_id(
         )
         .order_by(Job.created_at, Job.id)
     ):
-        if kind == "workflow.continue" and target_stage is not None and str(
-            (payload or {}).get("target_stage") or ""
-        ) != target_stage:
-            continue
-        return str(job_id)
+        active = _covered_stage_keys(resolved.workflow_kind, kind, payload)
+        if active & requested:
+            return str(job_id)
+        if not active and kind == resolved.job_kind and kind != "workflow.continue":
+            return str(job_id)
     return None
 
 

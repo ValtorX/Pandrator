@@ -278,17 +278,28 @@ def _source_document(
         or not target_artifact_id.strip()
     ):
         return False, None
-    if source_artifact_id != target_artifact_id:
-        from .speech_plan_source import revision_source_compatibility
-
+    if source_artifact_id == target_artifact_id:
         target_artifact = session.get(m.Artifact, target_artifact_id)
-        if (
-            revision_source_compatibility(
-                session, ancestor.settings_json or {}, target_artifact
-            )
-            != "exact"
-        ):
+        if target_artifact is not None and target_artifact.session_id != plan.session_id:
             return False, None
+        return True, None
+    from .speech_plan_source import revision_source_compatibility
+
+    target_artifact = session.get(m.Artifact, target_artifact_id)
+    target_recorded_hash = (target_revision.settings_json or {}).get("_source_content_hash")
+    if (
+        target_artifact is None
+        or target_artifact.session_id != plan.session_id
+        or (
+            target_recorded_hash is not None
+            and target_recorded_hash != target_artifact.content_hash
+        )
+        or revision_source_compatibility(
+            session, ancestor.settings_json or {}, target_artifact
+        )
+        != "exact"
+    ):
+        return False, None
     return True, None
 
 
@@ -656,19 +667,44 @@ def inherit_rebuilt_plan_audio(
         reasons["source_revision_unavailable"] += len(pending)
         return _receipt(target_count, reused_count, reasons)
 
-    from .speech_plan_source import plan_source_compatibility, stored_signatures
+    from .speech_plan_source import (
+        plan_source_compatibility,
+        signature_reader,
+        stored_signatures,
+    )
 
     target_settings = target_revision.settings_json or {}
-    current_source = {
+    current_source: Any = {
         "id": target_settings.get("_source_artifact_id"),
         "content_hash": target_settings.get("_source_content_hash"),
     }
     target_signatures = stored_signatures(target_settings)
+    source_signatures_or_reader: Any = target_signatures
+    prepared_text_target: m.Artifact | None = None
+    if target_signatures is None:
+        target_artifact_id = target_settings.get("_source_artifact_id")
+        if isinstance(target_artifact_id, str) and target_artifact_id.strip():
+            target_artifact = session.get(m.Artifact, target_artifact_id)
+            target_recorded_hash = target_settings.get("_source_content_hash")
+            if (
+                target_artifact is not None
+                and target_artifact.state != "deleted"
+                and target_artifact.role == "prepared_text"
+                and target_artifact.session_id == plan.session_id
+                and (
+                    target_recorded_hash is None
+                    or target_recorded_hash == target_artifact.content_hash
+                )
+            ):
+                prepared_text_target = target_artifact
+                current_source = target_artifact
+                source_signatures_or_reader = signature_reader(session, target_artifact)
 
     # Each ancestor with whether its cue windows may differ (a timing-only
     # edit) and whether it may name another document: either a timing-only
-    # edit, or recorded signatures equal to the target's. The legacy "exact"
-    # for a revision that recorded no source is not evidence of either.
+    # edit, or recorded signatures equal to the target's, or a same-session
+    # prepared_text with an identical content hash. The legacy "exact" for a
+    # revision that recorded no source is not evidence of any of these.
     ancestors: list[tuple[m.GenerationPlanRevision, bool, bool]] = []
     seen: set[str] = set()
     ancestor: m.GenerationPlanRevision | None = source_revision
@@ -678,9 +714,13 @@ def inherit_rebuilt_plan_audio(
         seen.add(ancestor.id)
         ancestor_settings = ancestor.settings_json or {}
         compatibility = plan_source_compatibility(
-            ancestor_settings, current_source, target_signatures
+            ancestor_settings, current_source, source_signatures_or_reader
         )
         ancestor_signatures = stored_signatures(ancestor_settings)
+        ancestor_artifact_id = ancestor_settings.get("_source_artifact_id")
+        has_ancestor_source = (
+            isinstance(ancestor_artifact_id, str) and bool(ancestor_artifact_id.strip())
+        )
         timing_tolerant = compatibility == "timing_only"
         ancestors.append(
             (
@@ -691,6 +731,11 @@ def inherit_rebuilt_plan_audio(
                     compatibility == "exact"
                     and ancestor_signatures is not None
                     and ancestor_signatures == target_signatures
+                )
+                or (
+                    prepared_text_target is not None
+                    and has_ancestor_source
+                    and compatibility == "exact"
                 ),
             )
         )

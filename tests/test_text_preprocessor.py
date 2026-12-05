@@ -1243,16 +1243,47 @@ class ShortParagraphJoinTests(unittest.TestCase):
         )
 
     def test_a_next_paragraph_that_yields_no_rows_leaves_the_short_one_alone(self):
-        # The emoji line has no letter, no dialogue punctuation and no text left
-        # once diacritics are removed; the short row must not skip over it and
-        # join a paragraph whose eligibility was never checked.
+        # "\u0241" (Latin capital letter glottal stop) is alphabetic so
+        # _joins_next_paragraph marks "Harry." to join it, yet unidecode maps it
+        # to "" when remove_diacritics=True so body_text becomes empty.
+        # _drop_join_flag must drop the join flag so "Harry." does not skip over
+        # it and join paragraph 3.
         rows = self.prepare(
-            'Harry.\n\n😀\n\n"Come here," she said.', remove_diacritics=True
+            'Harry.\n\n\u0241\n\n"Come here," she said.', remove_diacritics=True
         )
-
         self.assertEqual(
             [row["original_sentence"] for row in rows],
             ["Harry.", '"Come here," she said.'],
+        )
+        plain = self.prepare(
+            "Harry.\n\n\u0241\n\nHe walked away.", remove_diacritics=True
+        )
+        self.assertEqual(
+            [row["original_sentence"] for row in plain],
+            ["Harry.", "He walked away."],
+        )
+        # Also verify the empty-sentences _drop_join_flag path when split_text
+        # yields no non-blank sentences for the following paragraph.
+        settings = {
+            "language": "en",
+            "max_sentence_length": 300,
+            "enable_nemo_normalization": False,
+            "enable_sentence_splitting": True,
+            "enable_sentence_appending": True,
+            "audiobook_preparation": True,
+            "audiobook_dialogue_flow": "auto",
+            "audiobook_dialogue_merge_allowed": True,
+            "audiobook_short_paragraph_words": 2,
+            "tts_service": "XTTS",
+        }
+        with patch(
+            "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+            side_effect=lambda text: [] if text == "Vanish." else self._split(text),
+        ):
+            empty_split = preprocess_text("Harry.\n\nVanish.\n\nHe walked away.", settings)
+        self.assertEqual(
+            [row["original_sentence"] for row in empty_split],
+            ["Harry.", "He walked away."],
         )
 
     def test_a_divider_line_after_the_short_paragraph_is_not_joined(self):
@@ -1362,6 +1393,68 @@ class ShortParagraphJoinTests(unittest.TestCase):
         self.assertEqual(
             [row["original_sentence"] for row in rows], ["Harry. He sat down slowly."]
         )
+
+    def test_ascii_single_quoted_dialogue_is_not_joined_under_auto_or_non_english(self):
+        for language in ("auto", "pl", "fr"):
+            with self.subTest(language=language):
+                self.assertEqual(
+                    self.texts("Harry.\n\n'Wait,' he said.", language=language),
+                    ["Harry.", "'Wait,' he said."],
+                )
+                self.assertEqual(
+                    self.texts("Harry.\n\nIt's fine.", language=language),
+                    ["Harry. It's fine."],
+                )
+
+    def test_consecutive_short_paragraphs_overflowing_budget_carry_second_into_third(self):
+        # "Alpha beta." (11) + " " + "Gamma delta." (12) = 24 > 20, while
+        # "Gamma delta." (12) + " " + "One." (4) = 17 <= 20.
+        rows = self.prepare(
+            "Alpha beta.\n\nGamma delta.\n\nOne.",
+            words=2,
+            max_sentence_length=20,
+        )
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            ["Alpha beta.", "Gamma delta. One."],
+        )
+
+    def test_short_paragraph_is_not_glued_onto_split_fragment_in_clause_packing_mode(self):
+        long_sentence = (
+            "The travelers followed a narrow track through the valley, carrying "
+            "provisions and maps while the last light faded behind the hills."
+        )
+        rows = self.prepare(
+            f"Harry.\n\n{long_sentence}",
+            max_sentence_length=70,
+            audiobook_sentence_packing="clauses",
+        )
+        self.assertEqual(rows[0]["original_sentence"], "Harry.")
+        self.assertGreater(len(rows), 2)
+        self.assertTrue(all(len(row["original_sentence"]) <= 70 for row in rows))
+        self.assertEqual(
+            " ".join(row["original_sentence"] for row in rows[1:]).split(),
+            long_sentence.split(),
+        )
+
+    def test_short_paragraph_joins_complete_opening_sentence_before_oversized_sentence_in_clauses_mode(
+        self,
+    ):
+        opening = "He paused."
+        oversized = (
+            "The travelers followed a narrow track through the valley, carrying "
+            "provisions and maps while the last light faded behind the hills."
+        )
+        rows = self.prepare(
+            f"Harry.\n\n{opening} {oversized}",
+            max_sentence_length=70,
+            audiobook_sentence_packing="clauses",
+        )
+        self.assertTrue(
+            rows[0]["original_sentence"].startswith("Harry. He paused."),
+            rows[0]["original_sentence"],
+        )
+        self.assertTrue(all(len(row["original_sentence"]) <= 70 for row in rows))
 
 
 class TextPipelineCacheSeamTests(unittest.TestCase):

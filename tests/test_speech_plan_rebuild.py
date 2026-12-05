@@ -41,7 +41,7 @@ SENTENCES = [
 ]
 
 
-def _rebuild(case, records, *, force_new=False):
+def _rebuild(case, records, *, force_new=False, settings=None):
     handlers = case["services"]["workflow_handlers"]
     return handlers._store_generation_plan(
         case["session_id"],
@@ -49,7 +49,7 @@ def _rebuild(case, records, *, force_new=False):
             {"speaker": "A", **(record if isinstance(record, dict) else {"text": record})}
             for record in records
         ],
-        settings={},
+        settings=settings or {},
         force_new=force_new,
     )
 
@@ -1001,3 +1001,147 @@ def test_a_record_with_its_own_pause_or_spoken_form_wins(case):
     spoken = _block(case, spoken_ids[0])
     assert (spoken.optimized_text, spoken.optimization_status) == ("Its own words.", "optimized")
     assert "compiled_text" not in spoken.speech_plan_json
+
+
+def test_a_reviewed_llm_spoken_form_keeps_its_extra_plan_metadata_and_take(case):
+    from pandrator.web.block_content import block_content_hash
+
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _spoken_form(case, ids)
+    topology_keys = {
+        "parent_segment_id": "seg-old-1",
+        "parent_segment_ids": ["seg-old-1"],
+        "parent_revision_id": "rev-old-1",
+        "parent_revision_ids": ["rev-old-1"],
+        "parent_speech_plan_ids": ["plan-old-1"],
+        "removed_boundary_before": True,
+    }
+    extra_plan = {
+        **(_block(case, edited).speech_plan_json or {}),
+        **topology_keys,
+        "version": 1,
+        "status": "reviewed",
+        "compiled_text": SPOKEN,
+        "reviewed": True,
+        "model": "gpt-5-mini",
+        "mode_requested": "guarded",
+        "prompt_revision": "v3",
+        "decisions": [{"kind": "pronunciation", "source": "rejected", "spoken": "refused"}],
+        "validation": {"passed": True},
+    }
+    _set_block(case, edited, speech_plan_json=extra_plan)
+    with case["services"]["database"].session() as session:
+        [content_row] = plan_blocks.content_rows(session, [edited])
+        plan_blocks.block_by_id(session, edited).content_hash = block_content_hash(content_row)
+    take = _voiced(case, edited)
+
+    # Identical re-prepare keeps the block ID, its completed take, its LLM metadata,
+    # and its existing topology keys so block_content_hash still matches.
+    _, kept_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert kept_ids == [edited, *ids[1:]]
+    assert _take(case, take) == (edited, "completed")
+    kept = _block(case, edited)
+    for key in ("model", "mode_requested", "prompt_revision", "decisions", "validation"):
+        assert kept.speech_plan_json[key] == extra_plan[key]
+    for key, value in topology_keys.items():
+        assert kept.speech_plan_json[key] == value
+
+    # When another content field (speaker) changes, the new block deep-copies all
+    # non-pause, non-markup plan metadata without clobbering its own pause_kind,
+    # without copying record-supplied silence_override_ms (without PAUSE_BEFORE_OVERRIDE_KEY),
+    # and with all stale topology keys stripped.
+    prepared_pause_kind = (_block(case, edited).speech_plan_json or {}).get("pause_kind")
+    other_pause_kind = "chapter" if prepared_pause_kind != "chapter" else "paragraph"
+    _set_block(
+        case,
+        edited,
+        speech_plan_json={
+            **extra_plan,
+            "pause_kind": other_pause_kind,
+            "silence_override_ms": 450,
+        },
+    )
+    _, replaced_ids = _rebuild(
+        case,
+        [{"text": SENTENCES[0], "speaker": "B"}, *SENTENCES[1:]],
+        force_new=True,
+    )
+    assert replaced_ids[0] not in (ids[0], edited)
+    replaced = _block(case, replaced_ids[0])
+    for key in ("model", "mode_requested", "prompt_revision", "decisions", "validation"):
+        assert replaced.speech_plan_json[key] == extra_plan[key]
+    assert replaced.speech_plan_json["decisions"] is not extra_plan["decisions"]
+    assert replaced.speech_plan_json.get("pause_kind") == prepared_pause_kind
+    assert "silence_override_ms" not in replaced.speech_plan_json
+    assert PAUSE_BEFORE_OVERRIDE_KEY not in replaced.speech_plan_json
+    assert "speech_xml" not in replaced.speech_plan_json
+    for key in topology_keys:
+        assert key not in replaced.speech_plan_json
+
+
+def test_a_block_hand_edited_twice_matches_its_original_text_and_keeps_take(case):
+    _, ids = _rebuild(case, SENTENCES)
+    first_edit_text = "The request was turned away."
+    second_edit_text = "The request was turned away at once."
+    after_first = _edit(case, ids[0], text=first_edit_text)
+    after_second = _edit(case, after_first, text=second_edit_text)
+    take = _voiced(case, after_second)
+
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids == [after_second, *ids[1:]]
+    assert _block(case, after_second).text == second_edit_text
+    assert _take(case, take) == (after_second, "completed")
+
+
+def test_incoming_markup_or_spoken_form_wins_over_hand_edited_text(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _hand_edit(case, ids)
+    _, markup_ids = _rebuild(case, _first_with("<em>cross</em>"), force_new=True)
+    assert markup_ids[0] != edited
+    markup_block = _block(case, markup_ids[0])
+    assert markup_block.text == SENTENCES[0]
+    assert "<em>cross</em>" in (markup_block.speech_plan_json or {}).get("speech_xml", "")
+
+    _, ids = _rebuild(case, SENTENCES, force_new=True)
+    edited = _hand_edit(case, ids)
+    _, spoken_ids = _rebuild(
+        case,
+        [{"text": SENTENCES[0], "tts_optimized_sentence": "Record spoken form."}, *SENTENCES[1:]],
+        force_new=True,
+    )
+    assert spoken_ids[0] != edited
+    spoken_block = _block(case, spoken_ids[0])
+    assert spoken_block.text == SENTENCES[0]
+    assert spoken_block.optimized_text == "Record spoken form."
+
+
+def test_manual_pause_keeps_unchanged_block_and_updates_baseline_on_reinsert(case):
+    _, ids = _rebuild(case, SENTENCES, settings={"sentence_silence_ms": 250})
+    assert _block(case, ids[0]).silence_after_ms == 250
+    edited = _manual_pause(case, ids, 2000)
+    assert _block(case, edited).speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == 250
+
+    # Prepared pause setting changes 250 -> 700 ms: unchanged block stays kept
+    # using its old baseline for comparison.
+    _, kept_ids = _rebuild(
+        case, SENTENCES, settings={"sentence_silence_ms": 700}, force_new=True
+    )
+    assert kept_ids[0] == edited
+    kept = _block(case, edited)
+    assert kept.silence_after_ms == 2000
+    assert kept.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == 250
+
+    # When another content field (speaker) changes, the newly inserted block
+    # preserves the manual pause while recording the new 700 ms prepared baseline.
+    _, inserted_ids = _rebuild(
+        case,
+        [{"text": SENTENCES[0], "speaker": "B"}, *SENTENCES[1:]],
+        settings={"sentence_silence_ms": 700},
+        force_new=True,
+    )
+    assert inserted_ids[0] != edited
+    inserted = _block(case, inserted_ids[0])
+    assert inserted.speaker == "B"
+    assert inserted.silence_after_ms == 2000
+    assert inserted.speech_plan_json["silence_override_ms"] == 2000
+    assert inserted.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == 700

@@ -1105,3 +1105,524 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
         assert "differs from this plan's prepared text" in preserved["message"]
     finally:
         services.database.dispose()
+
+
+def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_hash(
+    tmp_path,
+):
+    from sqlalchemy import select
+
+    from pandrator.web.generation_audio_identity import IDENTITY_KEY, AudioIdentityContext
+    from pandrator.web.speech_plan_audio_reuse import inherit_rebuilt_plan_audio
+    from pandrator.web.workspace_settings import WorkspaceSettingsService
+
+    bootstrap = BootstrapTokenStore()
+    app = create_app(data_root=tmp_path, testing=True, bootstrap_tokens=bootstrap)
+    services = app.extensions["pandrator"]["services"]
+    try:
+        record = services.sessions.create(
+            "Doc narration reuse", workflow_kind="audiobook", source_language="en"
+        )
+        other_record = services.sessions.create(
+            "Other session", workflow_kind="audiobook", source_language="en"
+        )
+        sid = record.id
+        other_sid = other_record.id
+        same_body = '[{"text": "The lantern burned beside the window."}]\n'
+        p1 = _prepared_text_artifact(services, sid, "p1.json", same_body)
+        p2 = _prepared_text_artifact(services, sid, "p2.json", same_body)
+        p_diff = _prepared_text_artifact(
+            services, sid, "p-diff.json", '[{"text": "Different book entirely."}]\n'
+        )
+        p_foreign = _prepared_text_artifact(services, other_sid, "p-foreign.json", same_body)
+        p_foreign_2 = _prepared_text_artifact(
+            services, other_sid, "p-foreign-2.json", same_body
+        )
+        assert p1.id != p2.id and p1.content_hash == p2.content_hash
+        assert p_foreign.id != p_foreign_2.id and p_foreign.content_hash == p_foreign_2.content_hash
+
+        def _make_doc_rev(db, session_id: str, content_hash: str) -> str:
+            doc = m.Document(session_id=session_id, stage="prepared_text", language="en")
+            db.add(doc)
+            db.flush()
+            doc_rev = m.DocumentRevision(
+                document_id=doc.id, revision_number=1, content_hash=content_hash
+            )
+            db.add(doc_rev)
+            db.flush()
+            doc.active_revision_id = doc_rev.id
+            db.add(
+                m.Segment(
+                    revision_id=doc_rev.id,
+                    ordinal=0,
+                    node_kind="narration",
+                    text="The lantern burned beside the window.",
+                )
+            )
+            db.flush()
+            return doc_rev.id
+
+        settings_svc = WorkspaceSettingsService(services.database)
+        with services.database.immediate_session() as db:
+            plan = m.GenerationPlan(session_id=sid)
+            db.add(plan)
+            db.flush()
+            doc_rev_1 = _make_doc_rev(db, sid, p1.content_hash)
+            rev1 = m.GenerationPlanRevision(
+                plan_id=plan.id,
+                source_revision_id=doc_rev_1,
+                revision_number=1,
+                content_hash="rev-1",
+                settings_json={"_source_artifact_id": p1.id},
+            )
+            db.add(rev1)
+            db.flush()
+            seg1 = m.GenerationSegment(
+                plan_revision_id=rev1.id,
+                ordinal=0,
+                source_segment_ids_json=[1],
+                node_kind="narration",
+                text="The lantern burned beside the window.",
+                status="completed",
+            )
+            db.add(seg1)
+            db.flush()
+            plan.active_revision_id = rev1.id
+            snapshot, _ = settings_svc.resolve_in_session(db, sid)
+            identity = AudioIdentityContext(db, snapshot).for_segment(seg1)
+            rec = db.get(m.SessionRecord, sid)
+            session_dir = services.paths.sessions / rec.storage_key
+            rev1_id = rev1.id
+            seg1_id = seg1.id
+            plan_id = plan.id
+
+        session_dir.mkdir(parents=True, exist_ok=True)
+        take_path = session_dir / "doc-narration-take.wav"
+        take_path.write_bytes(b"RIFF" + b"\x00" * 40)
+        take_art = services.artifacts.register(
+            take_path,
+            kind="audio",
+            role="audio_take",
+            session_id=sid,
+            metadata={
+                "synthesized_text": "The lantern burned beside the window.",
+                IDENTITY_KEY: identity,
+            },
+        )
+        with services.database.immediate_session() as db:
+            db.add(
+                m.AudioTake(
+                    generation_segment_id=seg1_id,
+                    artifact_id=take_art.id,
+                    kind="tts",
+                    status="completed",
+                    is_active=True,
+                )
+            )
+
+        def _run_inherit(
+            target_settings: dict,
+            *,
+            rev_num: int,
+            parent_settings_override: dict | None = None,
+            content_hash: str = p2.content_hash,
+        ) -> dict:
+            with services.database.immediate_session() as db:
+                parent_rev = db.get(m.GenerationPlanRevision, rev1_id)
+                original_parent_settings = dict(parent_rev.settings_json or {})
+                if parent_settings_override is not None:
+                    parent_rev.settings_json = parent_settings_override
+                    db.flush()
+                try:
+                    doc_rev_target = _make_doc_rev(db, sid, content_hash)
+                    target_rev = m.GenerationPlanRevision(
+                        plan_id=plan_id,
+                        parent_revision_id=rev1_id,
+                        source_revision_id=doc_rev_target,
+                        revision_number=rev_num,
+                        content_hash=f"rev-{rev_num}",
+                        settings_json=target_settings,
+                    )
+                    db.add(target_rev)
+                    db.flush()
+                    db.add(
+                        m.GenerationSegment(
+                            plan_revision_id=target_rev.id,
+                            ordinal=0,
+                            source_segment_ids_json=[1],
+                            node_kind="narration",
+                            text="The lantern burned beside the window.",
+                            status="ready",
+                        )
+                    )
+                    db.flush()
+                    plan_row = db.scalar(
+                        select(m.GenerationPlan).where(m.GenerationPlan.id == plan_id)
+                    )
+                    plan_row.active_revision_id = target_rev.id
+                    db.flush()
+                    snap, _ = settings_svc.resolve_in_session(db, sid)
+                    receipt = inherit_rebuilt_plan_audio(db, rev1_id, target_rev.id, snap)
+                    plan_row.active_revision_id = rev1_id
+                    db.flush()
+                    return receipt
+                finally:
+                    parent_rev.settings_json = original_parent_settings
+                    db.flush()
+
+        # 1. Distinct Document IDs + identical same-session prepared_text hash -> reuses take.
+        reused = _run_inherit({"_source_artifact_id": p2.id}, rev_num=2)
+        assert reused["reused_audio_count"] == 1, reused
+
+        # 2. Differing prepared_text hash -> source_document_changed.
+        differing = _run_inherit(
+            {"_source_artifact_id": p_diff.id}, rev_num=3, content_hash=p_diff.content_hash
+        )
+        assert differing["reused_audio_count"] == 0, differing
+        assert differing["reason_counts"].get("source_document_changed") == 1, differing
+
+        # 3. Legacy empty ancestor source -> source_document_changed (never falsely bridged).
+        legacy = _run_inherit(
+            {"_source_artifact_id": p2.id}, rev_num=4, parent_settings_override={}
+        )
+        assert legacy["reused_audio_count"] == 0, legacy
+        assert legacy["reason_counts"].get("source_document_changed") == 1, legacy
+
+        # 4. Cross-session prepared_text artifacts -> source_document_changed,
+        # including when BOTH ancestor and target reference foreign session artifacts
+        # (both Document-backed and non-Document-backed).
+        cross = _run_inherit({"_source_artifact_id": p_foreign.id}, rev_num=5)
+        assert cross["reused_audio_count"] == 0, cross
+        assert cross["reason_counts"].get("source_document_changed") == 1, cross
+
+        cross_doc_both_foreign = _run_inherit(
+            {"_source_artifact_id": p_foreign_2.id},
+            rev_num=6,
+            parent_settings_override={"_source_artifact_id": p_foreign.id},
+        )
+        assert cross_doc_both_foreign["reused_audio_count"] == 0, cross_doc_both_foreign
+        assert (
+            cross_doc_both_foreign["reason_counts"].get("source_document_changed") == 1
+        ), cross_doc_both_foreign
+
+        # 5. Non-Document-backed (source_revision_id=None) where both ancestor and target
+        # reference foreign session prepared_text artifacts with identical content hash.
+        with services.database.immediate_session() as db:
+            nar_parent = m.GenerationPlanRevision(
+                plan_id=plan_id,
+                source_revision_id=None,
+                revision_number=7,
+                content_hash="rev-7",
+                settings_json={"_source_artifact_id": p_foreign.id},
+            )
+            db.add(nar_parent)
+            db.flush()
+            nar_seg = m.GenerationSegment(
+                plan_revision_id=nar_parent.id,
+                ordinal=0,
+                source_segment_ids_json=["unit-0"],
+                node_kind="narration",
+                text="The lantern burned beside the window.",
+                status="completed",
+            )
+            db.add(nar_seg)
+            db.flush()
+            db.add(
+                m.AudioTake(
+                    generation_segment_id=nar_seg.id,
+                    artifact_id=take_art.id,
+                    kind="tts",
+                    status="completed",
+                    is_active=True,
+                )
+            )
+            nar_target = m.GenerationPlanRevision(
+                plan_id=plan_id,
+                parent_revision_id=nar_parent.id,
+                source_revision_id=None,
+                revision_number=8,
+                content_hash="rev-8",
+                settings_json={"_source_artifact_id": p_foreign_2.id},
+            )
+            db.add(nar_target)
+            db.flush()
+            db.add(
+                m.GenerationSegment(
+                    plan_revision_id=nar_target.id,
+                    ordinal=0,
+                    source_segment_ids_json=["unit-0"],
+                    node_kind="narration",
+                    text="The lantern burned beside the window.",
+                    status="ready",
+                )
+            )
+            db.flush()
+            plan_row = db.scalar(
+                select(m.GenerationPlan).where(m.GenerationPlan.id == plan_id)
+            )
+            plan_row.active_revision_id = nar_target.id
+            db.flush()
+            snap, _ = settings_svc.resolve_in_session(db, sid)
+            cross_non_doc_both_foreign = inherit_rebuilt_plan_audio(
+                db, nar_parent.id, nar_target.id, snap
+            )
+            plan_row.active_revision_id = rev1_id
+            db.flush()
+        assert (
+            cross_non_doc_both_foreign["reused_audio_count"] == 0
+        ), cross_non_doc_both_foreign
+        assert (
+            cross_non_doc_both_foreign["reason_counts"].get("source_document_changed")
+            == 1
+        ), cross_non_doc_both_foreign
+
+        # 6. Additional negative guards: deleted target artifact, wrong role (clean_text),
+        # mismatched target _source_content_hash, and same-ID foreign artifact in _source_document.
+        p_deleted = _prepared_text_artifact(services, sid, "p-deleted.json", same_body)
+        with services.database.immediate_session() as db:
+            db.get(m.Artifact, p_deleted.id).state = "deleted"
+        deleted_doc = _run_inherit({"_source_artifact_id": p_deleted.id}, rev_num=9)
+        assert deleted_doc["reused_audio_count"] == 0, deleted_doc
+        assert deleted_doc["reason_counts"].get("source_document_changed") == 1, deleted_doc
+
+        with services.database.session() as db:
+            rec = db.get(m.SessionRecord, sid)
+            sdir = services.paths.sessions / rec.storage_key
+        wrong_role_path = sdir / "clean-same-body.json"
+        wrong_role_path.write_text(same_body, encoding="utf-8")
+        p_wrong_role = services.artifacts.register(
+            wrong_role_path, kind="json", role="clean_text", session_id=sid
+        )
+        wrong_role_doc = _run_inherit({"_source_artifact_id": p_wrong_role.id}, rev_num=10)
+        assert wrong_role_doc["reused_audio_count"] == 0, wrong_role_doc
+        assert (
+            wrong_role_doc["reason_counts"].get("source_document_changed") == 1
+        ), wrong_role_doc
+
+        # Mismatched _source_content_hash on non-Document-backed target revision is rejected.
+        def _run_non_doc(parent_settings: dict, target_settings: dict, base_num: int) -> dict:
+            with services.database.immediate_session() as db:
+                np = m.GenerationPlanRevision(
+                    plan_id=plan_id,
+                    source_revision_id=None,
+                    revision_number=base_num,
+                    content_hash=f"rev-{base_num}",
+                    settings_json=parent_settings,
+                )
+                db.add(np)
+                db.flush()
+                ns = m.GenerationSegment(
+                    plan_revision_id=np.id,
+                    ordinal=0,
+                    source_segment_ids_json=["unit-0"],
+                    node_kind="narration",
+                    text="The lantern burned beside the window.",
+                    status="completed",
+                )
+                db.add(ns)
+                db.flush()
+                db.add(
+                    m.AudioTake(
+                        generation_segment_id=ns.id,
+                        artifact_id=take_art.id,
+                        kind="tts",
+                        status="completed",
+                        is_active=True,
+                    )
+                )
+                nt = m.GenerationPlanRevision(
+                    plan_id=plan_id,
+                    parent_revision_id=np.id,
+                    source_revision_id=None,
+                    revision_number=base_num + 1,
+                    content_hash=f"rev-{base_num + 1}",
+                    settings_json=target_settings,
+                )
+                db.add(nt)
+                db.flush()
+                db.add(
+                    m.GenerationSegment(
+                        plan_revision_id=nt.id,
+                        ordinal=0,
+                        source_segment_ids_json=["unit-0"],
+                        node_kind="narration",
+                        text="The lantern burned beside the window.",
+                        status="ready",
+                    )
+                )
+                db.flush()
+                plan_row = db.scalar(
+                    select(m.GenerationPlan).where(m.GenerationPlan.id == plan_id)
+                )
+                plan_row.active_revision_id = nt.id
+                db.flush()
+                snap, _ = settings_svc.resolve_in_session(db, sid)
+                receipt = inherit_rebuilt_plan_audio(db, np.id, nt.id, snap)
+                plan_row.active_revision_id = rev1_id
+                db.flush()
+                return receipt
+
+        bad_target_hash = _run_non_doc(
+            {"_source_artifact_id": p1.id},
+            {"_source_artifact_id": p2.id, "_source_content_hash": "stale-hash"},
+            base_num=11,
+        )
+        assert bad_target_hash["reused_audio_count"] == 0, bad_target_hash
+        assert (
+            bad_target_hash["reason_counts"].get("source_document_changed") == 1
+        ), bad_target_hash
+
+        same_id_foreign = _run_non_doc(
+            {"_source_artifact_id": p_foreign.id},
+            {"_source_artifact_id": p_foreign.id},
+            base_num=13,
+        )
+        assert same_id_foreign["reused_audio_count"] == 0, same_id_foreign
+        assert (
+            same_id_foreign["reason_counts"].get("source_document_changed") == 1
+        ), same_id_foreign
+    finally:
+        services.database.dispose()
+
+
+def test_validate_automatic_narration_refresh_rejects_mismatched_guard_and_soft_deleted_selected_prepared(
+    tmp_path,
+):
+    import threading
+    from copy import deepcopy
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from pandrator.web.artifact_selection import choose_artifact
+    from pandrator.web.audiobook_generation_preparation import (
+        GUARD_KEY,
+        preparation_guard,
+        prepare_audiobook_generation,
+        validate_automatic_narration_refresh,
+    )
+    from pandrator.web.speech_plan_workspace import select_speech_plan
+    from pandrator.web.workspace_settings import WorkspaceSettingsService
+
+    bootstrap = BootstrapTokenStore()
+    app = create_app(data_root=tmp_path, testing=True, bootstrap_tokens=bootstrap)
+    services = app.extensions["pandrator"]["services"]
+    try:
+        record = services.sessions.create(
+            "Refresh guard validation", workflow_kind="audiobook", source_language="en"
+        )
+        sid = record.id
+        upload_path = services.paths.uploads / "guard-book.txt"
+        upload_path.write_text(
+            "[[Chapter 1]]\n\nThe lantern burned beside the window.\n",
+            encoding="utf-8",
+        )
+        uploaded = services.artifacts.register(
+            upload_path,
+            kind="txt",
+            role="upload",
+            session_id=sid,
+            metadata={"original_filename": "guard-book.txt"},
+        )
+        asset = services.source_library.ensure_for_artifact(
+            uploaded.id, display_name="guard-book.txt", kind="txt"
+        )
+        services.source_library.attach(sid, asset.id)
+        settings_svc = WorkspaceSettingsService(services.database)
+        text_rev = settings_svc.update(
+            sid, "text", 0, {"audiobook_chunking": "manual", "max_sentence_length": 120}
+        )["revision"]
+
+        def _segment(text: str, _options: dict, progress_callback=None):
+            return [
+                {"original_sentence": line.strip()}
+                for line in text.splitlines()
+                if line.strip()
+            ]
+
+        with patch("pandrator.logic.text_preprocessor.preprocess_text", side_effect=_segment):
+            services.workflow_handlers.clean_source(
+                services.workflows.resolve_stage(sid, "clean_source").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            prep1 = services.workflow_handlers.prepare_text(
+                services.workflows.resolve_stage(sid, "prepare_text").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            p1_id = prep1["artifact_id"]
+            with services.database.session() as db:
+                rev1_id = db.scalar(
+                    select(m.GenerationPlan.active_revision_id).where(
+                        m.GenerationPlan.session_id == sid
+                    )
+                )
+            services.workflow_handlers.clean_source(
+                services.workflows.resolve_stage(sid, "clean_source").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            prep2 = services.workflow_handlers.prepare_text(
+                services.workflows.resolve_stage(sid, "prepare_text").payload,
+                lambda *_a: None,
+                threading.Event(),
+            )
+            p2_id = prep2["artifact_id"]
+            with services.database.session() as db:
+                rev2_id = db.scalar(
+                    select(m.GenerationPlan.active_revision_id).where(
+                        m.GenerationPlan.session_id == sid
+                    )
+                )
+
+        assert p1_id != p2_id
+        with services.database.immediate_session() as db:
+            select_speech_plan(
+                db, sid, revision_id=rev1_id, expected_plan_revision_id=rev2_id
+            )
+            choose_artifact(db, sid, "prepare_text", p2_id)
+        settings_svc.update(
+            sid, "text", text_rev, {"audiobook_chunking": "manual", "max_sentence_length": 80}
+        )
+        queued = prepare_audiobook_generation(
+            services, sid, speech_plan_revision_id=rev1_id
+        )
+        assert queued["status"] == "queued", queued
+        with services.database.session() as db:
+            job = db.get(m.Job, queued["job_id"])
+            assert job is not None
+            base_payload = deepcopy(job.payload_json)
+            assert base_payload[GUARD_KEY]["prepared_artifact_id"] == p1_id
+            assert base_payload[GUARD_KEY]["selected_prepared_artifact_id"] == p2_id
+            # Baseline: valid guard passes cleanly.
+            validate_automatic_narration_refresh(db, sid, base_payload, settings_svc)
+
+        # 1. Mismatched preparation_guard is rejected.
+        bad_guard_payload = deepcopy(base_payload)
+        bad_guard_payload[GUARD_KEY]["preparation_guard"] = "stale-guard-digest"
+        with services.database.session() as db:
+            with pytest.raises(
+                RevisionConflict,
+                match="The selected speech plan, text, or settings changed during narration preparation.",
+            ):
+                validate_automatic_narration_refresh(
+                    db, sid, bad_guard_payload, settings_svc
+                )
+
+        # 2. Isolate lines 160-177: soft-delete selected_prepared_artifact_id (p2)
+        # while refreshing preparation_guard so line 147 passes and line 165 rejects.
+        with services.database.immediate_session() as db:
+            db.get(m.Artifact, p2_id).state = "deleted"
+        with services.database.session() as db:
+            refreshed_payload = deepcopy(base_payload)
+            refreshed_payload[GUARD_KEY]["preparation_guard"] = preparation_guard(db, sid)
+            with pytest.raises(
+                RevisionConflict,
+                match="The source text changed during narration preparation.",
+            ):
+                validate_automatic_narration_refresh(
+                    db, sid, refreshed_payload, settings_svc
+                )
+    finally:
+        services.database.dispose()

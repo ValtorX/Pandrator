@@ -412,3 +412,59 @@ def test_a_changed_text_setting_names_the_segmentation_fields(book):
     assert mismatch["changed_fields"] == ["audiobook_chunk_budget", "max_sentence_length"]
     assert mismatch["stored"]["max_sentence_length"] == 80
     assert mismatch["current"]["max_sentence_length"] == 40
+
+
+def test_non_utf8_cleaned_text_returns_friendly_unavailable_reason(book):
+    _voiced_book(book)
+    book.source_path.write_bytes(b"\xff\xfe\x00\x80")
+    impact = _count(book)
+    assert impact == {
+        "available": False,
+        "reason": "The cleaned text file could not be read.",
+        "blocks": None,
+        "blocks_with_audio": None,
+        "blocks_losing_audio": None,
+        "blocks_recut": None,
+    }
+
+
+def test_corrupt_persisted_chunking_settings_report_unverifiable_instead_of_500(book):
+    _voiced_book(book)
+    with book.database.immediate_session() as session:
+        setting = session.get(m.SessionSetting, (book.sid, "text"))
+        assert setting is not None
+        setting.value_json = {
+            **dict(setting.value_json or {}),
+            "audiobook_chunking": "corrupt-mode",
+        }
+    mismatches = _mismatches(book)
+    mismatch = next(item for item in mismatches if item["stage"] == "prepare_text")
+    assert mismatch["reasons"] == ["settings_unverifiable"]
+
+
+def test_short_paragraph_words_is_ignored_when_sentence_appending_is_off(book):
+    _text_settings(
+        book,
+        max_sentence_length=80,
+        enable_sentence_appending=False,
+        audiobook_short_paragraph_words=0,
+    )
+    prepared = _prepare(book)
+    with book.database.session() as session:
+        art = session.get(m.Artifact, prepared["artifact_id"])
+        assert art is not None
+        prep_settings = (art.metadata_json or {}).get("preparation_settings") or {}
+        assert "audiobook_short_paragraph_words" not in prep_settings
+    _text_settings(
+        book,
+        max_sentence_length=80,
+        enable_sentence_appending=False,
+        audiobook_short_paragraph_words=2,
+    )
+    assert [item for item in _mismatches(book) if item["stage"] == "prepare_text"] == []
+    prepared_with_two = _prepare(book)
+    with book.database.session() as session:
+        art2 = session.get(m.Artifact, prepared_with_two["artifact_id"])
+        assert art2 is not None
+        prep_settings_2 = (art2.metadata_json or {}).get("preparation_settings") or {}
+        assert "audiobook_short_paragraph_words" not in prep_settings_2
