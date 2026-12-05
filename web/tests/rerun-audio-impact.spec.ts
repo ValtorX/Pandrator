@@ -1,4 +1,10 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Route
+} from '@playwright/test';
 
 // Run again on Segment narration: the confirmation opens at once, fills in
 // the blocks a re-run would leave without audio, and starts one run however
@@ -104,6 +110,16 @@ async function openSession(page: Page) {
   return id;
 }
 
+async function expandStageCard(card: Locator) {
+  const toggle = card.getByTestId('stage-disclosure-toggle');
+  await expect(async () => {
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+      await toggle.click();
+    }
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  }).toPass({ timeout: 10_000 });
+}
+
 async function gotoSegmentNarration(page: Page, id: string) {
   await page.goto(`/sessions/${id}`);
   await expect(page.getByTestId('session-workflow-root')).toHaveAttribute(
@@ -115,9 +131,7 @@ async function gotoSegmentNarration(page: Page, id: string) {
     has: page.getByRole('heading', { name: 'Segment narration', exact: true })
   });
   // A completed stage starts folded; Run again is in its details.
-  const toggle = card.getByTestId('stage-disclosure-toggle');
-  await toggle.click();
-  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expandStageCard(card);
   return card.getByRole('button', { name: 'Run again', exact: true });
 }
 
@@ -422,9 +436,7 @@ test('a stale Segment narration audio count does not leak into another stages co
   const cleanCard = page.locator('article').filter({
     has: page.getByRole('heading', { name: 'Clean source', exact: true })
   });
-  const cleanToggle = cleanCard.getByTestId('stage-disclosure-toggle');
-  await cleanToggle.click();
-  await expect(cleanToggle).toHaveAttribute('aria-expanded', 'true');
+  await expandStageCard(cleanCard);
   await cleanCard
     .getByRole('button', { name: 'Run again', exact: true })
     .click();
