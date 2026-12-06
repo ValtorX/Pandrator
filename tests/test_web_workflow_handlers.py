@@ -234,6 +234,38 @@ class WebWorkflowHandlerTests(unittest.TestCase):
             self.assertEqual([source.id], list(db.scalars(select(Artifact.id))))
         self.assertFalse(list(self.session_dir.rglob("prepared_narration.json")))
 
+    def test_prepare_text_cancellation_before_segmentation_writes_nothing(self):
+        source_path = self.session_dir / "early-cancel-preparation.txt"
+        source_path.write_text("Original narration.", encoding="utf-8")
+        source = self.artifacts.register(source_path, kind="text", role="clean_text", session_id=self.session.id)
+        for with_plan in (False, True):
+            with self.subTest(with_plan=with_plan):
+                revision_id = None
+                segment_ids: list[str] = []
+                if with_plan:
+                    revision_id, segment_ids = self.handlers._store_generation_plan(
+                        self.session.id, [{"text": "Existing narration."}], settings={}
+                    )
+                cancel = threading.Event()
+                cancel.set()
+                details: list[str | None] = []
+                with mock.patch("pandrator.logic.text_preprocessor.preprocess_text") as preprocess:
+                    result = self.handlers.prepare_text(
+                        {"session_id": self.session.id, "source_artifact_id": source.id},
+                        lambda _value, detail=None, details=details: details.append(detail),
+                        cancel,
+                    )
+                self.assertEqual({}, result)
+                # The cancel was read where segmentation would start.
+                self.assertEqual("Segmenting narration", details[-1])
+                preprocess.assert_not_called()
+                with self.database.session() as db:
+                    plan = db.scalar(select(GenerationPlan).where(GenerationPlan.session_id == self.session.id))
+                    self.assertEqual(revision_id, plan.active_revision_id if plan else None)
+                    self.assertEqual(segment_ids, list(db.scalars(select(GenerationSegment.id))))
+                    self.assertEqual([source.id], list(db.scalars(select(Artifact.id))))
+                self.assertFalse(list(self.session_dir.rglob("prepared_narration.json")))
+
     def test_standalone_source_context_cleans_txt_with_parent_edges(self):
         from pandrator.web import workflow_handlers
         from pandrator.web.workflow_source import SourceWorkflowContext, clean_source
