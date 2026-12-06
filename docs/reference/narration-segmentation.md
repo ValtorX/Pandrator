@@ -101,7 +101,8 @@ words, such as a name or a point-of-view heading on a line of its own, in one ta
 with the paragraph after it, joined by a space. A voice reads a one-word block
 badly: the take runs long with a tail, and the join to the next take can click. The
 setting is a whole number from 0 to 10 and is **0 (off)** by default, so a book is
-cut as before until you set it; set 2 to join one- and two-word paragraphs. A short
+cut as before until you set it; set 2 to join one- and two-word paragraphs. The join
+has no effect while sentence appending, which joins short sentences, is off. A short
 paragraph joins only the next paragraph of the same chapter, with no scene break
 between them, and only when neither paragraph has a quotation mark (an apostrophe
 inside a word does not count) or an opening dialogue dash, and both have at

@@ -68,7 +68,7 @@
         section="text"
         name="audiobook_short_paragraph_words"
         label="Join short paragraphs (words)"
-        description="A paragraph of at most this many words, such as a name on a line of its own, is read in one take with the paragraph after it, so it is not voiced alone. It never joins across a chapter or a scene break, or a paragraph with quotation marks or opening dialogue dashes. 0 turns it off."
+        description="A paragraph of at most this many words, such as a name on a line of its own, is read in one take with the paragraph after it, so it is not voiced alone. It never joins across a chapter or a scene break, or a paragraph with quotation marks or opening dialogue dashes. 0 turns it off. The join has no effect while sentence appending, which joins short sentences, is off."
       />
       <input
         class="input mt-2 w-full"

@@ -1,6 +1,8 @@
 """Focused contract tests for the parameter explanation registry."""
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -80,6 +82,23 @@ def test_key_semantics_and_known_caveats_are_explained():
     ]
     assert "DeepL" in PARAMETER_DEFINITIONS["translation"]["backend"]["description"]
     assert PARAMETER_DEFINITIONS["source_cleaning"]["pdf_ocr_dpi"]["maximum"] == 400
+
+
+def test_short_paragraph_join_says_it_needs_sentence_appending_everywhere_it_is_explained():
+    phrase = "has no effect while sentence appending, which joins short sentences, is off"
+    root = Path(__file__).resolve().parents[1]
+    sources = {
+        "parameter description": PARAMETER_DEFINITIONS["text"]["audiobook_short_paragraph_words"][
+            "description"
+        ],
+        "reference doc": (root / "docs" / "reference" / "narration-segmentation.md").read_text(
+            encoding="utf-8"
+        ),
+    }
+    # The inline help in NarrationPackingSettings.svelte is checked by
+    # web/unit-tests/narration-packing-help.test.mjs.
+    for name, text in sources.items():
+        assert phrase in re.sub(r"\s+", " ", text), name
 
 
 def test_items_follow_setting_section_and_default_insertion_order():
