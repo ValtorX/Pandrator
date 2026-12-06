@@ -106,6 +106,11 @@ paragraph joins only the next paragraph of the same chapter, with no scene break
 between them, and only when neither paragraph has a quotation mark (an apostrophe
 inside a word does not count) or an opening dialogue dash, and both have at
 least one letter. A row of symbols is neither joined nor joined to, and a short last paragraph stays alone.
+In scripts written without spaces between words, each Chinese or Japanese
+character counts as a word, and so does each letter cluster (a letter with its
+vowel and tone marks) in Thai, Lao, Khmer, Burmese and Tibetan. That counts more
+words than a dictionary would, so in those scripts only a very short paragraph
+joins the next one.
 Two short paragraphs in a row join the next paragraph together. The joined block
 is the next paragraph's first block and takes that block's pause: the sentence
 pause when the paragraph continues in another block, the paragraph pause when it

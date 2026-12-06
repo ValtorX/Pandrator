@@ -658,22 +658,34 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
 _JOIN_NEXT_PARAGRAPH_KEY = "_join_next_paragraph"
 
 
-_CJK_CHARACTER = regex.compile(r"[\p{Han}\p{Hiragana}\p{Katakana}]")
+# Scripts written without spaces between words. Han, Hiragana and Katakana count by
+# character; the others by grapheme cluster, because their characters include
+# vowel and tone marks that are not words of their own. Only a cluster that starts
+# with a letter or mark counts: their digits and punctuation count like any other
+# run, so a number is one word and a closing mark is none.
+_UNSPACED_WORD_UNIT = regex.compile(
+    r"[\p{Han}\p{Hiragana}\p{Katakana}]"
+    r"|(?=[\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}\p{Tibetan}\p{Yi}\p{Tai_Tham}"
+    r"\p{New_Tai_Lue}\p{Javanese}\p{Balinese}])(?=[\p{L}\p{M}])\X"
+)
 
 
 def _paragraph_word_count(text: str) -> int:
     """Words in a paragraph.
 
-    Each Han, Hiragana or Katakana character counts as one word, as these scripts
-    are written without spaces; any other run of letters or digits between spaces
-    counts as one, Hangul included, since Korean separates its words.
+    Each Han, Hiragana or Katakana character and each letter cluster of Thai, Lao,
+    Khmer, Burmese, Tibetan, Yi, Tai Tham, New Tai Lue, Javanese or Balinese counts
+    as one word, as these scripts are written without spaces. A cluster is shorter than a dictionary word, so the count runs high and
+    a long paragraph is never taken for a short one. Any other run of letters or
+    digits between spaces counts as one, Hangul included, since Korean separates
+    its words.
     """
     others = (
         run
-        for run in _CJK_CHARACTER.sub(" ", text).split()
+        for run in _UNSPACED_WORD_UNIT.sub(" ", text).split()
         if any(character.isalnum() for character in run)
     )
-    return len(_CJK_CHARACTER.findall(text)) + sum(1 for _ in others)
+    return len(_UNSPACED_WORD_UNIT.findall(text)) + sum(1 for _ in others)
 
 
 def _drop_join_flag(rows: list[dict]) -> None:

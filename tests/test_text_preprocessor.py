@@ -12,6 +12,7 @@ from pandrator.logic.text_preprocessor import (
     _coalesce_nonterminal_sentence_splits,
     _ensure_line_terminal_punctuation,
     _get_sentence_splitter,
+    _paragraph_word_count,
     _parallel_preprocess_text,
     _split_with_sentence_splitter,
     append_short_sentences,
@@ -1387,6 +1388,34 @@ class ShortParagraphJoinTests(unittest.TestCase):
             [row["original_sentence"] for row in rows],
             [long_line, name + long_line],
         )
+
+    def test_unspaced_scripts_count_each_grapheme_cluster_as_a_word(self):
+        # One space-free run of letters would count as a single word, so every
+        # paragraph would be short and join the next one.
+        cases = {
+            "th": "สวัสดีครับวันนี้อากาศดีมาก",
+            "lo": "ສະບາຍດີມື້ນີ້ອາກາດດີຫຼາຍ",
+            "km": "សួស្តីថ្ងៃនេះអាកាសធាតុល្អណាស់",
+            "my": "မင်္ဂလာပါဒီနေ့ရာသီဥတုကောင်းပါတယ်",
+            "bo": "བཀྲ་ཤིས་བདེ་ལེགས་ཉིན་མོ་འདི་གནམ་གཤིས་ཡག་པོ་འདུག",
+        }
+        for language, paragraph in cases.items():
+            with self.subTest(language=language):
+                self.assertEqual(
+                    self.texts(f"{paragraph}\n\n{paragraph}", language=language),
+                    [f"{paragraph}.", f"{paragraph}."],
+                )
+                self.assertGreater(_paragraph_word_count(paragraph), 2)
+
+    def test_unspaced_script_digits_and_punctuation_are_not_counted_per_cluster(self):
+        self.assertEqual(_paragraph_word_count("๑๒๓๔๕"), 1)
+        self.assertEqual(_paragraph_word_count("ก๚"), 1)
+        self.assertEqual(_paragraph_word_count("က။"), 1)
+
+    def test_a_short_unspaced_script_paragraph_still_joins_the_next_one(self):
+        rows = self.texts("ก\n\nสวัสดีครับวันนี้อากาศดีมาก", language="th")
+
+        self.assertEqual(rows, ["ก. สวัสดีครับวันนี้อากาศดีมาก."])
 
     def test_a_next_paragraph_that_yields_no_rows_leaves_the_short_one_alone(self):
         # "\u0241" (Latin capital letter glottal stop) is alphabetic so
