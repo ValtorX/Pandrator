@@ -15,7 +15,12 @@ const built = await build({
   format: 'esm',
   loader: { '.json': 'json' }
 });
-const { compareSettingOrder, settingLabel, settingApplies } = await import(
+const {
+  compareSettingOrder,
+  numberPresentation,
+  settingLabel,
+  settingApplies
+} = await import(
   `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`
 );
 
@@ -93,5 +98,26 @@ test("the Settings panel's audio list shows the chapter pauses and the scene pau
     'chapter_title_silence_ms',
     'scene_silence_ms',
     'scene_heading_silence_ms'
+  ]);
+});
+
+test('the Settings screen labels the short-paragraph join, limits it to 0 to 10 and places it after the dialogue flow', () => {
+  assert.equal(
+    settingLabel('audiobook_short_paragraph_words'),
+    'Join short paragraphs (words)'
+  );
+  const presentation = numberPresentation('audiobook_short_paragraph_words');
+  assert.equal(presentation.min, 0);
+  assert.equal(presentation.max, 10);
+  assert.equal(presentation.step, 1);
+  const ordered = [
+    'disable_paragraph_detection',
+    'audiobook_short_paragraph_words',
+    'audiobook_dialogue_flow'
+  ].sort((left, right) => compareSettingOrder('text', left, right));
+  assert.deepEqual(ordered, [
+    'audiobook_dialogue_flow',
+    'audiobook_short_paragraph_words',
+    'disable_paragraph_detection'
   ]);
 });
