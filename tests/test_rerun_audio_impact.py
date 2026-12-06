@@ -20,6 +20,7 @@ import pytest
 from sqlalchemy import select
 
 from pandrator.web import models as m
+from pandrator.web import rerun_audio_impact
 from pandrator.web.api import create_app
 from pandrator.web.auth import BootstrapTokenStore
 from pandrator.web.rerun_audio_impact import prepare_text_audio_impact
@@ -468,3 +469,138 @@ def test_short_paragraph_words_is_ignored_when_sentence_appending_is_off(book):
         assert art2 is not None
         prep_settings_2 = (art2.metadata_json or {}).get("preparation_settings") or {}
         assert "audiobook_short_paragraph_words" not in prep_settings_2
+
+
+class _Counts:
+    """Direct counts on threads, with the segmenter held until the test lets it go."""
+
+    def __init__(self, case: SimpleNamespace) -> None:
+        self.case = case
+        self.gate = threading.Event()
+        self.started = threading.Event()
+        self.limits: list[int] = []
+        self.languages: list[str] = []
+        self.failure: Exception | None = None
+        self.results: list[dict[str, Any]] = []
+        self.threads: list[threading.Thread] = []
+        case.segmenter.side_effect = self.segment
+
+    def segment(self, text: str, options: dict[str, Any], progress_callback: Any = None):
+        first = not self.limits
+        self.limits.append(int(options["max_sentence_length"]))
+        self.languages.append(str(options.get("language")))
+        if first:
+            self.started.set()
+            assert self.gate.wait(30), "the held segmentation was never released"
+            if self.failure is not None:
+                raise self.failure
+        return _packed(text, options, progress_callback)
+
+    def count(self) -> dict[str, Any]:
+        services = self.case.services
+        return rerun_audio_impact.prepare_text_audio_impact(
+            services["workflows"], services["workflow_handlers"], self.case.sid
+        )
+
+    def start(self, *, route: bool = False) -> threading.Thread:
+        """Count on a thread, through the HTTP route or the service."""
+        count = (lambda: _count(self.case)) if route else self.count
+        thread = threading.Thread(target=lambda: self.results.append(count()), daemon=True)
+        thread.start()
+        self.threads.append(thread)
+        return thread
+
+    def wait_for_waiters(self, waiters: int) -> None:
+        deadline = threading.Event()
+        for _ in range(600):
+            with rerun_audio_impact._flights_lock:
+                joined = sum(flight.waiters for flight in rerun_audio_impact._flights.values())
+            if joined >= waiters:
+                return
+            deadline.wait(0.05)
+        raise AssertionError("the second count never joined the first")
+
+    def finish(self) -> None:
+        self.gate.set()
+        for thread in self.threads:
+            thread.join(30)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("failing", [False, True])
+def test_overlapping_counts_share_one_segmentation(book, failing):
+    _voiced_book(book)
+    _text_settings(book, max_sentence_length=40)
+    counts = _Counts(book)
+    if failing:
+        counts.failure = OSError(f"Failed reading {book.source_path}.")
+    book.segmenter.reset_mock()
+    try:
+        counts.start()
+        assert counts.started.wait(30)
+        # A request through the route joins the count like a direct one.
+        counts.start(route=True)
+        counts.wait_for_waiters(1)
+        counts.start()
+        counts.wait_for_waiters(2)
+    finally:
+        counts.finish()
+    assert counts.limits == [40]
+    assert len(counts.results) == 3
+    assert counts.results[0] == counts.results[1] == counts.results[2]
+    if failing:
+        assert counts.results[0]["available"] is False
+        # Not the fallback a waiter would see if the leader's result were lost.
+        assert counts.results[0]["reason"] == "The cleaned text file could not be read."
+        assert str(book.session_dir) not in counts.results[0]["reason"]
+    else:
+        assert counts.results[0]["available"] is True
+        assert 0 < counts.results[0]["blocks_losing_audio"]
+    # Nothing is kept once the count ends: the next count segments again.
+    assert rerun_audio_impact._flights == {}
+    book.segmenter.side_effect = _packed
+    calls = book.segmenter.call_count
+    assert _count(book)["available"] is True
+    assert book.segmenter.call_count == calls + 1
+
+
+def test_a_count_after_a_settings_change_makes_its_own_segmentation(book):
+    _voiced_book(book)
+    _text_settings(book, max_sentence_length=40)
+    counts = _Counts(book)
+    book.segmenter.reset_mock()
+    try:
+        first = counts.start()
+        assert counts.started.wait(30)
+        _text_settings(book, max_sentence_length=60)
+        # The first count is still held; this one has other settings, so it must
+        # finish without waiting for the first.
+        second = counts.start()
+        second.join(30)
+        assert not second.is_alive(), "the count with other settings joined the held one"
+        assert first.is_alive()
+    finally:
+        counts.finish()
+    assert counts.limits == [40, 60]
+    assert [result["available"] for result in counts.results] == [True, True]
+
+
+def test_a_count_after_a_source_language_change_makes_its_own_segmentation(book):
+    _voiced_book(book)
+    _text_settings(book, max_sentence_length=40)
+    counts = _Counts(book)
+    book.segmenter.reset_mock()
+    try:
+        first = counts.start()
+        assert counts.started.wait(30)
+        with book.database.session() as db:
+            db.get(m.SessionRecord, book.sid).source_language = "de"
+        # Segmentation reads the language before it starts, so this count must
+        # not join the held one.
+        second = counts.start()
+        second.join(30)
+        assert not second.is_alive(), "the count in another language joined the held one"
+        assert first.is_alive()
+    finally:
+        counts.finish()
+    assert counts.languages == ["en", "de"]

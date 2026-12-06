@@ -7,11 +7,19 @@ revision's blocks are matched by the store's matcher, with the owner's edits
 carried as it carries them. A block the matcher keeps keeps its take; every
 other block that has one is counted. A block that is not kept may still
 inherit its take afterwards, so the count is what a run loses at most.
+
+Counts that overlap for the same session, active revision and settings share
+one segmentation: the first request makes the count, and the others wait for it
+and return its result. A finished count is not kept.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import threading
+from collections.abc import Callable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
@@ -99,7 +107,100 @@ def _reason(error: Exception) -> str:
     return "The text could not be segmented."
 
 
+class _Flight:
+    """One count that is running, and the requests waiting for its result."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: dict[str, Any] = _unavailable("The text could not be segmented.")
+        self.waiters = 0
+
+
+_flights: dict[tuple[str, str, str], _Flight] = {}
+_flights_lock = threading.Lock()
+
+
+def _flight_key(
+    workflows: WorkflowService, handlers: WorkflowHandlers, session_id: str
+) -> tuple[str, str, str] | None:
+    """What makes two counts the same: session, active revision, settings and source.
+
+    The source language and workflow kind count too, as segmentation reads them
+    before it starts. The plan, its takes and edits, and the cast are read once
+    the text is cut, so a request that joins sees them as they are then.
+    ``None`` when the key cannot be built; that count runs on its own and
+    reports its own failure.
+    """
+    try:
+        with handlers.database.snapshot_session() as session:
+            active_id = _active_revision(session, session_id)
+            # Without a take the count segments nothing, so it needs no flight.
+            if not active_id or not _blocks_with_audio(
+                session, _listed_blocks(session, active_id)
+            ):
+                return None
+        payload = workflows.resolve_stage(session_id, AUDIO_IMPACT_STAGE).payload
+        record = handlers._session_record(session_id)
+        identity = json.dumps(
+            {
+                "settings": payload.get("settings"),
+                "snapshot": payload.get("resolved_settings_snapshot"),
+                "source_artifact_id": payload.get("source_artifact_id"),
+                "source_language": record.source_language,
+                "workflow_kind": record.workflow_kind,
+            },
+            sort_keys=True,
+            default=str,
+        )
+    except Exception:
+        logger.info(
+            "The Segment narration audio count runs without joining others.", exc_info=True
+        )
+        return None
+    return session_id, active_id, hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _single_flight(
+    key: tuple[str, str, str], count: Callable[[], dict[str, Any]]
+) -> dict[str, Any]:
+    """Make the count, or wait for the same count already running and copy its result."""
+    with _flights_lock:
+        flight = _flights.get(key)
+        leader = flight is None
+        if flight is None:
+            flight = _flights[key] = _Flight()
+        else:
+            flight.waiters += 1
+    if not leader:
+        flight.done.wait()
+        return deepcopy(flight.result)
+    try:
+        flight.result = count()
+        return deepcopy(flight.result)
+    finally:
+        # A count that raised leaves the waiters its "could not be segmented" result.
+        with _flights_lock:
+            del _flights[key]
+        flight.done.set()
+
+
 def prepare_text_audio_impact(
+    workflows: WorkflowService, handlers: WorkflowHandlers, session_id: str
+) -> dict[str, Any]:
+    """Count the active revision's voiced blocks a Segment narration run would re-cut.
+
+    Overlapping counts for the same session, active revision and settings are one
+    count; see the module docstring.
+    """
+    key = _flight_key(workflows, handlers, session_id)
+
+    def count() -> dict[str, Any]:
+        return _count_audio_impact(workflows, handlers, session_id)
+
+    return count() if key is None else _single_flight(key, count)
+
+
+def _count_audio_impact(
     workflows: WorkflowService, handlers: WorkflowHandlers, session_id: str
 ) -> dict[str, Any]:
     """Count the active revision's voiced blocks a Segment narration run would re-cut.
