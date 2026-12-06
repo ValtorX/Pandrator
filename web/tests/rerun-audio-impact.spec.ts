@@ -173,15 +173,75 @@ test('the confirmation counts the blocks a re-run would leave without audio', as
   await expect(line).toHaveText(
     'Counting the blocks that would lose their audio…'
   );
-  // Run stays available while the count is made.
+  // Run stays available while the count is made, and says it will not wait.
+  await expect(
+    dialog.getByRole('button', { name: 'Run without waiting for the count' })
+  ).toBeEnabled();
   await expect(
     dialog.getByRole('button', { name: 'Run and switch when ready' })
-  ).toBeEnabled();
+  ).toHaveCount(0);
   count.release();
   await expect(line).toHaveText(
     'Up to 2 blocks of the 5157 with audio would be cut again and lose their audio. They need to be generated again.'
   );
+  await expect(
+    dialog.getByRole('button', { name: 'Run and switch when ready' })
+  ).toBeEnabled();
+  await expect(
+    dialog.getByRole('button', { name: 'Run without waiting for the count' })
+  ).toHaveCount(0);
   expect(impactRequests).toEqual(['', '?audio=1']);
+});
+
+test('Run can be confirmed while the count is still being made', async ({
+  page
+}) => {
+  const id = await openSession(page);
+  const count = held();
+  await page.route(
+    `**/api/v1/sessions/${id}/stages/prepare_text/impact*`,
+    async (route: Route) => {
+      if (new URL(route.request().url()).searchParams.get('audio') !== '1')
+        return route.fulfill({ json: plainImpact });
+      await count.released;
+      return route.fulfill({ json: plainImpact });
+    }
+  );
+  const bodies: unknown[] = [];
+  await page.route(
+    `**/api/v1/sessions/${id}/stages/prepare_text/run`,
+    (route: Route) => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill({
+        status: 409,
+        json: {
+          error: {
+            code: 'stage_already_running',
+            message: 'Segment narration is already queued or running.',
+            details: null,
+            request_id: 'request-3'
+          }
+        }
+      });
+    }
+  );
+  const runAgain = await gotoSegmentNarration(page, id);
+  await runAgain.click();
+  const dialog = page.getByRole('dialog', {
+    name: 'Run segment narration again?'
+  });
+  await expect(dialog.getByTestId('rerun-audio-impact')).toHaveText(
+    'Counting the blocks that would lose their audio…'
+  );
+  const runNow = dialog.getByRole('button', {
+    name: 'Run without waiting for the count'
+  });
+  await expect(runNow).toBeEnabled();
+  await runNow.click();
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => bodies.length).toBe(1);
+  expect(bodies).toEqual([{}]);
+  count.release();
 });
 
 test('a count that cannot be made says so and still allows the run', async ({

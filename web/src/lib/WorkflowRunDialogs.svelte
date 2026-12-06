@@ -253,7 +253,10 @@
           disabled={runPending}
           class="flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
         >
-          <Play size={16} /> Run and switch when ready
+          <Play size={16} />
+          {pendingRun.countingAudio
+            ? 'Run without waiting for the count'
+            : 'Run and switch when ready'}
         </button>
       </div>
     </section>
