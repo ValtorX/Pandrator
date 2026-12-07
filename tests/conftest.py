@@ -73,6 +73,25 @@ def _forget_service_catalogue_builds() -> None:
         module.clear_service_catalogue_memo()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _private_audio_cpp_lock(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Keep every test off the machine-wide audio.cpp lock.
+
+    ``_lock_path()`` is under the user's home folder, which a Pandrator app
+    running on the same machine shares. A test that reaches the lock while the
+    app holds it waits for it, or on Windows fails to read it. Each test session
+    (each xdist worker) gets a lock file of its own instead. Tests that need a
+    lock of their own still patch ``_lock_path`` over this one. The module
+    imports only the standard library, so importing it here is cheap.
+    """
+    from pandrator.logic import audio_cpp_execution
+
+    path = tmp_path_factory.mktemp("audio-cpp-lock") / "audio-cpp.lock"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(audio_cpp_execution, "_lock_path", lambda: path)
+        yield
+
+
 @pytest.fixture
 def host_execution_actor() -> Iterator[None]:
     """Explicit host provenance for standalone command and workflow tests."""
