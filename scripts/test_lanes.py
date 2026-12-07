@@ -55,6 +55,7 @@ TEST_LANES: dict[str, tuple[str, ...]] = {
         "tests/test_model_catalogue_identities.py",
         "tests/test_model_catalogue_api.py",
         "tests/test_audio_cpp_execution.py",
+        "tests/test_audio_cpp_lock_isolation.py",
         "tests/test_tts_endpoint_transport.py",
         "tests/test_tts_retry.py",
         "tests/test_tts_io_policy.py",
