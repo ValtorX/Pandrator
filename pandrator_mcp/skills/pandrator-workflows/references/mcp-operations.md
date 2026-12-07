@@ -187,10 +187,14 @@ instead of substituting current settings. Returned origins make this explicit.
 2. Execute the reviewed generation plan and wait for terminal work.
 3. Inspect `pandrator_list_generation_runs` and
    `pandrator_list_generation_segments`. Use
-   `pandrator_update_generation_segment` for actual text, voice, language, or manual pause changes,
+   `pandrator_update_generation_segment` for actual text, voice, language, manual pause or
+   scene mark (`scene_break_after`, `scene_heading`) changes,
    `pandrator_regenerate_segments` for new takes, and `pandrator_select_take`
    for selection. Timing/block changes may require
-   `pandrator_revise_speech_block_plan`; inspect its contract first.
+   `pandrator_revise_speech_block_plan`; inspect its contract first. To give a
+   voiced book scene pauses, `pandrator_preview_scene_breaks` lists its separator
+   and heading-style rows; `pandrator_mark_scene_breaks` with the preview's
+   `detection_hash` marks them in place, keeping every take, then re-assemble.
 4. Assemble the selected completed run with
    `pandrator_assemble_generation_run` and wait for it to finish.
 5. Create one `pandrator_plan_export_variant` per requested output, inspect

@@ -34,6 +34,7 @@ from .quick_transcription_schemas import (
 )
 from .repair_batch_openapi import repair_batch_paths
 from .repair_batch_schemas import RepairBatchUndoRequest
+from .scene_break_openapi import SCENE_BREAK_SCHEMAS, scene_break_paths
 from .schemas import SCHEMA_MODELS
 from .session_flow_routes import FLOW_SCHEMAS, session_flow_paths
 from .session_purge_job_openapi import SESSION_PURGE_JOB_SCHEMAS, session_purge_job_paths
@@ -73,6 +74,7 @@ def build_openapi_document() -> dict:
         **PERFORMANCE_SCHEMAS,
         **GENERATION_CONTROL_SCHEMAS,
         **GENERATION_RECAST_SCHEMAS,
+        **SCENE_BREAK_SCHEMAS,
         "GenerationSummary": GenerationSummary,
         "GoogleVoiceDesignCreate": GoogleVoiceDesignCreate,
         **AUDIOBOOK_SCHEMAS,
@@ -4294,6 +4296,7 @@ def build_openapi_document() -> dict:
     paths.update(comparison_export_paths())
     paths.update(generation_control_paths())
     paths.update(generation_recast_paths())
+    paths.update(scene_break_paths())
     paths.update(export_audio_paths())
     paths.update(audiobook_paths())
     paths.update(speech_selection_paths())

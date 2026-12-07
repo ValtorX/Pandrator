@@ -3368,6 +3368,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/scene-breaks/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark the previewed scene breaks in place */
+        post: operations["applySceneBreaks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/scene-breaks/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** List the scene headings, break blocks and separator rows the rule finds */
+        post: operations["previewSceneBreaks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/settings/resolve": {
         parameters: {
             query?: never;
@@ -7147,8 +7181,20 @@ export interface components {
              */
             removed?: boolean | null;
             /**
+             * Scene Break After
+             * @description True marks a scene break after this block, so it takes at least the scene pause (scene_silence_ms); false clears the mark. Sent alone (or with silence_after_ms or marked) on the active plan revision, it is written in place like a pause edit; with any other change it is refused.
+             * @default null
+             */
+            scene_break_after?: boolean | null;
+            /**
+             * Scene Heading
+             * @description True marks this block as a scene heading, so it takes at least the heading pause (scene_heading_silence_ms); false clears the mark. Written in place like scene_break_after, and refused with any other change.
+             * @default null
+             */
+            scene_heading?: boolean | null;
+            /**
              * Silence After Ms
-             * @description The block's manual pause after it, in milliseconds (0-60000); it overrides the pause rules. Null clears it, so the rules apply again. Changed alone (or with marked) on the active plan revision, it keeps the block, the revision and their audio: the audio needs only re-assembly, and a reviewed revision reads as unreviewed until it is reviewed again.
+             * @description The block's manual pause after it, in milliseconds (0-60000); it overrides the pause rules. Null clears it, so the rules apply again. Changed alone, or only with marked, scene_break_after or scene_heading, on the active plan revision, it keeps the block, the revision and their audio: the audio needs only re-assembly, and a reviewed revision reads as unreviewed until it is reviewed again.
              * @default null
              */
             silence_after_ms?: number | null;
@@ -9419,6 +9465,14 @@ export interface components {
             index_artifact_id: string;
             /** Pth Artifact Id */
             pth_artifact_id: string;
+        };
+        /** SceneBreakApplyRequest */
+        SceneBreakApplyRequest: {
+            /**
+             * Detection Hash
+             * @description The detection_hash of the preview being applied.
+             */
+            detection_hash: string;
         };
         /** SessionCreate */
         SessionCreate: {
@@ -22096,6 +22150,88 @@ export interface operations {
         responses: {
             /** @description Session restored */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    applySceneBreaks: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SceneBreakApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description The marks written and those already set */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Project not found, or it has no speech plan yet */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The speech plan or its scene breaks changed since the preview */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    previewSceneBreaks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The marks the rule finds and a detection hash; nothing is written */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Project not found, or it has no speech plan yet */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -745,6 +745,92 @@ def test_scene_rules_skip_subtitle_cues(case):
         assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [700, 700, 700]
 
 
+# Epic 7 story 1: a block's scene marks in its speech plan, set in place on a voiced book.
+
+
+def _mark(row, **marks):
+    row.speech_plan_json = {**(row.speech_plan_json or {}), **marks}
+
+
+def test_scene_marks_get_the_scene_and_heading_pauses(case):
+    with case["services"]["database"].session() as session:
+        segments = _chapter_rows(session, case, kinds=("speech", "speech", "speech"))
+        _mark(segments[0], scene_break_after=True)
+        _mark(segments[1], scene_heading=True)
+        assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [2000, 1000, 700]
+        # A heading block keeps its paragraph kind; the mark alone gives its pause.
+        assert segments[1].node_kind == "speech"
+        # Cleared marks give the pause the rules give without them.
+        segments[0].speech_plan_json = {"scene_break_after": False}
+        segments[1].speech_plan_json = {}
+        assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [700, 700, 700]
+        # Only a JSON true is a mark.
+        segments[0].speech_plan_json = {"scene_break_after": 1}
+        segments[1].speech_plan_json = {"scene_heading": "true"}
+        assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [700, 700, 700]
+
+
+def test_scene_marks_meet_the_other_rules_at_the_longest_pause(case):
+    with case["services"]["database"].session() as session:
+        segments = _chapter_rows(session, case, kinds=("speech", "chapter_marker", "speech"))
+        _mark(segments[0], scene_break_after=True)
+        # Before a chapter marker the chapter pause wins when longer, the scene pause otherwise.
+        assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [3000, 1750, 700]
+        audio = SCENE_AUDIO | {"chapter_silence_ms": 1500}
+        assert _frozen_pauses(session, case, audio)[0] == [2000, 1750, 700]
+
+        segments = _chapter_rows(session, case, kinds=("speech", "speech", "speech"))
+        _mark(segments[0], scene_break_after=True, pause_kind="paragraph")
+        _mark(segments[1], scene_heading=True, pause_kind="paragraph")
+        # A longer regular pause wins over both marks.
+        audio = SCENE_AUDIO | {"paragraph_silence_ms": 2500}
+        assert _frozen_pauses(session, case, audio)[0] == [2500, 2500, 700]
+        # Both marks on one block: the longer of the two pauses.
+        _mark(segments[0], scene_heading=True)
+        assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [2000, 1000, 700]
+        audio = SCENE_AUDIO | {"scene_heading_silence_ms": 2600}
+        assert _frozen_pauses(session, case, audio)[0] == [2600, 2600, 700]
+
+
+def test_manual_pause_overrides_the_scene_marks(case):
+    with case["services"]["database"].session() as session:
+        segments = _chapter_rows(session, case, kinds=("speech", "speech", "speech"))
+        _mark(segments[0], scene_break_after=True, silence_override_ms=300)
+        _mark(segments[1], scene_heading=True, silence_override_ms=0)
+        assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [300, 0, 700]
+
+
+def test_scene_marks_skip_subtitle_cues_and_need_the_scene_settings(case):
+    with case["services"]["database"].session() as session:
+        segments = _chapter_rows(session, case, kinds=("subtitle_cue", "subtitle_cue", "speech"))
+        _mark(segments[0], scene_break_after=True)
+        _mark(segments[1], scene_heading=True)
+        assert _frozen_pauses(session, case, SCENE_AUDIO)[0] == [700, 700, 700]
+        segments = _chapter_rows(session, case, kinds=("speech", "speech", "speech"))
+        _mark(segments[0], scene_break_after=True)
+        _mark(segments[1], scene_heading=True)
+        # A snapshot without the scene keys applies no scene rule.
+        assert _frozen_pauses(session, case, CHAPTER_AUDIO)[0] == [700, 700, 700]
+
+
+def test_run_resolution_reads_the_marks_as_a_row_does(case):
+    from pandrator.web.speech_boundaries import BoundaryBlock, _revision_blocks
+
+    with case["services"]["database"].session() as session:
+        segments = _chapter_rows(session, case, kinds=("speech", "speech", "speech"))
+        _mark(segments[0], scene_break_after=True)
+        _mark(segments[1], scene_heading=True, scene_break_after=False)
+        _mark(segments[2], scene_break_after=1)
+        session.flush()
+        read = _revision_blocks(session, case["revision_id"])
+        assert read == [BoundaryBlock.from_row(row) for row in segments]
+        assert [(block.scene_break_after, block.scene_heading) for block in read] == [
+            (True, False),
+            (False, True),
+            (False, False),
+        ]
+
+
 def test_boundary_pause_gives_the_longer_of_paragraph_and_scene_pause():
     from pandrator.web.speech_boundaries import boundary_pause
 

@@ -442,11 +442,28 @@ settings apply to narration too:
 | `scene_silence_ms` | `2000` ms | Assembly pause before a scene's first line (after a block marked as ending a scene); the longer of this and the regular pause applies. |
 | `scene_heading_silence_ms` | `1000` ms | Assembly pause after a scene heading line (a block marked as a heading); the longer of this and the regular pause applies. |
 
-Segmentation marks no scene breaks or heading lines today: a block ends a scene when its
-speech markup says `boundary_after="scene"` (speech structure analysis, annotated text or an
-assistant's speaker-plan markup), and it is a heading when its node kind is `heading` (set
-through the segment update API). Until then the two scene settings change nothing on a book
-without those marks.
+A block ends a scene when its speech markup says `boundary_after="scene"` (speech structure
+analysis, annotated text or an assistant's speaker-plan markup) or when it carries the scene
+break mark, and it is a heading when its node kind is `heading` or it carries the scene heading
+mark. Segmentation sets neither mark yet. On a prepared or voiced book, **Mark scene breaks**
+(the MCP tools `pandrator_preview_scene_breaks` and `pandrator_mark_scene_breaks`, or
+`POST /api/v1/sessions/{sessionId}/scene-breaks/preview` and `.../scene-breaks/apply`) finds:
+
+- separator rows, lines of ornaments such as `* * *`, `#`, `~` or `⁂`: the block before the
+  row gets the scene break, and the row itself is kept and voiced as it is;
+- heading-style rows, short paragraphs that are not dialogue and either hold a spaced dash
+  between two words ("Saturday Afternoon — Anna.") or end without punctuation ("Three days
+  later"): the row gets the scene heading mark and the block before it the scene break.
+
+No break goes on a chapter title or before the first block; the preview lists such openings
+as skipped. The preview writes nothing and returns a `detection_hash`; applying it writes the
+marks in place, so every block keeps its id, takes, take reuse and adopted speaker plan, and no
+plan revision is made. Marking clears the revision's speech plan review, which is given again
+by reviewing it. A stale hash is refused with `scene_breaks_changed`: preview again.
+Existing runs take the marks at their next assembly, so no take changes. A wrong mark is
+cleared per block with the segment update's `scene_break_after: false` or
+`scene_heading: false` (true sets one by hand), sent alone or with the manual pause; with a
+text, voice or other change it is refused. A manual pause still overrides both marks.
 
 Narration segments and TTS blocks are related but not interchangeable. Editing
 or resegmenting the generation plan stales only the takes of blocks whose text

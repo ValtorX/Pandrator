@@ -198,6 +198,7 @@ _APPLICATION_CONFLICT_CODES = frozenset(
         "preview_preparation_required",
         "public_origin_mismatch",
         "replacement_required",
+        "scene_breaks_changed",
         "source_in_use",
         "stage_unavailable",
         "training_active",

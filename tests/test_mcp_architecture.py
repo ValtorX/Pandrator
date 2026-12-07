@@ -406,6 +406,7 @@ class McpArchitectureTests(unittest.TestCase):
                 "pandrator_design_google_voice",
                 "pandrator_recast_voices",
                 "pandrator_undo_recast",
+                "pandrator_mark_scene_breaks",
                 "pandrator_control_runtime",
                 "pandrator_create_dispatch_run",
                 "pandrator_create_media_edit_dispatch_run",

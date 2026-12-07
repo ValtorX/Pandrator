@@ -39,6 +39,7 @@ PROJECTABLE_SEGMENT_FIELDS = set(COMPACT_SEGMENT_FIELDS) | {
     "alignment_group", "optimized_text", "speech_plan", "optimization_reviewed",
     "optimization_model", "voice_id", "voice", "retained_voice", "language", "silence_after_ms", "marked", "takes",
     "search_matches", "passage_structure", "assembly_silence_after_ms",
+    "scene_break_after", "scene_heading",
     "take_history_loaded",
     "effective_take",
 }

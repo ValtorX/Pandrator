@@ -161,8 +161,13 @@ first line, after a block marked `boundary_after="scene"`;
 line, after a block marked as a heading. A heading that opens a scene gets the
 scene pause before it and the heading pause after it. Segmentation marks
 neither today: a scene break comes from speech markup (a speaker plan's
-`boundary_after="scene"`), and a heading is a block whose node kind is
-`heading`, set through the segment update API. At a chapter or scene break the
+`boundary_after="scene"`) or a block's `scene_break_after` mark, and a heading
+is a block whose node kind is `heading` or that carries the `scene_heading`
+mark. On a prepared or voiced book, `pandrator_preview_scene_breaks` lists the
+separator rows and heading-style rows it finds (writing nothing) and
+`pandrator_mark_scene_breaks` writes their marks in place with the preview's
+`detection_hash`; set or clear one mark with `scene_break_after` or
+`scene_heading` (true or false) on the segment update tools. At a chapter or scene break the
 longest applicable pause wins, including the voice-change minimum, and a
 manually set segment pause overrides it. A chapter marker block whose own
 markup ends with `boundary_after="chapter"` gets the chapter title pause after

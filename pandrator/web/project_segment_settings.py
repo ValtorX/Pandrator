@@ -46,6 +46,7 @@ from .project_speech_references import (
     speech_reference_selector_hash,
 )
 from .projects.identity import session_project
+from .scene_break_marks import refuse_marks_with_content
 from .schemas import GenerationSegmentUpdate
 from .settings_policy import RevisionConflict
 from .speech_input_contracts import (
@@ -258,6 +259,8 @@ def _validate_updates(
                     "Managed voice IDs must be nonblank and have no surrounding whitespace."
                 )
         result.append({"id": identifier, "revision": revision, "changes": changes})
+    # Before any voice is resolved or speech input prepared (E2).
+    refuse_marks_with_content(item["changes"] for item in result)
     return result
 
 

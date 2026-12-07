@@ -352,6 +352,7 @@ def build_server(runtime: McpRuntime):
     )
 
     from .registrations.generation_recast import register_generation_recast_tools
+    from .registrations.scene_breaks import register_scene_break_tools
     from .tools.accounts import register_account_tools
     from .tools.audiobook import register_audiobook_tools
     from .tools.comparison_exports import register_comparison_export_tools
@@ -425,6 +426,10 @@ def build_server(runtime: McpRuntime):
         write_action=write_action,
     )
     register_generation_recast_tools(
+        server, runtime, _call_with_validated_input,
+        read_only=read_only, write_action=write_action,
+    )
+    register_scene_break_tools(
         server, runtime, _call_with_validated_input,
         read_only=read_only, write_action=write_action,
     )

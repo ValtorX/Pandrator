@@ -149,6 +149,11 @@ from .pronunciations import (
 )
 from .public_links import PUBLIC_LINK_INPUT_MODELS
 from .recommendations import RecommendNextStepsInput
+from .scene_breaks import (
+    SCENE_BREAK_INPUT_MODELS,
+    MarkSceneBreaksInput,
+    PreviewSceneBreaksInput,
+)
 from .session_branches import (
     SESSION_BRANCH_INPUT_MODELS,
     CreateTranslationBranchesInput,
@@ -304,6 +309,7 @@ TOOL_INPUT_MODELS = (
     *PERFORMANCE_INPUT_MODELS,
     *GENERATION_CONTROLS_INPUT_MODELS,
     *GENERATION_RECAST_INPUT_MODELS,
+    *SCENE_BREAK_INPUT_MODELS,
     *VOICE_METADATA_INPUT_MODELS,
     *SOUND_INPUT_MODELS,
     ExplainSystemInput,
@@ -574,6 +580,9 @@ __all__ = [
     "PreviewUndoRecastInput",
     "RecastVoicesInput",
     "UndoRecastInput",
+    "SCENE_BREAK_INPUT_MODELS",
+    "PreviewSceneBreaksInput",
+    "MarkSceneBreaksInput",
 
     "ListDispatchRunsInput",
     "ListSourceCleaningDispatchRunsInput",

@@ -21,6 +21,18 @@ CLEAR_SEGMENT_PAUSE_DESCRIPTION = (
     "Set true to clear this block's manual pause, so the pause rules apply again; only "
     "re-assembly follows for the audio. Leave silence_after_ms unset; null by itself keeps the existing value."
 )
+SCENE_BREAK_MARK_DESCRIPTION = (
+    "True marks a scene break after this block, so it takes at least the scene pause "
+    "(scene_silence_ms); false clears the mark, so the block's pause is the rules' again. "
+    "Written in place like a manual pause (the block, its revision and its audio are kept; "
+    "only re-assembly follows); send it alone, or with the pause or scene_heading: with any "
+    "other change it is refused."
+)
+SCENE_HEADING_MARK_DESCRIPTION = (
+    "True marks this block as a scene heading, so it takes at least the heading pause "
+    "(scene_heading_silence_ms); false clears the mark. Written in place like "
+    "scene_break_after, and refused with any other change."
+)
 
 
 class ListGenerationSegmentsInput(ToolInput):
@@ -68,6 +80,8 @@ class GenerationSegmentChangesInput(ToolInput):
     silence_after_ms: int | None = Field(
         default=None, ge=0, le=MAX_SEGMENT_PAUSE_MS, description=SEGMENT_PAUSE_DESCRIPTION
     )
+    scene_break_after: bool | None = Field(default=None, description=SCENE_BREAK_MARK_DESCRIPTION)
+    scene_heading: bool | None = Field(default=None, description=SCENE_HEADING_MARK_DESCRIPTION)
 
     @field_validator("text")
     @classmethod
@@ -145,6 +159,16 @@ class GenerationSegmentBatchChangesInput(ToolInput):
             "a silence_after_ms value; only re-assembly follows for the audio."
         ),
     )
+    scene_break_after: bool | None = Field(
+        default=None,
+        description=SCENE_BREAK_MARK_DESCRIPTION,
+        json_schema_extra={"anyOf": [{"type": "boolean"}]},
+    )
+    scene_heading: bool | None = Field(
+        default=None,
+        description=SCENE_HEADING_MARK_DESCRIPTION,
+        json_schema_extra={"anyOf": [{"type": "boolean"}]},
+    )
 
     @field_validator("text")
     @classmethod
@@ -174,7 +198,7 @@ class UpdateGenerationSegmentBatchItem(ToolInput):
             supplied.discard("clear_silence_after")
         if not supplied:
             raise ValueError("changes must contain at least one supported field.")
-        for field_name in ("text", "removed"):
+        for field_name in ("text", "removed", "scene_break_after", "scene_heading"):
             if field_name in self.changes.model_fields_set and getattr(self.changes, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null when supplied.")
         return self

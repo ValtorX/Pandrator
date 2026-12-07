@@ -3601,6 +3601,32 @@
             "default": null,
             "title": "Removed"
           },
+          "scene_break_after": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "True marks a scene break after this block, so it takes at least the scene pause (scene_silence_ms); false clears the mark. Sent alone (or with silence_after_ms or marked) on the active plan revision, it is written in place like a pause edit; with any other change it is refused.",
+            "title": "Scene Break After"
+          },
+          "scene_heading": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "True marks this block as a scene heading, so it takes at least the heading pause (scene_heading_silence_ms); false clears the mark. Written in place like scene_break_after, and refused with any other change.",
+            "title": "Scene Heading"
+          },
           "silence_after_ms": {
             "anyOf": [
               {
@@ -3613,7 +3639,7 @@
               }
             ],
             "default": null,
-            "description": "The block's manual pause after it, in milliseconds (0-60000); it overrides the pause rules. Null clears it, so the rules apply again. Changed alone (or with marked) on the active plan revision, it keeps the block, the revision and their audio: the audio needs only re-assembly, and a reviewed revision reads as unreviewed until it is reviewed again.",
+            "description": "The block's manual pause after it, in milliseconds (0-60000); it overrides the pause rules. Null clears it, so the rules apply again. Changed alone, or only with marked, scene_break_after or scene_heading, on the active plan revision, it keeps the block, the revision and their audio: the audio needs only re-assembly, and a reviewed revision reads as unreviewed until it is reviewed again.",
             "title": "Silence After Ms"
           },
           "text": {
@@ -9532,6 +9558,23 @@
           "index_artifact_id"
         ],
         "title": "RvcModelUploadRequest",
+        "type": "object"
+      },
+      "SceneBreakApplyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "detection_hash": {
+            "description": "The detection_hash of the preview being applied.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Detection Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detection_hash"
+        ],
+        "title": "SceneBreakApplyRequest",
         "type": "object"
       },
       "SessionCreate": {
@@ -30985,6 +31028,122 @@
             ]
           }
         ]
+      }
+    },
+    "/api/v1/sessions/{sessionId}/scene-breaks/apply": {
+      "post": {
+        "operationId": "applySceneBreaks",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 8,
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneBreakApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The marks written and those already set"
+          },
+          "404": {
+            "description": "Project not found, or it has no speech plan yet"
+          },
+          "409": {
+            "description": "The speech plan or its scene breaks changed since the preview"
+          },
+          "422": {
+            "description": "Invalid request"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerToken": []
+          },
+          {
+            "nativeOAuth": [
+              "app.write"
+            ]
+          }
+        ],
+        "summary": "Mark the previewed scene breaks in place"
+      }
+    },
+    "/api/v1/sessions/{sessionId}/scene-breaks/preview": {
+      "post": {
+        "operationId": "previewSceneBreaks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The marks the rule finds and a detection hash; nothing is written"
+          },
+          "404": {
+            "description": "Project not found, or it has no speech plan yet"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerToken": []
+          },
+          {
+            "nativeOAuth": [
+              "app.read"
+            ]
+          }
+        ],
+        "summary": "List the scene headings, break blocks and separator rows the rule finds"
       }
     },
     "/api/v1/sessions/{sessionId}/settings/resolve": {

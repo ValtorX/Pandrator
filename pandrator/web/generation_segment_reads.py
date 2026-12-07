@@ -11,6 +11,8 @@ from sqlalchemy import text as sql_text
 from sqlalchemy.orm import load_only
 from sqlalchemy.sql.elements import ColumnElement, TextClause
 
+from pandrator.logic.scene_breaks import SCENE_MARK_KEYS
+
 from .access.contracts import ProjectAction
 from .access.current_session_policy import require_current_session_access
 from .database import Database
@@ -606,6 +608,7 @@ class GenerationSegmentReader:
                         if project_assembly_pause
                         else {}
                     ),
+                    **scene_marks(item.speech_plan_json),
                     "marked": item.marked,
                     "removed": item.removed,
                     "status": item.status,
@@ -802,8 +805,16 @@ def updated_segment_payload(segment: GenerationSegment) -> dict[str, Any]:
         "voice": segment.voice,
         "language": segment.language,
         "silence_after_ms": segment.silence_after_ms,
+        **scene_marks(segment.speech_plan_json),
         "marked": segment.marked,
         "removed": segment.removed,
         "status": segment.status,
         "revision": segment.revision,
     }
+
+
+def scene_marks(speech_plan: Mapping[str, Any] | None) -> dict[str, bool]:
+    """A block's two scene marks as its reads show them; an absent mark is false."""
+
+    plan = speech_plan or {}
+    return {key: plan.get(key) is True for key in SCENE_MARK_KEYS}

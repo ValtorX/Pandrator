@@ -878,10 +878,28 @@ class GenerationSegmentUpdate(StrictModel):
         le=SEGMENT_PAUSE_MAX_MS,
         description=(
             "The block's manual pause after it, in milliseconds (0-60000); it overrides the "
-            "pause rules. Null clears it, so the rules apply again. Changed alone (or with marked) "
-            "on the active plan revision, it keeps the block, the revision and their audio: "
+            "pause rules. Null clears it, so the rules apply again. Changed alone, or only with "
+            "marked, scene_break_after or scene_heading, on the active plan revision, it keeps "
+            "the block, the revision and their audio: "
             "the audio needs only re-assembly, and a reviewed revision reads as unreviewed "
             "until it is reviewed again."
+        ),
+    )
+    scene_break_after: bool | None = Field(
+        default=None,
+        description=(
+            "True marks a scene break after this block, so it takes at least the scene pause "
+            "(scene_silence_ms); false clears the mark. Sent alone (or with silence_after_ms or "
+            "marked) on the active plan revision, it is written in place like a pause edit; with "
+            "any other change it is refused."
+        ),
+    )
+    scene_heading: bool | None = Field(
+        default=None,
+        description=(
+            "True marks this block as a scene heading, so it takes at least the heading pause "
+            "(scene_heading_silence_ms); false clears the mark. Written in place like "
+            "scene_break_after, and refused with any other change."
         ),
     )
     marked: bool | None = None

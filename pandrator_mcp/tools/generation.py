@@ -127,6 +127,7 @@ def _segment_projection(segment: dict[str, Any]) -> dict[str, Any]:
         "silence_after_ms": segment.get("silence_after_ms"),
         **({"assembly_silence_after_ms": segment["assembly_silence_after_ms"]}
            if "assembly_silence_after_ms" in segment else {}),
+        **{key: segment[key] for key in ("scene_break_after", "scene_heading") if key in segment},
         "paragraph_break_after": segment.get("paragraph_break_after"),
         "source_segment_ids": segment.get("source_segment_ids") or [],
         "alignment_group": segment.get("alignment_group"),
@@ -164,6 +165,8 @@ def _generation_segment_update_projection(segment: dict[str, Any]) -> dict[str, 
         "voice_id",
         "voice",
         "language",
+        "scene_break_after",
+        "scene_heading",
     )
     result = {field: segment[field] for field in fields if field in segment}
     retained_voice = _retained_voice_projection(segment)
@@ -623,6 +626,10 @@ def update_generation_segment(
         changes["silence_after_ms"] = arguments.silence_after_ms
     if arguments.clear_silence_after:
         changes["silence_after_ms"] = None
+    if arguments.scene_break_after is not None:
+        changes["scene_break_after"] = arguments.scene_break_after
+    if arguments.scene_heading is not None:
+        changes["scene_heading"] = arguments.scene_heading
 
     result = application.update_generation_segment(
         arguments.segment_id,

@@ -117,6 +117,20 @@ null` in a batch also clears), so the pause rules apply again. A pause-only chan
 keeps the block ID, the revision and its audio: re-assemble the run to hear it. A
 reviewed plan still reads as unreviewed until it is reviewed again.
 
+Scene breaks are marked the same way, in place. `pandrator_preview_scene_breaks`
+lists the separator rows (`* * *` and other ornament lines) and heading-style rows
+("Saturday Afternoon — Anna.") of the active speech plan, the block before each
+opening that gets the break, and the openings skipped after a chapter title; it
+writes nothing. Check the list, then call `pandrator_mark_scene_breaks` with its
+`detection_hash` and a new idempotency key: every block keeps its ID, takes, take
+reuse and speaker plan, and re-assembly gives `scene_silence_ms` after each break
+block and `scene_heading_silence_ms` after each heading. Marking clears the
+revision's speech plan review, which is given again by reviewing it. A stale hash is refused
+with `scene_breaks_changed`; preview again. Clear a wrong mark with
+`scene_break_after=false` or `scene_heading=false` on the segment update tools
+(true sets one by hand), alone or with the pause; with any other change it is
+refused.
+
 For dependent split/merge edits, use `pandrator_revise_speech_block_plan_batch`
 with references to preceding results. If an application response times out,
 inspect speech-plan status, then replay the exact original request with the

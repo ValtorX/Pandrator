@@ -13,6 +13,8 @@ from typing import Any, Protocol
 from sqlalchemy import Connection, event, func, select
 from sqlalchemy.orm import Session
 
+from pandrator.logic.scene_breaks import SCENE_MARK_KEYS
+
 from . import plan_blocks
 from .credentials import redact_inline_secrets
 from .database import Database
@@ -427,9 +429,10 @@ def store_generation_plan(
 
 
 _HISTORY_CHUNK = 500
-# Keys owned by pause overrides or speech markup rather than a reviewed spoken form.
+# Keys owned by pause overrides, scene marks or speech markup rather than a reviewed
+# spoken form.
 _SPOKEN_FORM_EXCLUDED_PLAN_KEYS = frozenset(
-    {"pause_kind", "silence_override_ms", "speech_xml"}
+    {"pause_kind", "silence_override_ms", "speech_xml", *SCENE_MARK_KEYS}
 )
 # Topology keys tied to a specific earlier block; preserved when matching an
 # unchanged block, stripped when inserting a fresh replacement block.
@@ -504,7 +507,8 @@ def _carried_edits(
       row without its own spoken form, when neither has markup;
     - a manual pause, onto a row without a pause of its own. The pause the
       block had before it is compared; a row inserted as new keeps its own
-      prepared pause there, which clearing the manual pause gives back.
+      prepared pause there, which clearing the manual pause gives back;
+    - the block's scene marks, onto a row without scene marks of its own.
     """
 
     from .speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY
@@ -555,7 +559,12 @@ def _carried_edits(
             PAUSE_BEFORE_OVERRIDE_KEY: row["silence_after_ms"],
         }
         speech_plan[PAUSE_BEFORE_OVERRIDE_KEY] = old_plan[PAUSE_BEFORE_OVERRIDE_KEY]
-    if not carried:
+    marks = {key: True for key in SCENE_MARK_KEYS if old_plan.get(key) is True}
+    carries_marks = bool(marks) and not any(key in speech_plan for key in SCENE_MARK_KEYS)
+    if carries_marks:
+        speech_plan.update(marks)
+        inserted_plan = {**inserted_plan, **marks}
+    if not carried and not carries_marks:
         return row, row
     return (
         {**row, **carried, "speech_plan_json": speech_plan},
