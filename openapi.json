@@ -9577,6 +9577,355 @@
         "title": "SceneBreakApplyRequest",
         "type": "object"
       },
+      "SceneBreakApplyResult": {
+        "additionalProperties": false,
+        "properties": {
+          "already_set_count": {
+            "title": "Already Set Count",
+            "type": "integer"
+          },
+          "detection_hash": {
+            "title": "Detection Hash",
+            "type": "string"
+          },
+          "marks": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakMarkResult"
+            },
+            "title": "Marks",
+            "type": "array"
+          },
+          "plan_revision_id": {
+            "title": "Plan Revision Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "written_count": {
+            "title": "Written Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "plan_revision_id",
+          "detection_hash",
+          "written_count",
+          "already_set_count",
+          "marks"
+        ],
+        "title": "SceneBreakApplyResult",
+        "type": "object"
+      },
+      "SceneBreakBlock": {
+        "additionalProperties": false,
+        "description": "A block that ends a scene, with the row that opens the next one.",
+        "properties": {
+          "already_marked": {
+            "title": "Already Marked",
+            "type": "boolean"
+          },
+          "opening_kind": {
+            "enum": [
+              "heading",
+              "separator"
+            ],
+            "title": "Opening Kind",
+            "type": "string"
+          },
+          "opening_ordinal": {
+            "description": "The opening row's zero-based position in the plan.",
+            "title": "Opening Ordinal",
+            "type": "integer"
+          },
+          "opening_segment_id": {
+            "title": "Opening Segment Id",
+            "type": "string"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "already_marked",
+          "opening_segment_id",
+          "opening_ordinal",
+          "opening_kind"
+        ],
+        "title": "SceneBreakBlock",
+        "type": "object"
+      },
+      "SceneBreakCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "already_marked": {
+            "description": "Marks the blocks already carry.",
+            "title": "Already Marked",
+            "type": "integer"
+          },
+          "breaks": {
+            "description": "Blocks that end a scene; each gets a scene break mark.",
+            "title": "Breaks",
+            "type": "integer"
+          },
+          "headings": {
+            "description": "Heading-style rows found; each gets a scene heading mark.",
+            "title": "Headings",
+            "type": "integer"
+          },
+          "marks": {
+            "description": "Marks the rule sets: headings plus breaks.",
+            "title": "Marks",
+            "type": "integer"
+          },
+          "separators": {
+            "description": "Separator rows found. They carry no mark themselves, so they are not marks.",
+            "title": "Separators",
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "Openings whose break is not marked (see the reason of each); not marks.",
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "to_mark": {
+            "description": "Marks an apply would write: marks minus already_marked.",
+            "title": "To Mark",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "headings",
+          "breaks",
+          "separators",
+          "skipped",
+          "marks",
+          "already_marked",
+          "to_mark"
+        ],
+        "title": "SceneBreakCounts",
+        "type": "object"
+      },
+      "SceneBreakHeading": {
+        "additionalProperties": false,
+        "description": "A heading-style row, which gets the scene heading mark.",
+        "properties": {
+          "already_marked": {
+            "title": "Already Marked",
+            "type": "boolean"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "already_marked"
+        ],
+        "title": "SceneBreakHeading",
+        "type": "object"
+      },
+      "SceneBreakMarkResult": {
+        "additionalProperties": false,
+        "properties": {
+          "mark": {
+            "enum": [
+              "scene_break_after",
+              "scene_heading"
+            ],
+            "title": "Mark",
+            "type": "string"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "written",
+              "already_set"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "mark",
+          "status"
+        ],
+        "title": "SceneBreakMarkResult",
+        "type": "object"
+      },
+      "SceneBreakPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "breaks": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakBlock"
+            },
+            "title": "Breaks",
+            "type": "array"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/SceneBreakCounts"
+          },
+          "detection_hash": {
+            "description": "Send this with the apply request.",
+            "title": "Detection Hash",
+            "type": "string"
+          },
+          "headings": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakHeading"
+            },
+            "title": "Headings",
+            "type": "array"
+          },
+          "plan_revision_id": {
+            "title": "Plan Revision Id",
+            "type": "string"
+          },
+          "separators": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakRow"
+            },
+            "title": "Separators",
+            "type": "array"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakSkipped"
+            },
+            "title": "Skipped",
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_id",
+          "plan_revision_id",
+          "detection_hash",
+          "counts",
+          "headings",
+          "breaks",
+          "separators",
+          "skipped"
+        ],
+        "title": "SceneBreakPreview",
+        "type": "object"
+      },
+      "SceneBreakRow": {
+        "additionalProperties": false,
+        "description": "A row the rule found, as the preview lists it.",
+        "properties": {
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text"
+        ],
+        "title": "SceneBreakRow",
+        "type": "object"
+      },
+      "SceneBreakSkipped": {
+        "additionalProperties": false,
+        "description": "An opening whose break is not marked, with the reason.",
+        "properties": {
+          "opening_kind": {
+            "enum": [
+              "heading",
+              "separator"
+            ],
+            "title": "Opening Kind",
+            "type": "string"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "reason": {
+            "enum": [
+              "first_block",
+              "after_chapter_title",
+              "after_scene_heading"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "opening_kind",
+          "reason"
+        ],
+        "title": "SceneBreakSkipped",
+        "type": "object"
+      },
       "SessionCreate": {
         "additionalProperties": false,
         "properties": {
@@ -31068,18 +31417,20 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object"
+                  "$ref": "#/components/schemas/SceneBreakApplyResult"
                 }
               }
             },
             "description": "The marks written and those already set"
           },
+          "400": {
+            "description": "The Idempotency-Key header is missing or malformed"
+          },
           "404": {
             "description": "Project not found, or it has no speech plan yet"
           },
           "409": {
-            "description": "The speech plan or its scene breaks changed since the preview"
+            "description": "The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), a block's revision conflicts, or the Idempotency-Key was already used for another request"
           },
           "422": {
             "description": "Invalid request"
@@ -31119,8 +31470,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object"
+                  "$ref": "#/components/schemas/SceneBreakPreview"
                 }
               }
             },

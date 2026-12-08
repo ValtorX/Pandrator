@@ -1268,6 +1268,37 @@ export const jobApi = {
     )
 };
 
+export type SceneBreakPreview = ApiSchema<'SceneBreakPreview'>;
+export type SceneBreakApplyResult = ApiSchema<'SceneBreakApplyResult'>;
+
+export const sceneBreakApi = {
+  preview: (sessionId: string, signal?: AbortSignal) =>
+    typedApiJson<
+      '/api/v1/sessions/{sessionId}/scene-breaks/preview',
+      'post',
+      SceneBreakPreview
+    >('/api/v1/sessions/{sessionId}/scene-breaks/preview', 'post', {
+      path: { sessionId },
+      signal
+    }),
+  apply: (
+    sessionId: string,
+    detectionHash: string,
+    attempt: ApiMutationAttempt = new ApiMutationAttempt()
+  ) => {
+    const body = { detection_hash: detectionHash };
+    return typedApiJson<
+      '/api/v1/sessions/{sessionId}/scene-breaks/apply',
+      'post',
+      SceneBreakApplyResult
+    >('/api/v1/sessions/{sessionId}/scene-breaks/apply', 'post', {
+      path: { sessionId },
+      body,
+      headers: attempt.headersFor(`scene-breaks:apply:${sessionId}`, body)
+    });
+  }
+};
+
 export type GenerationSegmentChanges = Partial<
   ApiSchema<'GenerationSegmentUpdate'>
 >;

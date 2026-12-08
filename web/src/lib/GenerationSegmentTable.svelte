@@ -30,6 +30,7 @@
     type SpeechSelection,
     type SpeechPreview
   } from './speech-annotations';
+  import { sceneMarkLabel } from './scene-breaks';
   import type { SpeechCapabilities } from './speech-support';
   import { deliverySupport } from './speech-support';
   import { applySpeechWordEdit, type SpeechWordEdit } from './speech-word-edit';
@@ -299,6 +300,24 @@
       : String(item.text);
   }
 
+  const sceneMarkOptions = (
+    ['scene_break_after', 'scene_heading'] as const
+  ).map((key) => ({ key, label: sceneMarkLabel(key) }));
+  // Sends only the one mark. The box shows what the row holds afterwards, so a
+  // refused edit leaves it as it was.
+  async function changeSceneMark(
+    item: GenerationSegment,
+    key: 'scene_break_after' | 'scene_heading',
+    box: HTMLInputElement
+  ) {
+    try {
+      await onpatch(item, { [key]: box.checked });
+    } finally {
+      await tick();
+      const current = items.find((row) => row.id === item.id) ?? item;
+      box.checked = current[key] === true;
+    }
+  }
   function validCursor(item: GenerationSegment) {
     const cursor = cursorBySegment[item.id];
     if (!cursor || cursor.layer !== textMode) return false;
@@ -824,6 +843,15 @@
               >{speakerNames[item.speaker] ?? item.speaker}</span
             >
           {/if}
+          {#if item.node_kind !== 'subtitle_cue' && sceneMarkOptions.some((option) => item[option.key])}<span
+              class="mb-1 mr-1 inline-flex gap-1"
+              data-testid="scene-mark-badges"
+              >{#each sceneMarkOptions.filter((option) => item[option.key]) as option (option.key)}<span
+                  class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[.62rem] font-semibold text-amber-800"
+                  >{option.label}</span
+                >{/each}</span
+            >
+          {/if}
           {#if textMode === 'speech' && (item.optimized_text || optimizedPlan)}<span
               class="optimized-label"
               title={item.optimized_text
@@ -1244,6 +1272,25 @@
                       <option value="subtitle_cue">Subtitle cue</option>
                     </select></label
                   >
+                  {#if item.node_kind !== 'subtitle_cue'}
+                    {#each sceneMarkOptions as option (option.key)}
+                      <label class="flex items-center gap-2"
+                        ><input
+                          type="checkbox"
+                          checked={item[option.key] === true}
+                          disabled={loading || item.removed}
+                          aria-label={`${option.label} for segment ${item.ordinal + 1}`}
+                          onclick={(event) => event.stopPropagation()}
+                          onchange={(event) =>
+                            void changeSceneMark(
+                              item,
+                              option.key,
+                              event.currentTarget
+                            )}
+                        />{option.label}</label
+                      >
+                    {/each}
+                  {/if}
                   {#if multiVoice}
                     {@const retainedVoice =
                       item.retained_voice?.adapter === selectedTtsAdapter

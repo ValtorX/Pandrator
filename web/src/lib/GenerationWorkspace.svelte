@@ -80,6 +80,7 @@
   import SpeechPlanReviewDialog from './SpeechPlanReviewDialog.svelte';
   import SpeechPlanHistory from './SpeechPlanHistory.svelte';
   import GenerationPlanReviewBar from './GenerationPlanReviewBar.svelte';
+  import SceneBreaksDialog from './SceneBreaksDialog.svelte';
   import SpeechEditingHelp from './SpeechEditingHelp.svelte';
   import GenerationStartDialog from './GenerationStartDialog.svelte';
   import type { GenerationStartMode } from './generation-start';
@@ -142,6 +143,7 @@
   let showDirectionDetails = $state(preferences?.showDirectionDetails ?? false);
   let helpOpen = $state(false);
   let planMenuOpen = $state(false);
+  let sceneBreaksOpen = $state(false);
   let planHistory = $state<SpeechPlanHistory>();
   const generationStore = new GenerationStore(untrack(() => sessionId));
   const summaryStore = workspaceState.summary;
@@ -1444,7 +1446,9 @@
       if (
         'node_kind' in changes ||
         'silence_after_ms' in changes ||
-        'removed' in changes
+        'removed' in changes ||
+        'scene_break_after' in changes ||
+        'scene_heading' in changes
       )
         await refreshAssembly();
       notifySessionFlowChange(sessionId);
@@ -1554,6 +1558,30 @@
       action: 'restore',
       target_revision_id: payload.parent_revision_id
     });
+  }
+
+  // Plans → Mark scene breaks… marks the active plan in place, so it waits for
+  // an idle workspace on the active revision, as the plan review does.
+  const sceneBreaksBlocked = $derived(
+    Boolean(selectedRunId) ||
+      payload.is_active_revision === false ||
+      !payload.plan_revision_id ||
+      loading ||
+      generationStore.status === 'loading' ||
+      generationStore.status === 'stale' ||
+      topologyBusy ||
+      inspectorDirty ||
+      inspectorPending ||
+      pendingSegmentUpdates > 0 ||
+      ['queued', 'running', 'pausing', 'cancel_requested'].includes(
+        run?.status ?? ''
+      )
+  );
+
+  async function handleSceneBreaksApplied() {
+    await load(true, false);
+    await refreshAssembly();
+    notifySessionFlowChange(sessionId);
   }
 
   async function refreshAssembly() {
@@ -3218,6 +3246,18 @@
                 <button
                   type="button"
                   class="dropdown-item"
+                  disabled={sceneBreaksBlocked}
+                  title={sceneBreaksBlocked
+                    ? 'Available on the active plan, with no run selected or running and no edit pending.'
+                    : undefined}
+                  onclick={() => {
+                    planMenuOpen = false;
+                    sceneBreaksOpen = true;
+                  }}>Mark scene breaks…</button
+                >
+                <button
+                  type="button"
+                  class="dropdown-item"
                   disabled={Boolean(selectedRunId)}
                   onclick={() => {
                     planMenuOpen = false;
@@ -4080,6 +4120,13 @@
     ontoggleregenerate={(value) => (regenerateAfterReview = value)}
     onclose={() => (comparisonItem = null)}
     onsave={saveOptimizationReview}
+  />
+{/if}
+{#if sceneBreaksOpen}
+  <SceneBreaksDialog
+    {sessionId}
+    onclose={() => (sceneBreaksOpen = false)}
+    onapplied={() => void handleSceneBreaksApplied()}
   />
 {/if}
 {#if generationStartDialog}

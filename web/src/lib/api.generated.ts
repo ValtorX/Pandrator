@@ -9474,6 +9474,198 @@ export interface components {
              */
             detection_hash: string;
         };
+        /** SceneBreakApplyResult */
+        SceneBreakApplyResult: {
+            /** Already Set Count */
+            already_set_count: number;
+            /** Detection Hash */
+            detection_hash: string;
+            /** Marks */
+            marks: components["schemas"]["SceneBreakMarkResult"][];
+            /** Plan Revision Id */
+            plan_revision_id: string;
+            /** Session Id */
+            session_id: string;
+            /** Written Count */
+            written_count: number;
+        };
+        /**
+         * SceneBreakBlock
+         * @description A block that ends a scene, with the row that opens the next one.
+         */
+        SceneBreakBlock: {
+            /** Already Marked */
+            already_marked: boolean;
+            /**
+             * Opening Kind
+             * @enum {string}
+             */
+            opening_kind: "heading" | "separator";
+            /**
+             * Opening Ordinal
+             * @description The opening row's zero-based position in the plan.
+             */
+            opening_ordinal: number;
+            /** Opening Segment Id */
+            opening_segment_id: string;
+            /**
+             * Ordinal
+             * @description The block's zero-based position in the plan.
+             */
+            ordinal: number;
+            /** Segment Id */
+            segment_id: string;
+            /**
+             * Text
+             * @description An excerpt of the block's text, at most 160 characters.
+             */
+            text: string;
+        };
+        /** SceneBreakCounts */
+        SceneBreakCounts: {
+            /**
+             * Already Marked
+             * @description Marks the blocks already carry.
+             */
+            already_marked: number;
+            /**
+             * Breaks
+             * @description Blocks that end a scene; each gets a scene break mark.
+             */
+            breaks: number;
+            /**
+             * Headings
+             * @description Heading-style rows found; each gets a scene heading mark.
+             */
+            headings: number;
+            /**
+             * Marks
+             * @description Marks the rule sets: headings plus breaks.
+             */
+            marks: number;
+            /**
+             * Separators
+             * @description Separator rows found. They carry no mark themselves, so they are not marks.
+             */
+            separators: number;
+            /**
+             * Skipped
+             * @description Openings whose break is not marked (see the reason of each); not marks.
+             */
+            skipped: number;
+            /**
+             * To Mark
+             * @description Marks an apply would write: marks minus already_marked.
+             */
+            to_mark: number;
+        };
+        /**
+         * SceneBreakHeading
+         * @description A heading-style row, which gets the scene heading mark.
+         */
+        SceneBreakHeading: {
+            /** Already Marked */
+            already_marked: boolean;
+            /**
+             * Ordinal
+             * @description The block's zero-based position in the plan.
+             */
+            ordinal: number;
+            /** Segment Id */
+            segment_id: string;
+            /**
+             * Text
+             * @description An excerpt of the block's text, at most 160 characters.
+             */
+            text: string;
+        };
+        /** SceneBreakMarkResult */
+        SceneBreakMarkResult: {
+            /**
+             * Mark
+             * @enum {string}
+             */
+            mark: "scene_break_after" | "scene_heading";
+            /**
+             * Ordinal
+             * @description The block's zero-based position in the plan.
+             */
+            ordinal: number;
+            /** Segment Id */
+            segment_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "written" | "already_set";
+        };
+        /** SceneBreakPreview */
+        SceneBreakPreview: {
+            /** Breaks */
+            breaks: components["schemas"]["SceneBreakBlock"][];
+            counts: components["schemas"]["SceneBreakCounts"];
+            /**
+             * Detection Hash
+             * @description Send this with the apply request.
+             */
+            detection_hash: string;
+            /** Headings */
+            headings: components["schemas"]["SceneBreakHeading"][];
+            /** Plan Revision Id */
+            plan_revision_id: string;
+            /** Separators */
+            separators: components["schemas"]["SceneBreakRow"][];
+            /** Session Id */
+            session_id: string;
+            /** Skipped */
+            skipped: components["schemas"]["SceneBreakSkipped"][];
+        };
+        /**
+         * SceneBreakRow
+         * @description A row the rule found, as the preview lists it.
+         */
+        SceneBreakRow: {
+            /**
+             * Ordinal
+             * @description The block's zero-based position in the plan.
+             */
+            ordinal: number;
+            /** Segment Id */
+            segment_id: string;
+            /**
+             * Text
+             * @description An excerpt of the block's text, at most 160 characters.
+             */
+            text: string;
+        };
+        /**
+         * SceneBreakSkipped
+         * @description An opening whose break is not marked, with the reason.
+         */
+        SceneBreakSkipped: {
+            /**
+             * Opening Kind
+             * @enum {string}
+             */
+            opening_kind: "heading" | "separator";
+            /**
+             * Ordinal
+             * @description The block's zero-based position in the plan.
+             */
+            ordinal: number;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "first_block" | "after_chapter_title" | "after_scene_heading";
+            /** Segment Id */
+            segment_id: string;
+            /**
+             * Text
+             * @description An excerpt of the block's text, at most 160 characters.
+             */
+            text: string;
+        };
         /** SessionCreate */
         SessionCreate: {
             /**
@@ -22180,10 +22372,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SceneBreakApplyResult"];
                 };
+            };
+            /** @description The Idempotency-Key header is missing or malformed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Project not found, or it has no speech plan yet */
             404: {
@@ -22192,7 +22389,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The speech plan or its scene breaks changed since the preview */
+            /** @description The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), a block's revision conflicts, or the Idempotency-Key was already used for another request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -22225,9 +22422,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SceneBreakPreview"];
                 };
             };
             /** @description Project not found, or it has no speech plan yet */

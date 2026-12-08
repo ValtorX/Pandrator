@@ -455,6 +455,10 @@ mark. Segmentation sets neither mark yet. On a prepared or voiced book, **Mark s
   between two words ("Saturday Afternoon — Anna.") or end without punctuation ("Three days
   later"): the row gets the scene heading mark and the block before it the scene break.
 
+The web app offers the same action as **Plans → Mark scene breaks…** in the generation
+workspace, which lists the preview and applies it. The menu item is available on the active plan
+when no run is selected or running and no edit is pending; otherwise it is disabled.
+
 No break goes on a chapter title or before the first block; the preview lists such openings
 as skipped. The preview writes nothing and returns a `detection_hash`; applying it writes the
 marks in place, so every block keeps its id, takes, take reuse and adopted speaker plan, and no
@@ -463,7 +467,9 @@ by reviewing it. A stale hash is refused with `scene_breaks_changed`: preview ag
 Existing runs take the marks at their next assembly, so no take changes. A wrong mark is
 cleared per block with the segment update's `scene_break_after: false` or
 `scene_heading: false` (true sets one by hand), sent alone or with the manual pause; with a
-text, voice or other change it is refused. A manual pause still overrides both marks.
+text, voice or other change it is refused. In the web app, a segment's options menu shows the
+two marks as the checkboxes **Scene break after** and **Scene heading**, and a marked row
+carries a small badge. A manual pause still overrides both marks.
 
 Narration segments and TTS blocks are related but not interchangeable. Editing
 or resegmenting the generation plan stales only the takes of blocks whose text

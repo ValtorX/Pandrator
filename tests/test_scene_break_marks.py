@@ -18,6 +18,7 @@ from sqlalchemy import select
 from pandrator.web import models as m
 from pandrator.web import plan_blocks
 from pandrator.web.scene_break_marks import CHANGED_MESSAGE, NO_PLAN_MESSAGE
+from pandrator.web.scene_break_openapi import SceneBreakApplyResult, SceneBreakPreview
 from tests.test_performance_plans import adopt, create, edit
 from tests.test_playlist_pause_projection import (
     _assemble,
@@ -466,3 +467,25 @@ def test_apply_needs_an_idempotency_key_and_a_hash(book):
     assert _post(
         book, "apply", {"detection_hash": detection_hash, "extra": 1}, key=str(uuid.uuid4())
     ).status_code == 422
+
+
+def test_the_typed_responses_describe_the_real_preview_and_apply(book):
+    """The OpenAPI models (extra fields forbidden) accept the real responses, so they cannot drift."""
+
+    result = preview(book)
+    typed = SceneBreakPreview.model_validate(result)
+    assert typed.model_dump() == result
+    assert typed.counts.headings == len(typed.headings)
+
+    response = apply(book, result["detection_hash"])
+    assert response.status_code == 200, response.get_json()
+    applied = response.get_json()
+    typed_apply = SceneBreakApplyResult.model_validate(applied)
+    assert typed_apply.model_dump() == applied
+    assert typed_apply.written_count == len(typed_apply.marks) == 4
+
+    repeat = apply(book, result["detection_hash"])
+    assert repeat.status_code == 200, repeat.get_json()
+    again = SceneBreakApplyResult.model_validate(repeat.get_json())
+    assert {item.status for item in again.marks} == {"already_set"}
+    assert SceneBreakPreview.model_validate(preview(book)).counts.to_mark == 0
