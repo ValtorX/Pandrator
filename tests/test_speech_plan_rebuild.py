@@ -1145,3 +1145,126 @@ def test_manual_pause_keeps_unchanged_block_and_updates_baseline_on_reinsert(cas
     assert inserted.silence_after_ms == 2000
     assert inserted.speech_plan_json["silence_override_ms"] == 2000
     assert inserted.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == 700
+
+
+# Segment narration writes the scene marks into each record's speech plan; the
+# store keeps them on the blocks, where the pause resolver reads them.
+
+SCENE_AUDIO = {
+    "paragraph_silence_ms": 700,
+    "sentence_silence_ms": 250,
+    "chapter_silence_ms": 3000,
+    "scene_silence_ms": 2000,
+    "scene_heading_silence_ms": 1500,
+}
+
+
+def test_prepared_scene_marks_reach_the_stored_blocks_and_their_pauses(case):
+    from pandrator.logic.text_preprocessor import preprocess_text
+    from pandrator.web.speech_boundaries import BoundaryBlock, block_pause
+
+    with patch(
+        "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+        side_effect=lambda paragraph: [paragraph],
+    ):
+        prepared = preprocess_text(
+            "The door closed.\n\n***\n\nDawn — The Great Hall\n\nShe sat down.\n\n\n\nHe left.",
+            {
+                "language": "en",
+                "max_sentence_length": 200,
+                "enable_nemo_normalization": False,
+                "enable_sentence_appending": True,
+                "audiobook_preparation": True,
+                "audiobook_dialogue_flow": "off",
+                "tts_service": "XTTS",
+            },
+        )
+    _, ids = _rebuild(case, prepared, settings={"paragraph_silence_ms": 700})
+
+    blocks = [_block(case, block_id) for block_id in ids]
+    assert [block.text for block in blocks] == [
+        "The door closed.",
+        "Dawn — The Great Hall.",
+        "She sat down.",
+        "He left.",
+    ]
+    marks = [
+        {key: value for key, value in block.speech_plan_json.items() if key.startswith("scene_")}
+        for block in blocks
+    ]
+    assert marks == [
+        {"scene_break_after": True},
+        {"scene_heading": True},
+        {"scene_break_after": True},
+        {},
+    ]
+    pauses = [
+        block_pause(BoundaryBlock.from_row(block), None, before_marker=False, audio=SCENE_AUDIO)
+        for block in blocks
+    ]
+    # Each mark raises the paragraph pause to its own; the last block keeps the
+    # paragraph pause.
+    assert pauses == [
+        SCENE_AUDIO["scene_silence_ms"],
+        SCENE_AUDIO["scene_heading_silence_ms"],
+        SCENE_AUDIO["scene_silence_ms"],
+        SCENE_AUDIO["paragraph_silence_ms"],
+    ]
+
+
+def test_a_record_that_gains_a_scene_mark_is_the_only_new_block(case):
+    _, ids = _rebuild(case, SENTENCES)
+
+    _, new_ids = _rebuild(
+        case,
+        [
+            SENTENCES[0],
+            {"text": SENTENCES[1], "speech_plan": {"scene_break_after": True}},
+            SENTENCES[2],
+        ],
+        force_new=True,
+    )
+
+    assert (new_ids[0], new_ids[2]) == (ids[0], ids[2])
+    assert new_ids[1] != ids[1]
+    assert _block(case, new_ids[1]).speech_plan_json["scene_break_after"] is True
+    assert "scene_break_after" not in _block(case, new_ids[0]).speech_plan_json
+    assert "scene_break_after" not in _block(case, new_ids[2]).speech_plan_json
+
+
+def test_segment_narration_records_carry_the_scene_marks(tmp_path):
+    """Segment narration of an audiobook with the default settings marks the source's breaks."""
+    from pandrator.logic import text_preprocessor
+    from pandrator.web.workflow_source import prepare_narration_records
+
+    def split(text):
+        return [part for part in text.replace(". ", ".\n").split("\n") if part]
+
+    with (
+        # NeMo and the neural splitter are not in every test environment.
+        patch.object(
+            text_preprocessor.nemo_normalizer, "normalize_text_for_tts", lambda text, _l: text
+        ),
+        patch.object(text_preprocessor.sentence_segmenter, "is_available", return_value=False),
+        patch.object(text_preprocessor.sentence_segmenter, "split_text", side_effect=split),
+    ):
+        records = prepare_narration_records(
+            "The door closed.\n\n***\n\nDawn — The Great Hall\n\nShe sat down.\n\n\n\nHe left.",
+            source_path=tmp_path / "book.txt",
+            settings={},
+            captured_tts=None,
+            source_language="en",
+            workflow_kind="audiobook",
+            supplied_markup={},
+            text_pipeline_cache_path=tmp_path / "cache" / "text-pipeline.sqlite3",
+        )
+
+    assert records is not None
+    assert [
+        (record["original_sentence"], record.get("speech_plan")) for record in records.prepared
+    ] == [
+        ("The door closed.", {"scene_break_after": True}),
+        ("Dawn — The Great Hall.", {"scene_heading": True}),
+        ("She sat down.", {"scene_break_after": True}),
+        ("He left.", None),
+    ]

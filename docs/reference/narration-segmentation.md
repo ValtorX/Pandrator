@@ -71,6 +71,16 @@ the paragraph pause. Three or more authored newlines in plain text, explicit sce
 ornaments and chapter markers stop grouping. Empty EPUB metadata wrappers do not
 create scene gaps.
 
+Segment narration also marks the scene breaks the source shows. A scene gap (three
+or more newlines), a separator line of ornaments such as `* * *` or `⁂`, and an EPUB
+`<hr>` give the block before them the scene break mark; a separator line is not
+voiced and makes no block. A heading-style line such as "Saturday Afternoon — Anna"
+or "Three days later", judged before preparation adds its full stop, after text
+normalization, stays a block of its own with the scene heading mark. The parallel preparation of a long text gives the same blocks and
+marks as the one-pass preparation. See
+[assembly pauses and scene marks](document-ingestion.md) for the rule and the pauses
+the marks give.
+
 Packing keeps complete sentences in source order until the next sentence would
 exceed a budget. That sentence starts a new block and counting begins again.
 An individually oversized sentence still uses the existing fallback: natural
@@ -107,6 +117,10 @@ paragraph joins only the next paragraph of the same chapter, with no scene break
 between them, and only when neither paragraph has a quotation mark (an apostrophe
 inside a word does not count) or an opening dialogue dash, and both have at
 least one letter. A row of symbols is neither joined nor joined to, and a short last paragraph stays alone.
+A heading-style line, short with a spaced dash or no closing punctuation, such as
+"Dawn — The Great Hall" or "Harry Potter", is neither joined nor joined to either: it
+keeps its own block with the scene heading mark, and the point-of-view name after it
+still joins the paragraph after that.
 In scripts written without spaces between words, each Chinese or Japanese
 character counts as a word, and so does each letter cluster (a letter with its
 vowel and tone marks) in Thai, Lao, Khmer, Burmese and Tibetan. That counts more

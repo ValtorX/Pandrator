@@ -33,6 +33,35 @@ BLOCK_TAGS = frozenset(
     }
 )
 
+# Classes of an element that holds a printed page's label or break.
+PAGE_LABEL_CLASSES = frozenset({"pagenum", "pagebreak", "pb"})
+
+# Blocks in which a horizontal rule is layout, not a scene break.
+_NO_RULE_BLOCK_TAGS = frozenset({"aside", "td", "th"})
+# Words in a role, epub:type or class that name a footnote or endnote section.
+_NOTE_SECTION_WORDS = ("footnote", "endnote", "rearnote")
+
+
+def _attribute_words(*values: str) -> list[str]:
+    return [word.lower() for value in values for word in str(value or "").split()]
+
+
+def _marks_page_break(class_val: str, role: str, epub_type: str) -> bool:
+    """Whether an element's class, role or epub:type marks a printed page's break or label."""
+    return bool(
+        {word.lower() for word in str(class_val or "").split()} & PAGE_LABEL_CLASSES
+    ) or bool({"pagebreak", "doc-pagebreak"} & set(_attribute_words(role, epub_type)))
+
+
+def _names_notes(class_val: str, role: str, epub_type: str) -> bool:
+    """Whether an element's class, role or epub:type names footnotes or endnotes."""
+    return any(
+        note in word
+        for word in _attribute_words(class_val, role, epub_type)
+        for note in _NOTE_SECTION_WORDS
+    )
+
+
 PAGE_LABEL_TEXT_RE = re.compile(
     r"^\s*(?:p(?:age)?[.\s]*)?(?:\d{1,6}|[ivxlcdm]{1,12})[.)]?"
     r"(?:\s+of\s+\d{1,6})?\s*$",
@@ -102,6 +131,9 @@ class EPUBHTMLParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attr_dict = dict(attrs)
+        if tag == "hr":
+            self._handle_rule(attr_dict)
+            return
         id_val = attr_dict.get("id", "")
         if not id_val and tag == "a" and "name" in attr_dict:
             id_val = attr_dict["name"]
@@ -192,10 +224,9 @@ class EPUBHTMLParser(HTMLParser):
         # wrapper. Some commercial EPUBs put a complete chapter inside
         # ``<div class="pagebreak">…</div>``; treating every descendant as a
         # page number silently discards the book.
-        page_label_classes = {"pagenum", "pagebreak", "pb"}
         for page_idx, (tag_name, c_val, _, _, _, _) in enumerate(self.tag_stack):
             classes = {c.lower() for c in c_val.split()} if c_val else set()
-            if not classes.intersection(page_label_classes):
+            if not classes.intersection(PAGE_LABEL_CLASSES):
                 continue
             has_structural_descendant = any(
                 descendant[0].lower() in BLOCK_TAGS
@@ -224,6 +255,10 @@ class EPUBHTMLParser(HTMLParser):
                     })
 
     def handle_endtag(self, tag):
+        # ``<hr/>`` ends here as well; its start already added the break and
+        # pushed nothing.
+        if tag == "hr":
+            return
         # Anchor tag end
         if tag == "a" and self.anchor_stack:
             anchor_info = self.anchor_stack.pop()
@@ -250,25 +285,88 @@ class EPUBHTMLParser(HTMLParser):
             if tag_index != -1:
                 self._close_current_block()
                 self.block_stack = self.block_stack[:tag_index]
-                if self.block_stack:
-                    parent = self.block_stack[-1]
-                    self.current_block_tag = parent["tag"]
-                    self.current_block_id = parent["id"]
-                    self.current_block_classes = parent["classes"]
-                    self.current_block_nested_ids = parent["nested_ids"]
-                    self.current_block_role = parent["role"]
-                    self.current_block_epub_type = parent["epub_type"]
-                    self.current_block_roles = parent["roles"]
-                    self.current_block_epub_types = parent["epub_types"]
-                    self.current_block_aria_label = parent["aria_label"]
-                    self.current_block_narration_kind = parent["narration_kind"]
-                    self.current_parts = []
-                else:
-                    self.current_block_tag = None
-                    self.current_parts = []
+                self._resume_parent_block()
             
         if self.tag_stack:
             self.tag_stack.pop()
+
+    def _resume_parent_block(self):
+        """Continue the innermost open block, or none, after an inner block ended."""
+        if self.block_stack:
+            parent = self.block_stack[-1]
+            self.current_block_tag = parent["tag"]
+            self.current_block_id = parent["id"]
+            self.current_block_classes = parent["classes"]
+            self.current_block_nested_ids = parent["nested_ids"]
+            self.current_block_role = parent["role"]
+            self.current_block_epub_type = parent["epub_type"]
+            self.current_block_roles = parent["roles"]
+            self.current_block_epub_types = parent["epub_types"]
+            self.current_block_aria_label = parent["aria_label"]
+            self.current_block_narration_kind = parent["narration_kind"]
+        else:
+            self.current_block_tag = None
+        self.current_parts = []
+
+    def _handle_rule(self, attr_dict):
+        """An ``<hr>``: a scene break, unless it marks a printed page or sits among notes."""
+        id_val = attr_dict.get("id", "")
+        class_val = attr_dict.get("class") or ""
+        for c in class_val.split():
+            self.classes[c] += 1
+        own = (class_val, attr_dict.get("role") or "", attr_dict.get("epub:type") or "")
+        ancestors = [(item[1], item[3], item[4]) for item in self.tag_stack]
+        if (
+            any(_marks_page_break(*values) for values in (own, *ancestors))
+            or any(block["tag"] in _NO_RULE_BLOCK_TAGS for block in self.block_stack)
+            or any(_names_notes(*values) for values in ancestors)
+        ):
+            # No block: its id goes where any inline element's id goes.
+            if id_val:
+                if self.current_block_tag is not None:
+                    self.current_block_nested_ids.append(id_val)
+                else:
+                    self.pending_ids.append(id_val)
+            return
+        self._add_thematic_break(id_val)
+
+    def _add_thematic_break(self, id_val=""):
+        """Add an ``<hr>`` as a block of its own holding a ``***`` separator line.
+
+        The block it interrupts ends before it and resumes after it, so the
+        line stands between two paragraphs and preparation reads it as a
+        scene break. The rule's id is the block's.
+        """
+        self._close_current_block()
+        self.block_element_count += 1
+        text = "***"
+        block_idx = len(self.blocks)
+        nested_ids = [id_val] if id_val else []
+        self.blocks.append(
+            {
+                "tag": "hr",
+                "id": id_val,
+                "nested_ids": nested_ids,
+                "element_path": (
+                    *(item["element_index"] for item in self.block_stack),
+                    self.block_element_count,
+                ),
+                "classes": [],
+                "role": "",
+                "epub_type": "",
+                "roles": self._inherited_attr_values("role"),
+                "epub_types": self._inherited_attr_values("epub:type"),
+                "aria_label": "",
+                "narration_kind": "",
+                "parts": [{"type": "text", "content": text}],
+                "text": text,
+                "href": self.href,
+                "block_index": block_idx,
+            }
+        )
+        for nid in nested_ids:
+            self.ids.setdefault(nid, block_idx)
+        self._resume_parent_block()
 
     def _close_current_block(self):
         if self.current_block_tag is None:

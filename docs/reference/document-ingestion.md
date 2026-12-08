@@ -445,7 +445,34 @@ settings apply to narration too:
 A block ends a scene when its speech markup says `boundary_after="scene"` (speech structure
 analysis, annotated text or an assistant's speaker-plan markup) or when it carries the scene
 break mark, and it is a heading when its node kind is `heading` or it carries the scene heading
-mark. Segmentation sets neither mark yet. On a prepared or voiced book, **Mark scene breaks**
+mark.
+
+**Segment narration** of an audiobook sets both marks as it cuts a new book (the subtitle,
+voiceover and legacy preprocessing paths, and supplied speech markup, set none):
+
+- a scene gap, three or more newlines in plain text, gives the block before it the scene break;
+- an EPUB horizontal rule (`<hr>`) is extracted as a `***` line. A rule that marks a printed
+  page (class `pagebreak`, `pb` or `pagenum`, `epub:type="pagebreak"` or
+  `role="doc-pagebreak"`, on the rule or an element around it) is not, and neither is a rule
+  inside an aside, a table cell or a footnote or endnote section;
+- a separator line (see below) is not voiced: it makes no block, and the block before it gets
+  the scene break;
+- a heading-style line (see below) stays a block of its own with the scene heading mark, and
+  the block before it gets the scene break. It is judged on the paragraph before preparation
+  adds its full stop, after text normalization, so "Three days later" counts although its
+  block reads "Three days later."; a paragraph that gives more than one sentence is not a
+  heading, and neither is a heading cut in parts by a length budget. Join short paragraphs
+  neither joins a heading-style line to the next paragraph nor a short paragraph to a
+  heading-style line, and a dialogue merge does not cross a scene gap.
+
+The same placement as Mark scene breaks applies: no break on a chapter title or before the
+first block, one break per block, and a heading right after a separator or gap continues that
+opening. The parallel preparation of a long text marks exactly what the one-pass preparation
+marks; a chunk never ends inside a run of blank lines. A book prepared without these marks has
+none until Mark scene breaks is run, and preparing it again writes the blocks whose marks
+change anew, as a block with its own pause is.
+
+On a prepared or voiced book, **Mark scene breaks**
 (the MCP tools `pandrator_preview_scene_breaks` and `pandrator_mark_scene_breaks`, or
 `POST /api/v1/sessions/{sessionId}/scene-breaks/preview` and `.../scene-breaks/apply`) finds:
 
@@ -453,7 +480,11 @@ mark. Segmentation sets neither mark yet. On a prepared or voiced book, **Mark s
   row gets the scene break, and the row itself is kept and voiced as it is;
 - heading-style rows, short paragraphs that are not dialogue and either hold a spaced dash
   between two words ("Saturday Afternoon — Anna.") or end without punctuation ("Three days
-  later"): the row gets the scene heading mark and the block before it the scene break.
+  later"): the row gets the scene heading mark and the block before it the scene break. A
+  CJK or other full-width stop, a danda or another script's sentence mark counts as
+  punctuation, and a Thai or Lao line needs the spaced dash, as those scripts end a sentence
+  with no mark. A line that opens with a dash (`—`, `–` or `-`, a dialogue dash or a list
+  item) or holds a CJK corner bracket (`「」`, `『』`) is dialogue, not a heading.
 
 The web app offers the same action as **Plans → Mark scene breaks…** in the generation
 workspace, which lists the preview and applies it. The menu item is available on the active plan

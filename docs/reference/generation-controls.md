@@ -302,9 +302,13 @@ for the differences between models and serving routes.
 Long-form generation keeps a dialogue exchange integral. `dialogue_turn` uses
 the sentence pause; `continuation` avoids an added paragraph pause. Explicit
 paragraph/scene/chapter boundaries use the configured paragraph pause, raised to
-the chapter and scene pauses where those apply. A voiced book's separator and
-heading-style rows can be marked as scene breaks and scene headings in place,
-keeping every take; see [assembly pauses and scene marks](document-ingestion.md)
+the chapter and scene pauses where those apply. Segment narration marks the
+scene breaks and scene headings a new book's source shows: scene gaps, separator
+lines, EPUB `<hr>` rules and heading-style lines. It does not voice a separator
+line. A
+voiced book's separator and heading-style rows can be marked as scene breaks and
+scene headings in place, keeping every take; see
+[assembly pauses and scene marks](document-ingestion.md)
 and the MCP tools `pandrator_preview_scene_breaks` and `pandrator_mark_scene_breaks`.
 
 A timed annotated cue retains its source timing envelope. Internal voice
