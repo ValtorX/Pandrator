@@ -1917,6 +1917,129 @@ class SceneBreakPreparationTests(unittest.TestCase):
                     [("A.", self.BREAK), ("Dawn — Keep.", self.HEADING), ("B.", None)],
                 )
 
+    def test_preparation_and_the_in_place_rule_agree_except_where_documented(self):
+        """Prepared rows read by the in-place rule (7-A1, V1; retrospective F7).
+
+        The two judge a line on different text: preparation reads the source line, the rule
+        the stored row with the full stop preparation added. This pins every difference.
+        """
+
+        from pandrator.logic.scene_breaks import SceneRow, detect_scene_breaks
+
+        text = "\n\n".join(
+            [
+                "The first scene ends.",
+                "Saturday Afternoon — Anna",  # dashed: both find it
+                "She sat down at the long table.",
+                "He waited — and then he left.",  # prose with a dash: neither finds it
+                "Three days later",  # undashed: only preparation finds it
+                "The second scene begins here.",
+                "***",  # separator: only preparation marks it, and drops the row
+                "The third scene begins here.",
+            ]
+        ) + "\n\n\n\n" + "The fourth scene begins here."  # a gap: only preparation marks it
+        rows = self.prepare(text, audiobook_short_paragraph_words=0)
+        prepared = {
+            (row["original_sentence"], key)
+            for row in rows
+            for key in (row.get("speech_plan") or {})
+        }
+        found = detect_scene_breaks(
+            SceneRow(str(index), index, "paragraph", row["original_sentence"])
+            for index, row in enumerate(rows)
+        )
+        by_id = {str(index): row["original_sentence"] for index, row in enumerate(rows)}
+        in_place = {(by_id[block_id], key) for block_id, key in found.marks()}
+        shared = {
+            ("The first scene ends.", "scene_break_after"),
+            ("Saturday Afternoon — Anna.", "scene_heading"),
+        }
+        assert shared <= prepared and shared <= in_place
+        # What only preparation marks: the undashed heading with the break before it, and
+        # the breaks of the separator and the gap, whose rows it judged on the source.
+        self.assertEqual(
+            prepared - in_place,
+            {
+                ("He waited — and then he left.", "scene_break_after"),
+                ("Three days later.", "scene_heading"),
+                ("The second scene begins here.", "scene_break_after"),
+                ("The third scene begins here.", "scene_break_after"),
+            },
+        )
+        # What only the rule marks: nothing.
+        self.assertEqual(in_place - prepared, set())
+
+    def test_the_in_place_rule_reads_a_prepared_heading_mark_as_an_opening(self):
+        """An undashed heading only preparation finds, then a dashed one (7-A1 review).
+
+        Preparation reads the pair as one opening. The rule, given the stored heading
+        marks, does too, and adds no break or heading of its own.
+        """
+
+        from pandrator.logic.scene_breaks import SceneRow, detect_scene_breaks
+
+        text = "\n\n".join(["A.", "Three days later", "Anna — The Hall", "B."])
+        rows = self.prepare(text, audiobook_short_paragraph_words=0)
+        self.assertEqual(
+            [(row["original_sentence"], row.get("speech_plan")) for row in rows],
+            [
+                ("A.", self.BREAK),
+                ("Three days later.", self.HEADING),
+                ("Anna — The Hall.", None),
+                ("B.", None),
+            ],
+        )
+        marked = {
+            str(index)
+            for index, row in enumerate(rows)
+            if (row.get("speech_plan") or {}).get("scene_heading") is True
+        }
+        found = detect_scene_breaks(
+            (
+                SceneRow(str(index), index, "paragraph", row["original_sentence"])
+                for index, row in enumerate(rows)
+            ),
+            marked_headings=marked,
+        )
+        self.assertEqual(found.marks(), [])
+        self.assertEqual([item.opening.id for item in found.skipped], ["2"])
+
+    def test_a_sentence_with_a_spaced_dash_is_not_a_heading(self):
+        for sentence in (
+            "He waited – and waited.",
+            "He waited — and then he left.",
+            "She stopped — just once — and went on.",
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(
+                    self.marks(f"A.\n\n{sentence}\n\nB.", audiobook_short_paragraph_words=0),
+                    [("A.", None), (sentence, None), ("B.", None)],
+                )
+
+    def test_a_run_of_heading_style_rows_marks_only_the_first(self):
+        for heading_rows in (
+            ["Saturday Afternoon — Anna", "Three days later"],
+            ["Saturday Afternoon — Anna", "Draconia", "Monday — Bob"],
+        ):
+            with self.subTest(rows=heading_rows):
+                text = "A.\n\n" + "\n\n".join(heading_rows) + "\n\nShe sat down at the table."
+                expected = [("A.", self.BREAK), (f"{heading_rows[0]}.", self.HEADING)]
+                expected += [(f"{row}.", None) for row in heading_rows[1:]]
+                expected += [("She sat down at the table.", None)]
+                self.assertEqual(
+                    self.marks(text, audiobook_short_paragraph_words=0), expected
+                )
+
+    def test_a_lone_dash_paragraph_is_voiced_and_marks_no_break(self):
+        for line in ("-", "—", "_", "="):
+            with self.subTest(line=line):
+                marked = self.marks(f"A.\n\n{line}\n\nB.")
+                # The dash row is kept and voiced as it is, between the two paragraphs.
+                self.assertEqual(len(marked), 3, marked)
+                self.assertEqual((marked[0][0], marked[2][0]), ("A.", "B."))
+                self.assertTrue(marked[1][0].startswith(line), marked)
+                self.assertTrue(all(plan is None for _text, plan in marked), marked)
+
     def test_a_paragraph_of_more_than_one_sentence_is_not_a_heading(self):
         def split(text):
             return ["Dawn came.", "Keep."] if text == "Dawn came Keep." else self._split(text)
@@ -1963,7 +2086,8 @@ class SceneBreakPreparationTests(unittest.TestCase):
         rows = self.prepare("A.\n\n***\n\nThree days later\n\nB.", audiobook_preparation=False)
         self.assertEqual(
             [row["original_sentence"] for row in rows],
-            ["A.", "***.", "Three days later.", "B."],
+            # No ornament line is voiced here either: nothing marks a break from it.
+            ["A.", "Three days later.", "B."],
         )
         self.assertTrue(all("speech_plan" not in row for row in rows))
 

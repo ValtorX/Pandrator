@@ -8,6 +8,7 @@ from pandrator.logic.scene_breaks import (
     SCENE_BREAK_AFTER,
     SCENE_HEADING,
     SceneRow,
+    break_blocks,
     detect_scene_breaks,
     is_scene_heading_line,
     is_separator_line,
@@ -90,7 +91,56 @@ def test_lines_that_are_not_headings(line):
 
 
 def test_twelve_words_is_the_longest_heading():
-    assert is_scene_heading_line("One two three four five six seven eight nine ten eleven — twelve.")
+    assert is_scene_heading_line("One two three four five six seven eight nine ten eleven — Twelve.")
+
+
+# Ordinary prose with a spaced dash: a dash that continues the clause, not a heading.
+DASHED_PROSE = [
+    "He waited – and waited.",
+    "He waited — and then he left.",
+    "She stopped — just once — and went on.",
+    "It was late – too late.",
+    "The door opened — slowly.",
+]
+# Headings: what follows the dash names a person, a place or a title.
+DASHED_HEADINGS = [
+    "Saturday Afternoon — Anna.",
+    "Monday morning — The harbour.",
+    "Late Evening — The Citadel.",
+    "Three days later — Draconia.",
+    "Abend — Anna.",
+    "下午 — 安娜。",
+    "रविवार — अन्ना।",
+    # Georgian is written without case, though Unicode files Mkhedruli as lowercase.
+    "შაბათი — ანა.",
+]
+
+
+@pytest.mark.parametrize("line", DASHED_PROSE)
+def test_a_sentence_with_a_spaced_dash_is_not_a_heading(line):
+    assert not is_scene_heading_line(line)
+
+
+@pytest.mark.parametrize("line", DASHED_HEADINGS)
+def test_a_name_after_a_spaced_dash_is_a_heading(line):
+    assert is_scene_heading_line(line)
+
+
+def test_one_lowercase_word_after_any_spaced_dash_makes_it_prose():
+    assert not is_scene_heading_line("Saturday — Anna — and then Bob.")
+    assert is_scene_heading_line("Saturday — Anna — Bob.")
+
+
+@pytest.mark.parametrize("line", ["-", "–", "—", "_", "=", "-.", "—.", "_.", "=.", " – "])
+def test_a_lone_dash_or_rule_character_is_not_a_separator(line):
+    assert not is_separator_line(line)
+
+
+@pytest.mark.parametrize(
+    "line", ["***", "* * *", "---", "#", "*", "⁂", "~~~", "- -", "--", "• • •", "***."]
+)
+def test_ornaments_stay_separators(line):
+    assert is_separator_line(line)
 
 
 def _rows(*specs: tuple[str, str]) -> list[SceneRow]:
@@ -153,12 +203,15 @@ def test_the_first_block_and_a_heading_after_a_heading_are_skipped():
         ("paragraph", "The fog came early that year."),
     )
     detection = detect_scene_breaks(rows)
-    assert [row.id for row in detection.headings] == ["b0", "b1"]
+    # The second heading-style row continues the first: it is listed as skipped and gets
+    # no heading mark of its own.
+    assert [row.id for row in detection.headings] == ["b0"]
     assert detection.breaks == ()
     assert [(item.opening.id, item.reason) for item in detection.skipped] == [
         ("b0", "first_block"),
         ("b1", "after_scene_heading"),
     ]
+    assert detection.marks() == [("b0", SCENE_HEADING)]
     only_separator = detect_scene_breaks(_rows(("paragraph", "* * *"), ("paragraph", "Text.")))
     assert [(item.opening.id, item.reason) for item in only_separator.skipped] == [
         ("b0", "first_block")
@@ -316,3 +369,81 @@ def test_more_dialogue_dashes_and_terminal_marks_are_not_headings(line):
 )
 def test_a_spaced_dash_heading_may_end_with_one_full_stop_of_its_script(line):
     assert is_scene_heading_line(line)
+
+
+def test_a_run_of_heading_rows_gives_the_first_the_heading_and_the_rest_continue():
+    rows = _rows(
+        ("paragraph", "The scene ends here."),
+        ("paragraph", "Saturday Afternoon — Anna."),  # 1: the run's first heading
+        ("paragraph", "Monday Morning — Bob."),  # 2: continues
+        ("paragraph", "Late Evening — Carol."),  # 3: continues the run too
+        ("paragraph", "The text begins."),
+        ("paragraph", "Tuesday — Dave."),  # 5: a new run
+    )
+    detection = detect_scene_breaks(rows)
+    assert [row.id for row in detection.headings] == ["b1", "b5"]
+    assert [(item.row.id, item.opening.id) for item in detection.breaks] == [
+        ("b0", "b1"),
+        ("b4", "b5"),
+    ]
+    assert [(item.opening.id, item.opening_kind, item.reason) for item in detection.skipped] == [
+        ("b2", "heading", "after_scene_heading"),
+        ("b3", "heading", "after_scene_heading"),
+    ]
+    assert detection.marks() == [
+        ("b0", SCENE_BREAK_AFTER),
+        ("b1", SCENE_HEADING),
+        ("b4", SCENE_BREAK_AFTER),
+        ("b5", SCENE_HEADING),
+    ]
+
+
+def test_a_heading_after_a_separator_that_follows_a_heading_still_gets_its_mark():
+    rows = _rows(
+        ("paragraph", "Saturday Afternoon — Anna."),
+        ("paragraph", "* * *"),
+        ("paragraph", "Monday Morning — Bob."),
+    )
+    detection = detect_scene_breaks(rows)
+    assert [row.id for row in detection.headings] == ["b0", "b2"]
+
+
+def test_a_heading_right_after_a_marked_heading_the_rule_misses_continues_it():
+    rows = _rows(
+        ("paragraph", "The scene ends here."),
+        ("paragraph", "Three days later."),  # 1: preparation marked it; the rule misses it
+        ("paragraph", "Anna — The Hall."),  # 2: continues that opening
+        ("paragraph", "The text begins."),
+    )
+    unmarked = detect_scene_breaks(rows)
+    assert unmarked.marks() == [("b1", SCENE_BREAK_AFTER), ("b2", SCENE_HEADING)]
+    detection = detect_scene_breaks(rows, marked_headings={"b1"})
+    assert detection.marks() == []
+    assert detection.headings == ()
+    assert [(item.opening.id, item.reason) for item in detection.skipped] == [
+        ("b2", "after_scene_heading")
+    ]
+
+
+def test_break_blocks_walks_each_row_with_the_nearest_earlier_non_separator():
+    rows = _rows(
+        ("paragraph", "One."),
+        ("subtitle_cue", "A cue."),
+        ("paragraph", "* * *"),
+        ("paragraph", "~"),
+        ("chapter_marker", "* * *"),
+        ("paragraph", "* * *"),
+        ("paragraph", "Two."),
+    )
+    walk = [
+        (row.id, None if before is None else before.id)
+        for row, before in break_blocks(rows, lambda row: is_separator_line(row.text))
+    ]
+    assert walk == [
+        ("b0", None),
+        ("b2", "b0"),
+        ("b3", "b0"),
+        ("b4", "b0"),
+        ("b5", "b4"),  # a chapter title is the nearest block
+        ("b6", "b4"),
+    ]

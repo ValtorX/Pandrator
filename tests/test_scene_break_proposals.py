@@ -13,6 +13,7 @@ import contextlib
 import json
 import threading
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -209,9 +210,10 @@ def test_asking_queues_a_job_and_writes_nothing_then_the_preview_lists_the_propo
     assert result["plan_revision_id"] == book["revision_id"]
     assert result["model"] == "local/test"
     assert (result["first_chapter"], result["last_chapter"], result["chapter_count"]) == (1, 1, 1)
-    # Only ids, ordinals and reasons are stored, no row text and no credential.
+    # Only ids, ordinals and reasons are stored, no row text and no credential. Row 1 is a
+    # heading the rule finds: the request marks it, so the model may not name it.
     assert [(item["segment_id"], item["ordinal"]) for item in result["proposals"]] == [
-        (book["segment_ids"][index], index) for index in sorted(CHOSEN)
+        (book["segment_ids"][index], index) for index in sorted(set(CHOSEN) - {1})
     ]
     assert SECRET not in stored and "Rain had been tapping" not in stored
     assert [event.stage for event in usage] == ["scene_break_proposals"]
@@ -222,6 +224,8 @@ def test_asking_queues_a_job_and_writes_nothing_then_the_preview_lists_the_propo
     assert [row["ordinal"] for row in sent["rows"]] == list(range(10))
     assert {row["ordinal"]: row["kind"] for row in sent["rows"] if "kind" in row} == {
         0: "chapter_title",
+        1: "scene_heading",
+        5: "scene_heading",
         8: "separator",
     }
     assert SECRET not in json.dumps(calls[0]["messages"], default=str)
@@ -628,8 +632,8 @@ def test_cancelling_through_the_queue_while_the_job_runs_ends_it_canceled(book):
     queued = None
     calls = []
 
-    def small_batches(rows, first, last):
-        return real_batches(rows, first, last, batch_rows=4)
+    def small_batches(rows, first, last, **kwargs):
+        return real_batches(rows, first, last, batch_rows=4, **kwargs)
 
     def model(**kwargs):
         calls.append(kwargs)
@@ -718,9 +722,9 @@ def test_a_chapter_range_limits_what_the_model_reads(case):
         assert queued.status_code == 202, queued.get_json()
         run_job(book)
         sent = json.loads(calls[0]["messages"][1]["content"])
-        # Chapter 2 alone, with the end of chapter 1 as context the model may not name.
+        # Chapter 2 alone, with no context from chapter 1: only the range's rows are sent.
         assert [row["ordinal"] for row in sent["rows"]] == [3, 4, 5]
-        assert [row["ordinal"] for row in sent["context_before"]] == [0, 1, 2]
+        assert sent["context_before"] == []
         listed = preview(book)
         assert len(calls) == 1
         assert [item["ordinal"] for item in listed["proposals"]] == [5]
@@ -779,10 +783,10 @@ def test_batches_hold_about_sixty_rows_with_context_and_cap_a_rows_text():
     }
     long_row = next(row for row in batches[2].request["rows"] if row["ordinal"] == 132)
     assert len(long_row["text"]) == 1200 and long_row["text"].endswith("…")
-    # Chapter 2 alone starts after chapter 1, with chapter 1's last rows as context.
+    # Chapter 2 alone starts after chapter 1, and none of chapter 1's rows is sent as context.
     second = proposal_batches(rows, 2, 2)
     assert [batch.first_ordinal for batch in second] == [133]
-    assert second[0].request["context_before"][-1]["ordinal"] == 132
+    assert second[0].request["context_before"] == []
     assert second[0].request["rows"][0] == {
         "ordinal": 133, "text": "Chapter Two", "kind": "chapter_title"
     }
@@ -890,3 +894,151 @@ def test_the_manifest_without_marks_is_untouched_by_asking(book):
     preview(book)
     assert _pauses(book, generation_run_id=book["run_id"]) == PLAYLIST_BEFORE
     assert _assemble(book, book["run_id"])[1] == MANIFEST_BEFORE
+
+
+def test_an_older_request_s_proposals_are_refused_and_name_the_latest(book):
+    before = _state(book)
+    older = propose(book, CHOSEN)
+    older_preview = preview(book)
+    assert older_preview["proposal_set"]["job_id"] == older
+    newer = propose(book, {3: "again"})
+    assert newer != older
+    refused = accept(book, older_preview, [3])
+    assert refused.status_code == 409, refused.get_json()
+    error = refused.get_json()["error"]
+    assert error["code"] == "scene_break_proposals_changed"
+    for words in (older, newer, "not the latest", "Preview the scene breaks again",
+                  "latest proposal_set.job_id"):
+        assert words in error["message"]
+    assert _state(book) == before
+    assert _marks(book) == {block_id: {} for block_id in book["segment_ids"]}
+    # The latest request's proposals are accepted.
+    latest = preview(book)
+    assert latest["proposal_set"]["job_id"] == newer
+    accepted = accept(book, latest, [3])
+    assert accepted.status_code == 200, accepted.get_json()
+    assert _marks(book)[book["segment_ids"][2]] == {"scene_break_after": True}
+
+
+def test_a_marked_heading_row_and_the_row_after_it_are_not_proposals():
+    rows = [
+        _row(0, "Chapter One", "chapter_marker"),
+        _row(1, "The scene ends."),
+        _row(2, "Dawn."),  # carries the heading mark; the rule does not find it
+        _row(3, "Draconia."),  # right after a marked heading
+        _row(4, "She walked in."),
+        _row(5, "Part Two", "heading"),  # a heading node
+        _row(6, "A new beginning."),  # right after a heading node
+        _row(7, "Later she left."),
+    ]
+    items = [
+        MarkedRow(row, 1, frozenset({"scene_heading"}) if row.ordinal == 2 else frozenset())
+        for row in rows
+    ]
+    detection = detect_scene_breaks(rows)
+    assert detection.headings == ()
+    result = {
+        "proposals": [
+            {"segment_id": f"id-{ordinal}", "ordinal": ordinal, "reason": "r"}
+            for ordinal in (2, 3, 4, 5, 6, 7)
+        ]
+    }
+    proposals, dropped = acceptable_proposals(items, detection, result)
+    assert dropped == 4
+    assert [(p.opening.ordinal, p.acceptable) for p in proposals] == [(4, True), (7, True)]
+
+
+def test_the_request_marks_headings_and_does_not_let_the_model_name_them():
+    rows = [
+        _row(0, "Chapter One", "chapter_marker"),
+        _row(1, "Dawn."),
+        _row(2, "Draconia."),
+        _row(3, "Part Two", "heading"),
+        _row(4, "She walked in."),
+    ]
+    batch = proposal_batches(rows, 1, 1, scene_headings=frozenset({"id-1"}))[0]
+    assert batch.valid == frozenset({2, 4})
+    assert {row["ordinal"]: row["kind"] for row in batch.request["rows"] if "kind" in row} == {
+        0: "chapter_title",
+        1: "scene_heading",
+        3: "scene_heading",
+    }
+    assert "scene_heading" in SYSTEM_PROMPT and "never name either" in SYSTEM_PROMPT
+
+
+def test_the_job_tells_the_model_which_rows_are_marked_headings(book):
+    heading = book["segment_ids"][3]
+    marked = book["client"].patch(
+        f"/api/v1/generation-segments/{heading}",
+        json={"scene_heading": True},
+        headers={
+            **book["headers"],
+            "If-Match": f'"{_block(book, heading).revision}"',
+            "Idempotency-Key": str(uuid.uuid4()),
+        },
+    )
+    assert marked.status_code == 200, marked.get_json()
+    calls: list[dict[str, Any]] = []
+    with stubbed(_llm({3: "a heading already", 4: "later", 7: "x"}, calls)):
+        queued = ask(book)
+        assert queued.status_code == 202, queued.get_json()
+        run_job(book)
+    sent = json.loads(calls[0]["messages"][1]["content"])
+    kinds = {row["ordinal"]: row["kind"] for row in sent["rows"] if "kind" in row}
+    assert kinds[3] == "scene_heading"
+    listed = preview(book)
+    assert 3 not in [item["ordinal"] for item in listed["proposals"]]
+    # The row right after the marked heading is dropped by the preview, not named.
+    assert 4 not in [item["ordinal"] for item in listed["proposals"]]
+
+
+APPLY_BODY_FIXTURE = Path(__file__).parent / "fixtures" / "scene-break-apply-body.json"
+
+
+def test_the_apply_body_the_web_client_sends_is_accepted_by_the_server(book):
+    """V4: the body the web unit test captures from ``sceneBreakApi.apply`` is posted as is.
+
+    ``web/unit-tests/scene-breaks.test.mjs`` asserts the client's body equals this fixture,
+    so a drift in either the client's field names or the server's request model fails one
+    side of the pair.
+    """
+
+    before = _state(book)
+    propose(book, CHOSEN)
+    listed = preview(book)
+    ids = book["segment_ids"]
+    values = {
+        "detection_hash": listed["detection_hash"],
+        "proposal_job_id": listed["proposal_set"]["job_id"],
+        "accepted_proposal": ids[3],
+        # Opening 5 is a rule heading: its heading mark and the break before it are skipped.
+        "skipped_opening": ids[5],
+    }
+    text = APPLY_BODY_FIXTURE.read_text(encoding="utf-8")
+    for name, value in values.items():
+        text = text.replace("{{" + name + "}}", value)
+    assert "{{" not in text
+    body = json.loads(text)
+    assert set(body) == {"detection_hash", "proposal_job_id", "accepted_proposals", "skip_openings"}
+
+    response = book["client"].post(
+        f"/api/v1/sessions/{book['session_id']}/scene-breaks/apply",
+        json=body,
+        headers={**book["headers"], "Idempotency-Key": f"fixture:{uuid.uuid4()}"},
+    )
+    assert response.status_code == 200, response.get_json()
+    applied = response.get_json()
+    SceneBreakApplyResult.model_validate(applied)
+    by_status = {}
+    for item in applied["marks"]:
+        by_status.setdefault(item["status"], []).append((item["segment_id"], item["mark"]))
+    assert sorted(by_status["skipped"]) == sorted(
+        [(ids[4], "scene_break_after"), (ids[5], "scene_heading")]
+    )
+    assert (ids[2], "scene_break_after") in by_status["written"]
+    assert applied["skipped_count"] == 2
+    marks = _marks(book)
+    assert marks[ids[2]] == {"scene_break_after": True}
+    assert marks[ids[5]] == {}
+    assert marks[ids[4]] == {}
+    _assert_only_marks_changed(before, _state(book), [ids[1], ids[2], ids[7]])

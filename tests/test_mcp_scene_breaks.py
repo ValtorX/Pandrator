@@ -25,6 +25,7 @@ from pandrator.web.scene_break_proposals import PROPOSALS_CHANGED_MESSAGE
 from pandrator_mcp.clients.application import _unmodelled_conflict
 from pandrator_mcp.errors import PandratorMcpError
 from pandrator_mcp.schemas.generation import (
+    ListGenerationSegmentsInput,
     UpdateGenerationSegmentBatchItem,
     UpdateGenerationSegmentInput,
     UpdateGenerationSegmentsInput,
@@ -49,6 +50,7 @@ from tests.test_scene_break_marks import (
     _assert_only_marks_changed,
     _ids,
     _marks,
+    _patch_block,
     apply,
     preview,
 )
@@ -96,11 +98,14 @@ class SceneApplication(FlaskApplication):
         idempotency_key: str,
         proposal_job_id: str | None = None,
         accepted_proposals: Any = (),
+        skip_openings: Any = (),
     ) -> dict[str, Any]:
         assert session_id == self.book["session_id"]
         body: dict[str, Any] = {"detection_hash": detection_hash}
         if accepted_proposals:
             body.update(proposal_job_id=proposal_job_id, accepted_proposals=list(accepted_proposals))
+        if skip_openings:
+            body["skip_openings"] = list(skip_openings)
         return self._post("apply", body, idempotency_key)
 
     def propose_scene_breaks(
@@ -193,13 +198,16 @@ def test_tools_preview_and_mark_as_the_routes_do_and_the_segment_tools_clear(boo
     ]
     after = _state(book)
     _assert_only_marks_changed(before, after, marked_ids)
-    for block_id in (break_id, heading_id):
-        assert after["blocks"][block_id] == before["blocks"][block_id]
+    for block_id, key in ((break_id, "scene_break_after"), (heading_id, "scene_heading")):
+        assert after["blocks"][block_id][:4] == before["blocks"][block_id][:4]
+        assert after["blocks"][block_id][4] == {**before["blocks"][block_id][4], key: False}
     expected = list(PLAYLIST_MARKED)
     expected[4], expected[5] = PLAYLIST_BEFORE[4], PLAYLIST_BEFORE[5]
     assert _pauses(book, generation_run_id=book["run_id"]) == expected
     marks = _marks(book)
-    assert marks[break_id] == {} and marks[heading_id] == {}
+    # A cleared mark is kept as false, which the pause rules do not read.
+    assert marks[break_id] == {"scene_break_after": False}
+    assert marks[heading_id] == {"scene_heading": False}
 
     # The single tool sets a mark in place again.
     update_generation_segment(
@@ -366,6 +374,15 @@ def test_tools_send_the_range_and_the_accepted_proposals():
             accepted_proposals=["a", "b"],
         ),
     )
+    mark_scene_breaks(
+        runtime,
+        MarkSceneBreaksInput(
+            session_id="s",
+            detection_hash="sb1:x",
+            idempotency_key="scene-mcp:12345679",
+            skip_openings=["opening-1"],
+        ),
+    )
     assert sent == [
         ("propose", {"first_chapter": 1, "last_chapter": 6, "idempotency_key": "propose:1234"}),
         (
@@ -375,6 +392,17 @@ def test_tools_send_the_range_and_the_accepted_proposals():
                 "idempotency_key": "scene-mcp:12345678",
                 "proposal_job_id": "job-1",
                 "accepted_proposals": ["a", "b"],
+                "skip_openings": [],
+            },
+        ),
+        (
+            "apply",
+            {
+                "detection_hash": "sb1:x",
+                "idempotency_key": "scene-mcp:12345679",
+                "proposal_job_id": None,
+                "accepted_proposals": [],
+                "skip_openings": ["opening-1"],
             },
         ),
     ]
@@ -479,6 +507,8 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
     mark_tool = tools["pandrator_mark_scene_breaks"]
     assert preview_tool.annotations.read_only_hint is True
     assert mark_tool.annotations.read_only_hint is False
+    # The preview says what the rule finds in place (7-A1, F7).
+    assert "spaced dash" in " ".join(preview_tool.description.split())
     assert propose_tool.annotations.read_only_hint is False
     assert set(propose_tool.input_schema["required"]) == {"session_id", "idempotency_key"}
     assert {"first_chapter", "last_chapter"} <= set(propose_tool.input_schema["properties"])
@@ -585,3 +615,88 @@ def test_the_real_client_sends_the_scene_break_bodies_and_passes_the_provider_re
     assert refused.value.code == "llm_provider_required"
     assert str(refused.value) == remedy
     assert refused.value.details["status"] == 422
+
+
+def test_mark_skip_openings_leaves_a_cleared_opening_alone_and_a_non_opening_is_refused(book):
+    runtime = _runtime(SceneApplication(book))
+    break_id, heading_id = book["segment_ids"][4], book["segment_ids"][5]
+    first = mark_scene_breaks(
+        runtime,
+        MarkSceneBreaksInput(
+            session_id=book["session_id"],
+            detection_hash=preview(book)["detection_hash"],
+            idempotency_key=f"scene-mcp:{uuid.uuid4()}",
+        ),
+    )
+    assert first.result["skipped_count"] == 0
+    for block_id, key in ((break_id, "scene_break_after"), (heading_id, "scene_heading")):
+        assert _patch_block(book, block_id, {key: False}).status_code == 200
+
+    previewed = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    assert previewed.result["counts"]["cleared"] == 2
+    # The mark action says what a cleared item needs, and skips the cleared opening as the
+    # web dialog does.
+    assert "skip_openings" in previewed.next_actions[-1].reason
+    assert previewed.next_actions[-1].arguments["skip_openings"] == [heading_id]
+
+    marked = mark_scene_breaks(
+        runtime,
+        MarkSceneBreaksInput(
+            session_id=book["session_id"],
+            detection_hash=previewed.result["detection_hash"],
+            idempotency_key=f"scene-mcp:{uuid.uuid4()}",
+            skip_openings=[heading_id],
+        ),
+    )
+    assert marked.result["skipped_count"] == 2
+    assert [
+        (item["segment_id"], item["mark"])
+        for item in marked.result["marks"]
+        if item["status"] == "skipped"
+    ] == [(break_id, "scene_break_after"), (heading_id, "scene_heading")]
+    assert _marks(book)[break_id] == {"scene_break_after": False}
+    assert _marks(book)[heading_id] == {"scene_heading": False}
+
+    # An id that is not an opening is refused with the route's remedy, before anything is written.
+    with pytest.raises(PandratorMcpError) as refused:
+        mark_scene_breaks(
+            runtime,
+            MarkSceneBreaksInput(
+                session_id=book["session_id"],
+                detection_hash=previewed.result["detection_hash"],
+                idempotency_key=f"scene-mcp:{uuid.uuid4()}",
+                skip_openings=[book["segment_ids"][3]],
+            ),
+        )
+    assert "Pass only the segment_id of a heading" in f"{refused.value} {refused.value.details}"
+    assert _marks(book)[break_id] == {"scene_break_after": False}
+
+    # Without skip_openings a cleared mark is written again.
+    again = mark_scene_breaks(
+        runtime,
+        MarkSceneBreaksInput(
+            session_id=book["session_id"],
+            detection_hash=previewed.result["detection_hash"],
+            idempotency_key=f"scene-mcp:{uuid.uuid4()}",
+        ),
+    )
+    assert again.result["written_count"] == 2
+    assert _marks(book)[break_id] == {"scene_break_after": True}
+
+
+def test_the_preview_names_a_manual_pause_that_wins_over_a_scene_mark(book):
+    runtime = _runtime(SceneApplication(book))
+    break_id = book["segment_ids"][4]
+    assert _patch_block(book, break_id, {"silence_after_ms": 900}).status_code == 200
+    previewed = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    pause = [
+        action
+        for action in previewed.next_actions
+        if action.tool == "pandrator_list_generation_segments"
+    ]
+    assert len(pause) == 1
+    assert "manual pause" in pause[0].reason and "clear_silence_after" in pause[0].reason
+    assert pause[0].arguments["session_id"] == book["session_id"]
+    # It names the flagged block, so the listing shows that block and no other.
+    assert pause[0].arguments["segment_ids"] == [break_id]
+    ListGenerationSegmentsInput.model_validate(pause[0].arguments)

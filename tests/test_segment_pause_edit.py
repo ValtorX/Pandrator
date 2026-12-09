@@ -526,6 +526,62 @@ def test_a_split_block_keeps_the_pause_its_clear_gives_back(book):
     assert "silence_override_ms" not in plan and PAUSE_BEFORE_OVERRIDE_KEY not in plan
 
 
+def _active_revision(book: dict) -> str:
+    with book["services"]["database"].session() as session:
+        return session.scalar(
+            select(m.GenerationPlan.active_revision_id).where(
+                m.GenerationPlan.session_id == book["session_id"]
+            )
+        )
+
+
+def _scene_marks_of(book: dict, block_id: str) -> dict[str, Any]:
+    _stored, plan = _pause_of(book, block_id)
+    return {key: plan[key] for key in ("scene_break_after", "scene_heading") if key in plan}
+
+
+def test_a_merged_block_keeps_the_scene_marks_of_its_end(book):
+    left_id, right_id = book["segment_ids"][0], book["segment_ids"][1]
+    _single(book, left_id, scene_heading=True)
+    _single(book, right_id, scene_break_after=True)
+    result = book["services"]["generation"].revise_topology(
+        book["session_id"],
+        _active_revision(book),
+        {"action": "merge", "left_segment_id": left_id, "right_segment_id": right_id},
+    )
+    (merged,) = result["lineage"][left_id]
+    # The merged block ends where the right block ended.
+    assert _scene_marks_of(book, merged) == {"scene_break_after": True}
+
+
+def test_a_split_block_keeps_the_scene_marks_on_the_part_that_ends_it(book):
+    block_id = book["segment_ids"][EDITED]
+    _single(book, block_id, scene_break_after=True)
+    _single(book, block_id, scene_heading=True)
+    result = book["services"]["generation"].revise_topology(
+        book["session_id"],
+        _active_revision(book),
+        {"action": "split", "segment_id": block_id, "cursor": 4, "text_layer": "display"},
+    )
+    left, right = result["lineage"][block_id]
+    assert _scene_marks_of(book, right) == {"scene_break_after": True, "scene_heading": True}
+    assert _scene_marks_of(book, left) == {}
+
+
+def test_a_cleared_mark_is_kept_as_false_through_a_split(book):
+    block_id = book["segment_ids"][EDITED]
+    _single(book, block_id, scene_break_after=True)
+    _single(book, block_id, scene_break_after=False)
+    assert _scene_marks_of(book, block_id) == {"scene_break_after": False}
+    result = book["services"]["generation"].revise_topology(
+        book["session_id"],
+        _active_revision(book),
+        {"action": "split", "segment_id": block_id, "cursor": 4, "text_layer": "display"},
+    )
+    _left, right = result["lineage"][block_id]
+    assert _scene_marks_of(book, right) == {"scene_break_after": False}
+
+
 def test_set_and_clear_together_and_a_negative_pause_are_refused(book):
     block_id = book["segment_ids"][EDITED]
     common = {

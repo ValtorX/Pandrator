@@ -20,13 +20,16 @@ from sqlalchemy.orm import Session
 
 from pandrator.logic.scene_breaks import (
     SCENE_BREAK_AFTER,
+    SCENE_HEADING,
     SceneBreakDetection,
     SceneRow,
+    break_blocks,
+    detect_scene_breaks,
     is_separator_line,
 )
 
 from . import models as m
-from .scene_break_rows import MarkedRow, active_revision_id, read_rows
+from .scene_break_rows import MarkedRow, active_revision_id, marked_heading_ids, read_rows
 
 PROPOSE_JOB_KIND = "scene_breaks.propose"
 PROPOSE_USAGE_STAGE = "scene_break_proposals"
@@ -64,6 +67,11 @@ PROPOSALS_CHANGED_MESSAGE = (
     "Preview the scene breaks again (and ask for proposals again if the speech plan "
     "changed), then apply the proposals you accept."
 )
+PROPOSALS_SUPERSEDED_MESSAGE = (
+    "The proposal request {named} is not the latest one{latest}: a newer request replaced its "
+    "list. Preview the scene breaks again and apply the proposals of the latest "
+    "proposal_set.job_id."
+)
 
 SYSTEM_PROMPT = (
     "You help prepare a book for audiobook narration. You are given consecutive rows of the "
@@ -73,7 +81,8 @@ SYSTEM_PROMPT = (
     "somewhen else. Do not name rows that continue the same scene, rows inside a "
     "conversation, chapter titles, separator lines such as '* * *', or rows marked with a "
     "kind other than a plain paragraph. Name only ordinals from \"rows\" that are not "
-    "marked with a kind; never name a context row. Prefer missing a doubtful break to "
+    "marked with a kind; never name a context row. A row marked scene_heading already opens a "
+    "scene, and the row after it belongs to that scene: never name either. Prefer missing a doubtful break to "
     "inventing one. Reply with a JSON object only, in this shape: "
     "{\"openings\": [{\"ordinal\": 12, \"reason\": \"a short reason\"}]}. Use an empty list "
     "when no row opens a new scene."
@@ -150,13 +159,33 @@ def reading_rows(rows: Iterable[SceneRow]) -> list[SceneRow]:
     return [row for row in rows if row.node_kind != "subtitle_cue"]
 
 
-def is_candidate(row: SceneRow) -> bool:
-    """Whether the model may name a row as an opening: a text row that is not a title or separator."""
+def scene_heading_ids(rows: Sequence[MarkedRow], detection: SceneBreakDetection) -> frozenset[str]:
+    """The rows that already open a scene as a heading: marked, of kind heading or found by the rule."""
+
+    return frozenset(
+        {
+            *(
+                item.row.id
+                for item in rows
+                if SCENE_HEADING in item.marks or item.row.node_kind == "heading"
+            ),
+            *(row.id for row in detection.headings),
+            *(item.opening.id for item in detection.skipped if item.opening_kind == "heading"),
+        }
+    )
+
+
+def is_candidate(row: SceneRow, scene_headings: frozenset[str] = frozenset()) -> bool:
+    """Whether the model may name a row as an opening.
+
+    A text row that is not a title, a separator or a heading that already opens a scene.
+    """
 
     return (
-        row.node_kind not in {"chapter_marker", "subtitle_cue"}
+        row.node_kind not in {"chapter_marker", "subtitle_cue", "heading"}
         and bool(row.text.strip())
         and not is_separator_line(row.text)
+        and row.id not in scene_headings
     )
 
 
@@ -165,10 +194,12 @@ def _clip(text: str) -> str:
     return line if len(line) <= ROW_TEXT_CHARS else line[: ROW_TEXT_CHARS - 1] + "…"
 
 
-def _row_view(row: SceneRow) -> dict[str, Any]:
+def _row_view(row: SceneRow, scene_headings: frozenset[str] = frozenset()) -> dict[str, Any]:
     view: dict[str, Any] = {"ordinal": row.ordinal, "text": _clip(row.text)}
     if row.node_kind == "chapter_marker":
         view["kind"] = "chapter_title"
+    elif row.node_kind == "heading" or row.id in scene_headings:
+        view["kind"] = "scene_heading"
     elif is_separator_line(row.text):
         view["kind"] = "separator"
     return view
@@ -193,6 +224,7 @@ def proposal_batches(
     batch_rows: int = BATCH_ROWS,
     context_rows: int = CONTEXT_ROWS,
     batch_chars: int = BATCH_CHARS,
+    scene_headings: frozenset[str] = frozenset(),
 ) -> list[ProposalBatch]:
     """Split the chapter range into requests of about ``batch_rows`` nameable rows each.
 
@@ -201,7 +233,8 @@ def proposal_batches(
 
     ``rows`` are the plan's rows in order without subtitle cues (``reading_rows``).
     Each request carries up to ``context_rows`` rows before its first row, which the
-    model reads but may not name.
+    model reads but may not name; none comes from before the range's first row. The rows in
+    ``scene_headings`` are marked as scene headings and are not nameable.
     """
 
     ranges = chapter_ranges(rows)
@@ -215,10 +248,10 @@ def proposal_batches(
             if candidates and chars + length > batch_chars:
                 break
             chars += length
-            candidates += is_candidate(rows[stop])
+            candidates += is_candidate(rows[stop], scene_headings)
             stop += 1
         chunk = rows[index:stop]
-        valid = frozenset(row.ordinal for row in chunk if is_candidate(row))
+        valid = frozenset(row.ordinal for row in chunk if is_candidate(row, scene_headings))
         if valid:
             batches.append(
                 ProposalBatch(
@@ -228,9 +261,10 @@ def proposal_batches(
                     valid=valid,
                     request={
                         "context_before": [
-                            _row_view(row) for row in rows[max(0, index - context_rows) : index]
+                            _row_view(row, scene_headings)
+                            for row in rows[max(start, index - context_rows) : index]
                         ],
-                        "rows": [_row_view(row) for row in chunk],
+                        "rows": [_row_view(row, scene_headings) for row in chunk],
                     },
                 )
             )
@@ -297,9 +331,15 @@ def run_scene_break_proposals(handlers, payload, progress, cancel_event) -> dict
     with handlers.database.snapshot_session() as session:
         if active_revision_id(session, session_id) != revision_id:
             raise ValueError(PLAN_CHANGED_MESSAGE)
-        rows = reading_rows(item.row for item in read_rows(session, revision_id))
+        marked_rows = read_rows(session, revision_id)
+    rows = reading_rows(item.row for item in marked_rows)
     first, last, count = resolve_range(rows, payload.get("first_chapter"), payload.get("last_chapter"))
-    batches = proposal_batches(rows, first, last)
+    # The model is told which rows already open a scene as a heading, and may not name them.
+    detection = detect_scene_breaks(
+        (item.row for item in marked_rows), marked_headings=marked_heading_ids(marked_rows)
+    )
+    headings = scene_heading_ids(marked_rows, detection)
+    batches = proposal_batches(rows, first, last, scene_headings=headings)
     llm_settings, model_name = build_llm_settings(
         handlers.database,
         handlers.paths,
@@ -473,33 +513,34 @@ def acceptable_proposals(
     """The job result's proposals in row order, each judged against the current rows.
 
     The break block is the nearest earlier row that is not a separator row. A proposal for
-    an opening the rule already lists, for a chapter title, or for the row right after a rule
-    opening (a heading or separator row, whose scene that row belongs to) is dropped
-    (counted, not listed). One whose break block is nothing, a chapter title or a block that
-    already carries a scene break is listed with its reason and cannot be accepted.
+    an opening the rule already lists, for a chapter title, for a row that carries the heading
+    mark or is of kind heading, or for the row right after any of these (the scene that
+    row opens) is dropped (counted, not listed). One whose break block is nothing, a chapter
+    title or a block that already carries a scene break is listed with its reason and cannot
+    be accepted.
     """
 
     by_id = {item.row.id: item for item in rows}
+    scene_rows = [item.row for item in rows]
     before: dict[str, MarkedRow | None] = {}
-    after_opening: set[str] = set()
+    for row, earlier in break_blocks(scene_rows, lambda row: is_separator_line(row.text)):
+        before[row.id] = None if earlier is None else by_id[earlier.id]
     rule_openings = {
         *(row.id for row in detection.headings),
         *(row.id for row in detection.separators),
         *(item.opening.id for item in detection.skipped),
         *(item.opening.id for item in detection.breaks),
     }
-    previous: MarkedRow | None = None
-    adjacent: MarkedRow | None = None
-    for item in rows:
-        row = item.row
+    # Rows that already open a scene: the rule's openings and every marked heading row.
+    openings = rule_openings | scene_heading_ids(rows, detection)
+    after_opening: set[str] = set()
+    adjacent: SceneRow | None = None
+    for row in scene_rows:
         if row.node_kind == "subtitle_cue":
             continue
-        before[row.id] = previous
-        if adjacent is not None and adjacent.row.id in rule_openings:
+        if adjacent is not None and adjacent.id in openings:
             after_opening.add(row.id)
-        adjacent = item
-        if row.node_kind == "chapter_marker" or not is_separator_line(row.text):
-            previous = item
+        adjacent = row
     kept: list[Proposal] = []
     dropped = 0
     seen: set[str] = set()
@@ -510,7 +551,7 @@ def acceptable_proposals(
         if (
             item is None
             or segment_id in seen
-            or segment_id in rule_openings
+            or segment_id in openings
             or segment_id in after_opening
             or item.row.node_kind in {"chapter_marker", "subtitle_cue"}
         ):
@@ -682,8 +723,9 @@ def accepted_proposals(
 ) -> list[Proposal]:
     """The accepted proposals of a finished job, refusing any that is not acceptable now.
 
-    The job must be this session's, have succeeded and have been made on the active
-    revision; every accepted id must be one of its acceptable proposals' opening ids.
+    The job must be this session's latest proposal request, have succeeded and have been
+    made on the active revision; every accepted id must be one of its acceptable proposals'
+    opening ids.
     """
 
     job = session.get(m.Job, proposal_job_id) if proposal_job_id else None
@@ -696,6 +738,11 @@ def accepted_proposals(
         or job.result_json.get("plan_revision_id") != revision_id
     ):
         raise SceneBreakProposalsChanged(PROPOSALS_CHANGED_MESSAGE)
+    latest = latest_proposal_job(session, session_id)
+    if latest is not None and latest.id != job.id:
+        raise SceneBreakProposalsChanged(
+            PROPOSALS_SUPERSEDED_MESSAGE.format(named=f"(job {job.id})", latest=f" (job {latest.id})")
+        )
     proposals, _dropped = acceptable_proposals(rows, detection, job.result_json)
     acceptable = {proposal.opening.id: proposal for proposal in proposals if proposal.acceptable}
     if any(opening_id not in acceptable for opening_id in accepted):

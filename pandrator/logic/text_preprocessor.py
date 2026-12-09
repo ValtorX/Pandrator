@@ -607,6 +607,11 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
             continue
 
         for paragraph_text in re.split(r"\n{2,}", block["text"]):
+            # Only audiobook preparation marks a scene break at an ornament line;
+            # nothing else voices one, so this path leaves it out (an EPUB ``<hr>``
+            # makes such a line too).
+            if is_separator_line(paragraph_text.strip()):
+                continue
             body_text = _ensure_line_terminal_punctuation(paragraph_text.strip(), language)
             if not body_text:
                 continue

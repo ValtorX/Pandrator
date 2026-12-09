@@ -126,7 +126,14 @@ writes nothing. Check the list, then call `pandrator_mark_scene_breaks` with its
 reuse and speaker plan, and re-assembly gives `scene_silence_ms` after each break
 block and `scene_heading_silence_ms` after each heading. Marking clears the
 revision's speech plan review, which is given again by reviewing it. A stale hash is refused
-with `scene_breaks_changed`; preview again. Clear a wrong mark with
+with `scene_breaks_changed`; preview again. In place the rule finds only headings with a
+spaced dash (and no lower-case word after it); a heading marked without one is listed under
+`unmatched_headings` and left as it is, as is a row an earlier version marked as a second
+heading of a run (clear its mark on the segment if it should not take a heading pause). An item
+with `cleared: true` was cleared on purpose: the preview's mark next action puts its opening's
+`segment_id` in `skip_openings`; take it out to mark it again (an id that is not an opening of
+the preview is refused). A mark cleared after the preview stales its `detection_hash`. An item with `manual_pause_overrides: true` has a manual
+pause that wins over the mark; clear it (`clear_silence_after`) for the mark to count. Clear a wrong mark with
 `scene_break_after=false` or `scene_heading=false` on the segment update tools
 (true sets one by hand), alone or with the pause; with any other change it is
 refused.

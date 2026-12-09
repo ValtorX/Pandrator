@@ -436,12 +436,15 @@ class ApplicationGenerationMethods(ApplicationRequests):
         idempotency_key: str,
         proposal_job_id: str | None = None,
         accepted_proposals: list[str] | tuple[str, ...] = (),
+        skip_openings: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Mark the previewed scene breaks, and the accepted proposals, in place."""
         body: dict[str, Any] = {"detection_hash": detection_hash}
         if accepted_proposals:
             body["proposal_job_id"] = proposal_job_id
             body["accepted_proposals"] = list(accepted_proposals)
+        if skip_openings:
+            body["skip_openings"] = list(skip_openings)
         return self._request_json(
             f"/api/v1/sessions/{quote(session_id, safe='')}/scene-breaks/apply",
             method="POST",

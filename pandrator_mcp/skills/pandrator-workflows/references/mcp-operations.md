@@ -194,7 +194,9 @@ instead of substituting current settings. Returned origins make this explicit.
    `pandrator_revise_speech_block_plan`; inspect its contract first. To give a
    voiced book scene pauses, `pandrator_preview_scene_breaks` lists its separator
    and heading-style rows; `pandrator_mark_scene_breaks` with the preview's
-   `detection_hash` marks them in place, keeping every take, then re-assemble. Where the source
+   `detection_hash` marks them in place, keeping every take, then re-assemble (an item the
+   preview flags `cleared` is written again unless its opening's id is in `skip_openings`, and
+   one flagged `manual_pause_overrides` has no effect until its manual pause is cleared). Where the source
    marks no scene change, `pandrator_propose_scene_breaks` queues an LLM pass (the rows' text,
    up to 1,200 characters a row, goes to the app's configured third-party provider, which may
    cost; chapters are counted by chapter title rows, and a new request replaces the listed

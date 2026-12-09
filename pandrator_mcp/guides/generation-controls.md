@@ -168,7 +168,9 @@ both marks on a new book: a scene gap (three or more newlines), a separator line
 it, and a heading-style line stays its own block with the heading mark. A book
 prepared without these marks has none until they are marked. On a prepared or
 voiced book, `pandrator_preview_scene_breaks` lists the separator rows and
-heading-style rows it finds (writing nothing) and `pandrator_mark_scene_breaks`
+heading-style rows it finds (writing nothing; in place only headings with a spaced
+dash, and an item with `cleared: true` is written again unless its opening is in
+`skip_openings`, which the preview's mark next action fills with them) and `pandrator_mark_scene_breaks`
 writes their marks in place with the preview's `detection_hash` (and, for scene changes the
 source does not mark, `pandrator_propose_scene_breaks` asks the configured LLM for proposals
 that `pandrator_mark_scene_breaks` marks only when they are named in `accepted_proposals`); set or clear one

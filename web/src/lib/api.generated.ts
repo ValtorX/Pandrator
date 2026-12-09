@@ -3377,7 +3377,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Mark the previewed scene breaks in place */
+        /**
+         * Mark the previewed scene breaks in place
+         * @description Writes the previewed rule marks not yet set, and the accepted proposals of the latest proposal request. In place the rule finds only headings with a spaced dash (undashed headings are marked when a book is prepared), and it never sets a pause: a manual pause on a block wins over its scene mark.
+         */
         post: operations["applySceneBreaks"];
         delete?: never;
         options?: never;
@@ -7202,16 +7205,14 @@ export interface components {
             removed?: boolean | null;
             /**
              * Scene Break After
-             * @description True marks a scene break after this block, so it takes at least the scene pause (scene_silence_ms); false clears the mark. Sent alone (or with silence_after_ms or marked) on the active plan revision, it is written in place like a pause edit; with any other change it is refused.
-             * @default null
+             * @description True marks a scene break after this block, so it takes at least the scene pause (scene_silence_ms); false clears the mark; null is refused. Sent alone (or with silence_after_ms or marked) on the active plan revision, it is written in place like a pause edit; with any other change it is refused.
              */
-            scene_break_after?: boolean | null;
+            scene_break_after?: boolean;
             /**
              * Scene Heading
-             * @description True marks this block as a scene heading, so it takes at least the heading pause (scene_heading_silence_ms); false clears the mark. Written in place like scene_break_after, and refused with any other change.
-             * @default null
+             * @description True marks this block as a scene heading, so it takes at least the heading pause (scene_heading_silence_ms); false clears the mark; null is refused. Written in place like scene_break_after, and refused with any other change.
              */
-            scene_heading?: boolean | null;
+            scene_heading?: boolean;
             /**
              * Silence After Ms
              * @description The block's manual pause after it, in milliseconds (0-60000); it overrides the pause rules. Null clears it, so the rules apply again. Changed alone, or only with marked, scene_break_after or scene_heading, on the active plan revision, it keeps the block, the revision and their audio: the audio needs only re-assembly, and a reviewed revision reads as unreviewed until it is reviewed again.
@@ -9504,6 +9505,11 @@ export interface components {
              * @default null
              */
             proposal_job_id?: string | null;
+            /**
+             * Skip Openings
+             * @description The segment_id of each opening (a heading, separator or skipped opening of the preview) whose rule marks are left unchanged: its heading mark and the scene break before it are not written, and the result lists them as skipped. Use it for an opening whose mark was cleared on purpose. Empty (the default) writes every rule mark not set, a cleared one included. An id that is not an opening of the current preview is refused (422) with the ids to correct.
+             */
+            skip_openings?: string[];
         };
         /** SceneBreakApplyResult */
         SceneBreakApplyResult: {
@@ -9517,6 +9523,11 @@ export interface components {
             plan_revision_id: string;
             /** Session Id */
             session_id: string;
+            /**
+             * Skipped Count
+             * @description Rule marks left unchanged because their opening was in skip_openings.
+             */
+            skipped_count: number;
             /** Written Count */
             written_count: number;
         };
@@ -9527,6 +9538,16 @@ export interface components {
         SceneBreakBlock: {
             /** Already Marked */
             already_marked: boolean;
+            /**
+             * Cleared
+             * @description The mark is stored false (cleared, or sent false, on purpose); an apply sets it again unless its opening is in skip_openings.
+             */
+            cleared: boolean;
+            /**
+             * Manual Pause Overrides
+             * @description The block has a manual pause, so the mark has no effect until it is cleared.
+             */
+            manual_pause_overrides: boolean;
             /**
              * Opening Kind
              * @enum {string}
@@ -9565,10 +9586,20 @@ export interface components {
              */
             breaks: number;
             /**
+             * Cleared
+             * @description Marks the rule would set that are stored false: cleared, or sent false, on purpose. An apply writes them again unless their opening is in skip_openings.
+             */
+            cleared: number;
+            /**
              * Headings
              * @description Heading-style rows found; each gets a scene heading mark.
              */
             headings: number;
+            /**
+             * Manual Pause Overrides
+             * @description Heading and break items whose block carries a manual pause, which wins over a scene mark: the mark has no effect until the manual pause is cleared.
+             */
+            manual_pause_overrides: number;
             /**
              * Marks
              * @description Marks the rule sets: headings plus breaks.
@@ -9599,6 +9630,11 @@ export interface components {
              * @description Marks an apply would write: marks minus already_marked.
              */
             to_mark: number;
+            /**
+             * Unmatched Headings
+             * @description Rows carrying a heading mark the rule does not mark (unmatched_headings).
+             */
+            unmatched_headings: number;
         };
         /**
          * SceneBreakHeading
@@ -9607,6 +9643,16 @@ export interface components {
         SceneBreakHeading: {
             /** Already Marked */
             already_marked: boolean;
+            /**
+             * Cleared
+             * @description The mark is stored false (cleared, or sent false, on purpose); an apply sets it again unless its opening is in skip_openings.
+             */
+            cleared: boolean;
+            /**
+             * Manual Pause Overrides
+             * @description The block has a manual pause, so the mark has no effect until it is cleared.
+             */
+            manual_pause_overrides: boolean;
             /**
              * Ordinal
              * @description The block's zero-based position in the plan.
@@ -9644,7 +9690,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "written" | "already_set";
+            status: "written" | "already_set" | "skipped";
         };
         /** SceneBreakPreview */
         SceneBreakPreview: {
@@ -9672,6 +9718,11 @@ export interface components {
             session_id: string;
             /** Skipped */
             skipped: components["schemas"]["SceneBreakSkipped"][];
+            /**
+             * Unmatched Headings
+             * @description Rows that carry a heading mark the rule does not mark: in place the rule finds the headings with a spaced dash, so a heading marked at preparation without one, or by hand, is listed here, and so is the later row of a run of headings an earlier version marked as a heading of its own. They are listed for information; nothing is changed, and each still takes the heading pause until its mark is cleared on the segment.
+             */
+            unmatched_headings: components["schemas"]["SceneBreakRow"][];
         };
         /**
          * SceneBreakProposal
@@ -22554,14 +22605,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), an accepted proposal is not a current, acceptable proposal of the named finished request (code scene_break_proposals_changed), a block's revision conflicts, or the Idempotency-Key was already used for another request */
+            /** @description The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), an accepted proposal is not a current, acceptable proposal of the latest finished request, or the named request was replaced by a newer one (code scene_break_proposals_changed: preview again and apply the latest proposal_set.job_id), a block's revision conflicts, or the Idempotency-Key was already used for another request */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Invalid request */
+            /** @description Invalid request, or skip_openings names an id that is not an opening of the current preview */
             422: {
                 headers: {
                     [name: string]: unknown;

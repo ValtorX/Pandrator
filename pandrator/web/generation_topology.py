@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session
 
 from pandrator.logic.dubbing.repair_markers import EARLY_REPAIR_REASON
 from pandrator.logic.dubbing.text_units import fragment_separator
-from pandrator.logic.scene_breaks import SCENE_MARK_KEYS
 
 from . import plan_blocks
 from .access.generation_resource_policy import require_generation_content_write
@@ -38,7 +37,7 @@ from .project_speech_references import (
 )
 from .projects.speech_reference_models import ProjectSpeechReference
 from .settings_policy import RevisionConflict, stable_hash
-from .speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY
+from .speech_boundaries import BLOCK_END_PLAN_KEYS
 
 if TYPE_CHECKING:
     from .performance_plans import CarriedPlan
@@ -944,9 +943,7 @@ class GenerationTopologyService:
             values["optimization_reviewed"] = False
             values["optimization_model"] = None
         # The pause and the scene marks belong to the block's end, so the right part keeps them.
-        for pause_key in (
-            "silence_override_ms", "pause_kind", PAUSE_BEFORE_OVERRIDE_KEY, *SCENE_MARK_KEYS
-        ):
+        for pause_key in BLOCK_END_PLAN_KEYS:
             if pause_key in (segment.speech_plan_json or {}):
                 right_values["speech_plan_json"][pause_key] = segment.speech_plan_json[pause_key]
         right_values["silence_after_ms"] = segment.silence_after_ms
@@ -1114,12 +1111,7 @@ class GenerationTopologyService:
                 "speech_plan_json": {
                     **{
                         key: value for key, value in (right.speech_plan_json or {}).items()
-                        if key in {
-                            "silence_override_ms",
-                            "pause_kind",
-                            PAUSE_BEFORE_OVERRIDE_KEY,
-                            *SCENE_MARK_KEYS,
-                        }
+                        if key in BLOCK_END_PLAN_KEYS
                     },
                     "version": 1,
                     "status": "manual_topology",

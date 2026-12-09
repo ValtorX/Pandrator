@@ -3602,30 +3602,14 @@
             "title": "Removed"
           },
           "scene_break_after": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "True marks a scene break after this block, so it takes at least the scene pause (scene_silence_ms); false clears the mark. Sent alone (or with silence_after_ms or marked) on the active plan revision, it is written in place like a pause edit; with any other change it is refused.",
-            "title": "Scene Break After"
+            "description": "True marks a scene break after this block, so it takes at least the scene pause (scene_silence_ms); false clears the mark; null is refused. Sent alone (or with silence_after_ms or marked) on the active plan revision, it is written in place like a pause edit; with any other change it is refused.",
+            "title": "Scene Break After",
+            "type": "boolean"
           },
           "scene_heading": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "True marks this block as a scene heading, so it takes at least the heading pause (scene_heading_silence_ms); false clears the mark. Written in place like scene_break_after, and refused with any other change.",
-            "title": "Scene Heading"
+            "description": "True marks this block as a scene heading, so it takes at least the heading pause (scene_heading_silence_ms); false clears the mark; null is refused. Written in place like scene_break_after, and refused with any other change.",
+            "title": "Scene Heading",
+            "type": "boolean"
           },
           "silence_after_ms": {
             "anyOf": [
@@ -9566,6 +9550,8 @@
           "accepted_proposals": {
             "description": "The segment_id of each proposed opening to accept. Only the accepted ones are marked (scene_break_after on the block before the opening); the rest change nothing. An id that is not a current, acceptable proposal of that finished request refuses the whole apply (409 scene_break_proposals_changed).",
             "items": {
+              "maxLength": 80,
+              "minLength": 1,
               "type": "string"
             },
             "maxItems": 5000,
@@ -9593,6 +9579,17 @@
             "default": null,
             "description": "The proposal_set.job_id of the preview whose proposals are accepted; needed with accepted_proposals.",
             "title": "Proposal Job Id"
+          },
+          "skip_openings": {
+            "description": "The segment_id of each opening (a heading, separator or skipped opening of the preview) whose rule marks are left unchanged: its heading mark and the scene break before it are not written, and the result lists them as skipped. Use it for an opening whose mark was cleared on purpose. Empty (the default) writes every rule mark not set, a cleared one included. An id that is not an opening of the current preview is refused (422) with the ids to correct.",
+            "items": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20000,
+            "title": "Skip Openings",
+            "type": "array"
           }
         },
         "required": [
@@ -9627,6 +9624,11 @@
             "title": "Session Id",
             "type": "string"
           },
+          "skipped_count": {
+            "description": "Rule marks left unchanged because their opening was in skip_openings.",
+            "title": "Skipped Count",
+            "type": "integer"
+          },
           "written_count": {
             "title": "Written Count",
             "type": "integer"
@@ -9638,6 +9640,7 @@
           "detection_hash",
           "written_count",
           "already_set_count",
+          "skipped_count",
           "marks"
         ],
         "title": "SceneBreakApplyResult",
@@ -9649,6 +9652,16 @@
         "properties": {
           "already_marked": {
             "title": "Already Marked",
+            "type": "boolean"
+          },
+          "cleared": {
+            "description": "The mark is stored false (cleared, or sent false, on purpose); an apply sets it again unless its opening is in skip_openings.",
+            "title": "Cleared",
+            "type": "boolean"
+          },
+          "manual_pause_overrides": {
+            "description": "The block has a manual pause, so the mark has no effect until it is cleared.",
+            "title": "Manual Pause Overrides",
             "type": "boolean"
           },
           "opening_kind": {
@@ -9688,6 +9701,8 @@
           "ordinal",
           "text",
           "already_marked",
+          "cleared",
+          "manual_pause_overrides",
           "opening_segment_id",
           "opening_ordinal",
           "opening_kind"
@@ -9708,9 +9723,19 @@
             "title": "Breaks",
             "type": "integer"
           },
+          "cleared": {
+            "description": "Marks the rule would set that are stored false: cleared, or sent false, on purpose. An apply writes them again unless their opening is in skip_openings.",
+            "title": "Cleared",
+            "type": "integer"
+          },
           "headings": {
             "description": "Heading-style rows found; each gets a scene heading mark.",
             "title": "Headings",
+            "type": "integer"
+          },
+          "manual_pause_overrides": {
+            "description": "Heading and break items whose block carries a manual pause, which wins over a scene mark: the mark has no effect until the manual pause is cleared.",
+            "title": "Manual Pause Overrides",
             "type": "integer"
           },
           "marks": {
@@ -9742,6 +9767,11 @@
             "description": "Marks an apply would write: marks minus already_marked.",
             "title": "To Mark",
             "type": "integer"
+          },
+          "unmatched_headings": {
+            "description": "Rows carrying a heading mark the rule does not mark (unmatched_headings).",
+            "title": "Unmatched Headings",
+            "type": "integer"
           }
         },
         "required": [
@@ -9753,7 +9783,10 @@
           "already_marked",
           "to_mark",
           "proposals",
-          "proposals_acceptable"
+          "proposals_acceptable",
+          "cleared",
+          "manual_pause_overrides",
+          "unmatched_headings"
         ],
         "title": "SceneBreakCounts",
         "type": "object"
@@ -9764,6 +9797,16 @@
         "properties": {
           "already_marked": {
             "title": "Already Marked",
+            "type": "boolean"
+          },
+          "cleared": {
+            "description": "The mark is stored false (cleared, or sent false, on purpose); an apply sets it again unless its opening is in skip_openings.",
+            "title": "Cleared",
+            "type": "boolean"
+          },
+          "manual_pause_overrides": {
+            "description": "The block has a manual pause, so the mark has no effect until it is cleared.",
+            "title": "Manual Pause Overrides",
             "type": "boolean"
           },
           "ordinal": {
@@ -9785,7 +9828,9 @@
           "segment_id",
           "ordinal",
           "text",
-          "already_marked"
+          "already_marked",
+          "cleared",
+          "manual_pause_overrides"
         ],
         "title": "SceneBreakHeading",
         "type": "object"
@@ -9822,7 +9867,8 @@
           "status": {
             "enum": [
               "written",
-              "already_set"
+              "already_set",
+              "skipped"
             ],
             "title": "Status",
             "type": "string"
@@ -9895,6 +9941,14 @@
             },
             "title": "Skipped",
             "type": "array"
+          },
+          "unmatched_headings": {
+            "description": "Rows that carry a heading mark the rule does not mark: in place the rule finds the headings with a spaced dash, so a heading marked at preparation without one, or by hand, is listed here, and so is the later row of a run of headings an earlier version marked as a heading of its own. They are listed for information; nothing is changed, and each still takes the heading pause until its mark is cleared on the segment.",
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakRow"
+            },
+            "title": "Unmatched Headings",
+            "type": "array"
           }
         },
         "required": [
@@ -9906,6 +9960,7 @@
           "breaks",
           "separators",
           "skipped",
+          "unmatched_headings",
           "proposals",
           "proposal_set"
         ],
@@ -31701,6 +31756,7 @@
     },
     "/api/v1/sessions/{sessionId}/scene-breaks/apply": {
       "post": {
+        "description": "Writes the previewed rule marks not yet set, and the accepted proposals of the latest proposal request. In place the rule finds only headings with a spaced dash (undashed headings are marked when a book is prepared), and it never sets a pause: a manual pause on a block wins over its scene mark.",
         "operationId": "applySceneBreaks",
         "parameters": [
           {
@@ -31750,10 +31806,10 @@
             "description": "Project not found, or it has no speech plan yet"
           },
           "409": {
-            "description": "The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), an accepted proposal is not a current, acceptable proposal of the named finished request (code scene_break_proposals_changed), a block's revision conflicts, or the Idempotency-Key was already used for another request"
+            "description": "The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), an accepted proposal is not a current, acceptable proposal of the latest finished request, or the named request was replaced by a newer one (code scene_break_proposals_changed: preview again and apply the latest proposal_set.job_id), a block's revision conflicts, or the Idempotency-Key was already used for another request"
           },
           "422": {
-            "description": "Invalid request"
+            "description": "Invalid request, or skip_openings names an id that is not an opening of the current preview"
           }
         },
         "security": [

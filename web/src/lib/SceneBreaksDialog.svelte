@@ -10,14 +10,18 @@
   import {
     acceptedProposalIds,
     chapterRangeInput,
+    clearedOpeningIds,
     proposalJobEnded,
     proposalSkipLabel,
     sceneBreakFailure,
+    sceneBreakNotes,
     sceneBreakOpenings,
     sceneBreakProposals,
     sceneBreakSummary,
+    sceneMarkLabel,
     sceneMarkTotal,
     skipReasonLabel,
+    skippedOpeningIds,
     type SceneBreakFailure,
     type SceneBreakPreview
   } from './scene-breaks';
@@ -38,6 +42,8 @@
   let controller: AbortController | undefined;
   const attempt = new ApiMutationAttempt();
   let ticked = $state<ReadonlySet<string>>(new Set());
+  /** Openings whose rule marks an apply leaves alone; a cleared mark starts here. */
+  let unticked = $state<ReadonlySet<string>>(new Set());
   let firstChapter = $state('');
   let lastChapter = $state('');
   let suggesting = $state(false);
@@ -48,7 +54,13 @@
   let polling: AbortController | undefined;
   const openings = $derived(preview ? sceneBreakOpenings(preview) : []);
   const proposals = $derived(preview ? sceneBreakProposals(preview) : []);
-  const markTotal = $derived(preview ? sceneMarkTotal(preview, ticked) : 0);
+  const markTotal = $derived(
+    preview ? sceneMarkTotal(preview, ticked, unticked) : 0
+  );
+  const notes = $derived(preview ? sceneBreakNotes(preview) : []);
+  const skippedMarks = $derived(
+    result ? result.marks.filter((mark) => mark.status === 'skipped') : []
+  );
   const nothingToMark = $derived(markTotal === 0);
   /** The server's message on the latest request, with the model that answered it. */
   const proposalNote = $derived(
@@ -71,6 +83,12 @@
     if (checked) next.add(segmentId);
     else next.delete(segmentId);
     ticked = next;
+  }
+  function toggleOpening(segmentId: string, checked: boolean) {
+    const next = new Set(unticked);
+    if (checked) next.delete(segmentId);
+    else next.add(segmentId);
+    unticked = next;
   }
   async function suggest() {
     if (suggesting || applying || loading) return;
@@ -168,6 +186,8 @@
       const loaded = await sceneBreakApi.preview(sessionId, request.signal);
       if (request.signal.aborted) return;
       preview = loaded;
+      // An opening whose mark was cleared on purpose is not written again unless ticked.
+      unticked = clearedOpeningIds(loaded);
     } catch (caught) {
       if (request.signal.aborted) return;
       preview = null;
@@ -187,7 +207,8 @@
         sessionId,
         preview.detection_hash,
         attempt,
-        accepted.length && jobId ? { jobId, segmentIds: accepted } : undefined
+        accepted.length && jobId ? { jobId, segmentIds: accepted } : undefined,
+        skippedOpeningIds(preview, unticked)
       );
       result = applied;
       onapplied(applied);
@@ -215,11 +236,13 @@
       Mark scene breaks
     </h2>
     <p class="muted mt-2 text-sm">
-      Finds the separator and heading-style rows in the active speech plan.
-      Marking keeps every block, its recordings and its speaker plan; it only
-      sets the scene pause before each opening and the heading pause after each
-      heading line. Marking clears the plan’s review, so review it again
-      afterwards. Nothing is written until you apply.
+      Finds the separator rows and the heading lines with a spaced dash (such as
+      “Saturday — Anna”) in the active speech plan; a heading without a dash is
+      marked only when the book is prepared, or by hand. Marking keeps every
+      block, its recordings and its speaker plan; it only sets the scene pause
+      before each opening and the heading pause after each heading line. Marking
+      clears the plan’s review, so review it again afterwards. Nothing is
+      written until you apply.
     </p>
     {#if loading}<p role="status" class="muted mt-4">
         Looking for scene breaks…
@@ -242,6 +265,12 @@
             ? ' Tick a proposed break below to mark it.'
             : ''}
         </p>{/if}
+      {#each notes as note (note)}<p
+          class="muted mt-2 text-sm"
+          data-testid="scene-break-note"
+        >
+          {note}
+        </p>{/each}
       {#if openings.length}
         <ul
           class="mt-3 max-h-72 space-y-2 overflow-auto"
@@ -261,10 +290,32 @@
               data-continues={opening.continues ? 'true' : undefined}
             >
               <div class="flex flex-wrap items-baseline gap-2">
+                {#if opening.hasMarks}<input
+                    type="checkbox"
+                    checked={!unticked.has(opening.segmentId)}
+                    disabled={Boolean(result)}
+                    onchange={(event) =>
+                      toggleOpening(
+                        opening.segmentId,
+                        event.currentTarget.checked
+                      )}
+                    aria-label={`Write the scene marks of the opening at segment ${opening.ordinal + 1}`}
+                    data-testid="scene-break-opening-check"
+                  />{/if}
                 <span class="muted text-xs"
                   >{opening.kind === 'heading' ? 'Heading' : 'Separator'} · segment
                   {opening.ordinal + 1}</span
                 >
+                {#if opening.cleared}<span
+                    class="text-xs text-amber-800"
+                    data-testid="scene-break-cleared"
+                    >mark cleared earlier, unticked</span
+                  >{/if}
+                {#if opening.manualPause}<span
+                    class="text-xs text-amber-800"
+                    data-testid="scene-break-manual-pause"
+                    >manual pause set, the mark has no effect</span
+                  >{/if}
                 {#if opening.kind === 'heading' && opening.headingMarked}<span
                     class="muted text-xs">heading already marked</span
                   >{/if}
@@ -454,9 +505,22 @@
       >
         Marked {result.written_count}
         {result.written_count === 1 ? 'scene mark' : 'scene marks'}; {result.already_set_count}
-        {result.already_set_count === 1 ? 'was' : 'were'} already set. Each row’s
-        options show its marks, and you can clear one there.
-      </p>{/if}
+        {result.already_set_count === 1 ? 'was' : 'were'} already set{result.skipped_count
+          ? `; ${result.skipped_count} left unchanged because you unticked ${result.skipped_count === 1 ? 'its opening' : 'their openings'}`
+          : ''}. Each row’s options show its marks, and you can clear one there.
+      </p>
+      {#if skippedMarks.length}<ul
+          class="muted mt-2 space-y-1 text-xs"
+          aria-label="Marks left unchanged"
+          data-testid="scene-break-skipped-list"
+        >
+          {#each skippedMarks as mark (`${mark.segment_id}:${mark.mark}`)}<li
+              data-testid="scene-break-skipped"
+            >
+              {sceneMarkLabel(mark.mark)}: segment {mark.ordinal + 1}, left as
+              it was.
+            </li>{/each}
+        </ul>{/if}{/if}
     {#if failure?.kind === 'changed' || failure?.kind === 'proposals_changed'}
       <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
       <button class="btn mt-2" disabled={loading} onclick={() => void load()}

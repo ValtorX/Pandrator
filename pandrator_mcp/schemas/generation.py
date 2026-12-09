@@ -24,13 +24,16 @@ CLEAR_SEGMENT_PAUSE_DESCRIPTION = (
 SCENE_BREAK_MARK_DESCRIPTION = (
     "True marks a scene break after this block, so it takes at least the scene pause "
     "(scene_silence_ms); false clears the mark, so the block's pause is the rules' again. "
+    "A cleared mark is kept as false, and the scene-break preview flags it cleared: true "
+    "(pandrator_mark_scene_breaks skips it through skip_openings). "
     "Written in place like a manual pause (the block, its revision and its audio are kept; "
     "only re-assembly follows); send it alone, or with the pause or scene_heading: with any "
     "other change it is refused."
 )
 SCENE_HEADING_MARK_DESCRIPTION = (
     "True marks this block as a scene heading, so it takes at least the heading pause "
-    "(scene_heading_silence_ms); false clears the mark. Written in place like "
+    "(scene_heading_silence_ms); false clears the mark, kept as false and flagged "
+    "cleared: true by the scene-break preview. Written in place like "
     "scene_break_after, and refused with any other change."
 )
 

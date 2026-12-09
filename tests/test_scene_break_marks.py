@@ -9,6 +9,7 @@ pauses. A mark is cleared per block through the segment edit.
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 
@@ -180,9 +181,13 @@ def test_preview_lists_headings_breaks_separators_and_skips_and_writes_nothing(b
         "marks": 4,
         "already_marked": 0,
         "to_mark": 4,
+        "cleared": 0,
+        "manual_pause_overrides": 0,
+        "unmatched_headings": 0,
         "proposals": 0,
         "proposals_acceptable": 0,
     }
+    assert result["unmatched_headings"] == []
     assert _state(book) == before
     assert preview(book)["detection_hash"] == result["detection_hash"]
 
@@ -288,9 +293,11 @@ def test_clearing_a_mark_restores_the_pause_and_keeps_the_takes(book):
     assert [item["id"] for item in batch.get_json()["items"]] == [heading_id]
     after = _state(book)
     _assert_only_marks_changed(before, after, _ids(book, HEADINGS + BREAKS))
-    # The cleared blocks are back to what they were before the apply.
-    for block_id in (break_id, heading_id):
-        assert after["blocks"][block_id] == before["blocks"][block_id]
+    # The cleared blocks are back to what they were before the apply, except that the plan
+    # remembers the mark was cleared (stored false, which the pause rules do not read).
+    for block_id, key in ((break_id, "scene_break_after"), (heading_id, "scene_heading")):
+        assert after["blocks"][block_id][:4] == before["blocks"][block_id][:4]
+        assert after["blocks"][block_id][4] == {**before["blocks"][block_id][4], key: False}
     expected = list(PLAYLIST_MARKED)
     expected[4], expected[5] = PLAYLIST_BEFORE[4], PLAYLIST_BEFORE[5]
     assert _pauses(book, generation_run_id=book["run_id"]) == expected
@@ -329,6 +336,21 @@ def test_a_stale_preview_is_refused_and_names_its_remedy(book):
     fresh = preview(book)
     assert fresh["detection_hash"] != detection_hash
     assert apply(book, fresh["detection_hash"]).status_code == 200
+
+
+def test_a_mark_cleared_after_the_preview_stales_it(book):
+    stale = preview(book)
+    assert stale["counts"]["cleared"] == 0
+    break_id = book["segment_ids"][4]
+    assert _patch_block(book, break_id, {"scene_break_after": False}).status_code == 200
+    refused = apply(book, stale["detection_hash"])
+    assert refused.status_code == 409, refused.get_json()
+    assert refused.get_json()["error"]["code"] == "scene_breaks_changed"
+    assert _marks(book)[break_id] == {"scene_break_after": False}
+    # The fresh preview flags the cleared mark, so the caller can skip its opening.
+    fresh = preview(book)
+    assert fresh["counts"]["cleared"] == 1
+    assert fresh["detection_hash"] != stale["detection_hash"]
 
 
 def test_a_mark_with_a_content_change_is_refused(book):
@@ -491,3 +513,258 @@ def test_the_typed_responses_describe_the_real_preview_and_apply(book):
     again = SceneBreakApplyResult.model_validate(repeat.get_json())
     assert {item.status for item in again.marks} == {"already_set"}
     assert SceneBreakPreview.model_validate(preview(book)).counts.to_mark == 0
+
+
+def _patch_block(book: dict, block_id: str, changes: dict[str, Any]):
+    return book["client"].patch(
+        f"/api/v1/generation-segments/{block_id}",
+        json=changes,
+        headers={
+            **book["headers"],
+            "If-Match": f'"{_block(book, block_id).revision}"',
+            "Idempotency-Key": str(uuid.uuid4()),
+        },
+    )
+
+
+def _apply_with(book: dict, detection_hash: str, **fields: Any):
+    return _post(
+        book,
+        "apply",
+        {"detection_hash": detection_hash, **fields},
+        key=f"scene:{uuid.uuid4()}",
+    )
+
+
+def test_a_cleared_mark_is_listed_as_cleared_and_written_again_unless_its_opening_is_skipped(book):
+    break_id, heading_id = book["segment_ids"][4], book["segment_ids"][5]
+    assert apply(book, preview(book)["detection_hash"]).status_code == 200
+    assert _patch_block(book, break_id, {"scene_break_after": False}).status_code == 200
+    assert _marks(book)[break_id] == {"scene_break_after": False}
+
+    listed = preview(book)
+    by_id = {item["segment_id"]: item for item in [*listed["headings"], *listed["breaks"]]}
+    assert [item["segment_id"] for item in listed["breaks"] if item["cleared"]] == [break_id]
+    assert not by_id[heading_id]["cleared"] and by_id[heading_id]["already_marked"]
+    assert (listed["counts"]["cleared"], listed["counts"]["to_mark"]) == (1, 1)
+
+    # The opening the cleared break belongs to is left alone: both its marks are skipped,
+    # nothing is written and the block keeps what it has.
+    before = _state(book)
+    skipped = _apply_with(book, listed["detection_hash"], skip_openings=[heading_id])
+    assert skipped.status_code == 200, skipped.get_json()
+    result = skipped.get_json()
+    SceneBreakApplyResult.model_validate(result)
+    assert (result["written_count"], result["already_set_count"], result["skipped_count"]) == (
+        0, 2, 2
+    )
+    statuses = {(item["segment_id"], item["mark"]): item["status"] for item in result["marks"]}
+    assert statuses[(break_id, "scene_break_after")] == "skipped"
+    assert statuses[(heading_id, "scene_heading")] == "skipped"
+    assert _state(book) == before
+    assert _marks(book)[break_id] == {"scene_break_after": False}
+
+    # Without a skip list a cleared mark is written again, as before.
+    written = apply(book, listed["detection_hash"])
+    assert written.status_code == 200, written.get_json()
+    assert written.get_json()["written_count"] == 1 and written.get_json()["skipped_count"] == 0
+    assert _marks(book)[break_id] == {"scene_break_after": True}
+
+
+def test_skipping_an_opening_leaves_every_one_of_its_blocks_unchanged(book):
+    before = _state(book)
+    listed = preview(book)
+    # The separator opening 8 has the break on block 7; the heading at 5 has block 4 and itself.
+    result = _apply_with(
+        book, listed["detection_hash"], skip_openings=[book["segment_ids"][8]]
+    ).get_json()
+    assert (result["written_count"], result["skipped_count"]) == (3, 1)
+    assert [(item["segment_id"], item["status"]) for item in result["marks"]] == [
+        (book["segment_ids"][1], "written"),
+        (book["segment_ids"][4], "written"),
+        (book["segment_ids"][5], "written"),
+        (book["segment_ids"][7], "skipped"),
+    ]
+    assert _marks(book)[book["segment_ids"][7]] == {}
+    assert _state(book)["revisions"] == before["revisions"]
+    # A skipped opening that is a skipped (after a chapter title) one is a valid name too.
+    assert _apply_with(
+        book, preview(book)["detection_hash"], skip_openings=[book["segment_ids"][1]]
+    ).status_code == 200
+
+
+def test_skipping_something_that_is_not_an_opening_is_refused_with_its_remedy(book):
+    before = _state(book)
+    listed = preview(book)
+    for unknown in (book["segment_ids"][3], "no-such-block"):
+        refused = _apply_with(book, listed["detection_hash"], skip_openings=[unknown])
+        assert refused.status_code == 422, refused.get_json()
+        error = refused.get_json()["error"]
+        assert error["code"] == "validation_error"
+        assert unknown in error["message"] and "Pass only the segment_id of a heading" in error["message"]
+        assert "heading, separator or skipped opening" in error["message"]
+    assert _state(book) == before
+    # A stale hash is still the first refusal.
+    assert _apply_with(book, "sb1:stale", skip_openings=["no-such-block"]).status_code == 409
+
+
+def test_a_manual_pause_on_a_marked_block_is_flagged_in_the_preview(book):
+    break_id, heading_id = book["segment_ids"][4], book["segment_ids"][5]
+    assert _patch_block(book, break_id, {"silence_after_ms": 900}).status_code == 200
+    assert apply(book, preview(book)["detection_hash"]).status_code == 200
+    assert _patch_block(book, heading_id, {"silence_after_ms": 400}).status_code == 200
+    listed = preview(book)
+    flagged = {
+        item["segment_id"]
+        for item in [*listed["headings"], *listed["breaks"]]
+        if item["manual_pause_overrides"]
+    }
+    # The marks are set already, and the manual pause still wins: both are flagged.
+    assert flagged == {break_id, heading_id}
+    assert listed["counts"]["manual_pause_overrides"] == 2
+    SceneBreakPreview.model_validate(listed)
+    # The mark has no effect while the manual pause is there.
+    assert _pauses(book, generation_run_id=book["run_id"])[4] == 900
+    cleared = _patch_block(book, break_id, {"silence_after_ms": None})
+    assert cleared.status_code == 200, cleared.get_json()
+    assert preview(book)["counts"]["manual_pause_overrides"] == 1
+
+
+def test_a_block_that_is_both_a_heading_and_a_break_block_is_counted_once(book):
+    heading_id = book["segment_ids"][5]
+    assert _patch_block(book, heading_id, {"silence_after_ms": 400}).status_code == 200
+    # A separator right after the heading puts the break on the heading row itself.
+    with book["services"]["database"].session() as session:
+        plan_blocks.block_by_id(session, book["segment_ids"][6]).text = "* * *"
+    listed = preview(book)
+    assert heading_id in {item["segment_id"] for item in listed["headings"]}
+    assert heading_id in {item["segment_id"] for item in listed["breaks"]}
+    assert listed["counts"]["manual_pause_overrides"] == 1
+
+
+def test_a_heading_mark_the_rule_does_not_find_is_listed_as_unmatched(book):
+    undashed = book["segment_ids"][6]  # "Draconia.": not a heading in place
+    assert _patch_block(book, undashed, {"scene_heading": True}).status_code == 200
+    listed = preview(book)
+    assert [(item["segment_id"], item["text"]) for item in listed["unmatched_headings"]] == [
+        (undashed, "Draconia.")
+    ]
+    assert listed["counts"]["unmatched_headings"] == 1
+    # Listed for information: it is neither a heading item nor part of the hash.
+    assert undashed not in {item["segment_id"] for item in listed["headings"]}
+    SceneBreakPreview.model_validate(listed)
+
+
+def test_a_run_of_heading_rows_is_one_opening_in_the_preview(book):
+    # "Draconia." read as a second heading row right after heading 5.
+    with book["services"]["database"].session() as session:
+        plan_blocks.block_by_id(session, book["segment_ids"][6]).text = "Late Evening — The Citadel."
+    listed = preview(book)
+    assert [item["segment_id"] for item in listed["headings"]] == _ids(book, HEADINGS)
+    assert (book["segment_ids"][6], "after_scene_heading") in [
+        (item["segment_id"], item["reason"]) for item in listed["skipped"]
+    ]
+    # Only the run's first row gets the mark.
+    assert apply(book, listed["detection_hash"]).status_code == 200
+    assert _marks(book)[book["segment_ids"][6]] == {}
+
+
+def test_a_heading_row_right_after_a_stored_heading_mark_continues_that_opening(book):
+    # Row 2 carries a heading mark the rule does not find (preparation's undashed route,
+    # say); row 3 reads as a heading too, and continues that opening.
+    marked, follower = book["segment_ids"][2], book["segment_ids"][3]
+    assert _patch_block(book, marked, {"scene_heading": True}).status_code == 200
+    with book["services"]["database"].session() as session:
+        plan_blocks.block_by_id(session, follower).text = "Anna — The Hall."
+    listed = preview(book)
+    assert [item["segment_id"] for item in listed["headings"]] == _ids(book, HEADINGS)
+    assert (follower, "after_scene_heading") in [
+        (item["segment_id"], item["reason"]) for item in listed["skipped"]
+    ]
+    assert [item["segment_id"] for item in listed["breaks"]] == _ids(book, BREAKS)
+    assert apply(book, listed["detection_hash"]).status_code == 200
+    marks = _marks(book)
+    # No second opening: no break on the marked row, no heading mark on the follower.
+    assert marks[marked] == {"scene_heading": True}
+    assert marks[follower] == {}
+
+
+def test_a_heading_mark_on_a_chapter_title_does_not_take_the_heading_after_it(book):
+    title_id, heading_id = book["segment_ids"][0], book["segment_ids"][1]
+    assert _patch_block(book, title_id, {"scene_heading": True}).status_code == 200
+    listed = preview(book)
+    assert heading_id in {item["segment_id"] for item in listed["headings"]}
+    # It keeps its own skip (no break after a chapter title), not a continuation's.
+    assert (heading_id, "after_chapter_title") in [
+        (item["segment_id"], item["reason"]) for item in listed["skipped"]
+    ]
+    assert (heading_id, "after_scene_heading") not in [
+        (item["segment_id"], item["reason"]) for item in listed["skipped"]
+    ]
+
+
+def test_a_null_mark_is_refused_with_its_remedy_and_changes_nothing(book):
+    block_id = book["segment_ids"][4]
+    assert apply(book, preview(book)["detection_hash"]).status_code == 200
+    before = _state(book)
+    for key in ("scene_break_after", "scene_heading"):
+        single = _patch_block(book, block_id, {key: None})
+        assert single.status_code == 422, single.get_json()
+        error = single.get_json()["error"]
+        assert error["code"] == "validation_error"
+        detail = json.dumps(error["details"])
+        assert f"{key} cannot be null" in detail
+        assert "send true to mark the block or false to clear the mark" in detail
+        batch = book["client"].patch(
+            f"/api/v1/sessions/{book['session_id']}/generation-segments",
+            json={
+                "updates": [
+                    {
+                        "id": block_id,
+                        "revision": _block(book, block_id).revision,
+                        "changes": {key: None},
+                    }
+                ]
+            },
+            headers={**book["headers"], "Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert batch.status_code == 422, batch.get_json()
+        assert f"{key} cannot be null" in json.dumps(batch.get_json()["error"]["details"])
+    assert _marks(book)[block_id] == {"scene_break_after": True}
+    assert _state(book) == before
+    # Leaving the field out keeps the mark, and false clears it.
+    assert _patch_block(book, block_id, {"marked": True}).status_code == 200
+    assert _marks(book)[block_id] == {"scene_break_after": True}
+    assert _patch_block(book, block_id, {"scene_break_after": False}).status_code == 200
+    assert _marks(book)[block_id] == {"scene_break_after": False}
+
+
+def test_the_segment_edit_does_not_import_the_scene_break_modules():
+    """The edit refuses marks with content through scene_break_rows alone (7-A1, REQ-18)."""
+
+    import ast
+    from pathlib import Path
+
+    import pandrator.web.workspace as workspace
+
+    tree = ast.parse(Path(workspace.__file__).read_text(encoding="utf-8"))
+    imported = {
+        node.module or ""
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+    } | {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    assert not {
+        name for name in imported if name.endswith(("scene_break_marks", "scene_break_proposals"))
+    }
+    assert "scene_break_rows" in imported
+
+
+def test_the_contract_offers_the_marks_as_plain_booleans():
+    """Null is refused, so the edit contract shows neither null nor a null default (F10)."""
+
+    from pandrator.web.schemas import GenerationSegmentUpdate
+
+    properties = GenerationSegmentUpdate.model_json_schema()["properties"]
+    for key in ("scene_break_after", "scene_heading"):
+        assert properties[key]["type"] == "boolean"
+        assert "default" not in properties[key] and "anyOf" not in properties[key]

@@ -13,7 +13,7 @@ from typing import Any, Protocol
 from sqlalchemy import Connection, event, func, select
 from sqlalchemy.orm import Session
 
-from pandrator.logic.scene_breaks import SCENE_MARK_KEYS
+from pandrator.logic.scene_breaks import SCENE_BREAK_AFTER, SCENE_HEADING, SCENE_MARK_KEYS
 
 from . import plan_blocks
 from .credentials import redact_inline_secrets
@@ -490,7 +490,12 @@ def _first_texts(session: Session, block_ids: list[str]) -> dict[str, str]:
 
 
 def _carried_edits(
-    row: dict[str, Any], block: Any, first_text: str | None
+    row: dict[str, Any],
+    block: Any,
+    first_text: str | None,
+    *,
+    drop_break: bool = False,
+    drop_heading: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The prepared ``row`` with the owner's edits of ``block`` carried onto it.
 
@@ -508,7 +513,11 @@ def _carried_edits(
     - a manual pause, onto a row without a pause of its own. The pause the
       block had before it is compared; a row inserted as new keeps its own
       prepared pause there, which clearing the manual pause gives back;
-    - the block's scene marks, onto a row without scene marks of its own.
+    - the block's scene marks, a cleared one (stored false) included, onto a row
+      without scene marks of its own; with
+      ``drop_break`` the block's scene break is left behind, because the heading it
+      stood before is no longer a heading of the prepared rows; with ``drop_heading``
+      the block's scene heading is, because it was that heading.
     """
 
     from .speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY
@@ -559,8 +568,20 @@ def _carried_edits(
             PAUSE_BEFORE_OVERRIDE_KEY: row["silence_after_ms"],
         }
         speech_plan[PAUSE_BEFORE_OVERRIDE_KEY] = old_plan[PAUSE_BEFORE_OVERRIDE_KEY]
-    marks = {key: True for key in SCENE_MARK_KEYS if old_plan.get(key) is True}
-    carries_marks = bool(marks) and not any(key in speech_plan for key in SCENE_MARK_KEYS)
+    # A cleared mark is stored as false and is carried as it is, even over a mark the row
+    # has of its own: the owner cleared it on purpose, and the block whose mark was cleared
+    # is still the same block when its row comes back.
+    dropped = {
+        key
+        for key, drop in ((SCENE_BREAK_AFTER, drop_break), (SCENE_HEADING, drop_heading))
+        if drop
+    }
+    marks = {key: False for key in SCENE_MARK_KEYS if old_plan.get(key) is False}
+    if not any(key in speech_plan for key in SCENE_MARK_KEYS):
+        marks.update(
+            {key: True for key in SCENE_MARK_KEYS if old_plan.get(key) is True and key not in dropped}
+        )
+    carries_marks = any(speech_plan.get(key) is not value for key, value in marks.items())
     if carries_marks:
         speech_plan.update(marks)
         inserted_plan = {**inserted_plan, **marks}
@@ -620,6 +641,7 @@ def _kept_rows_and_lineage(
             blocks.c.optimization_model,
             blocks.c.silence_after_ms,
             blocks.c.speech_plan_json,
+            listing.c.removed.label("listed_removed"),
         )
         .select_from(listing.join(blocks, blocks.c.id == listing.c.block_id))
         .where(listing.c.revision_id == previous_revision_id)
@@ -640,10 +662,59 @@ def _kept_rows_and_lineage(
     }
     kept: dict[int, str] = {}
     lineage: dict[str, list[str]] = {row.id: [] for row in old}
-    for match in match_blocks(
-        [edited_from[row.id] if row.id in edited_from else row.text for row in old],
-        [row["text"] for row in rows],
-    ):
+    matches = list(
+        match_blocks(
+            [edited_from[row.id] if row.id in edited_from else row.text for row in old],
+            [row["text"] for row in rows],
+        )
+    )
+    # An old scene break stands before the opening the rule found after it in place. When
+    # that opening is a heading, preparation no longer makes its row a heading and it opened
+    # the scene right before the break block instead (on that block or the row before it),
+    # the old break would be a second break for the one opening. A break and heading set by
+    # hand elsewhere are carried.
+    prepared_headings = [
+        (row["speech_plan_json"] or {}).get(SCENE_HEADING) is True for row in rows
+    ]
+    new_row_of: dict[int, int] = {}
+    for match in matches:
+        for parent in match.parents:
+            new_row_of.setdefault(parent, match.new)
+    # The block after a break is the next one the revision did not remove, as the rule read it.
+    listed = [index for index, row in enumerate(old) if not row.listed_removed]
+    next_listed = dict(zip(listed, listed[1:], strict=False))
+    def marked(index: int, key: str) -> bool:
+        return (old[index].speech_plan_json or {}).get(key) is True
+
+    def prepared_heading(index: int) -> bool:
+        return index in new_row_of and prepared_headings[new_row_of[index]]
+
+    def opened_beside(index: int) -> bool:
+        new = new_row_of.get(index)
+        return new is not None and (
+            prepared_headings[new] or (new > 0 and prepared_headings[new - 1])
+        )
+
+    breaks_before_gone_heading = {
+        index
+        for index, following in next_listed.items()
+        if marked(index, SCENE_BREAK_AFTER)
+        and marked(following, SCENE_HEADING)
+        and not prepared_heading(following)
+        and opened_beside(index)
+    }
+    # The heading that break stood before goes with it: preparation opened the scene on
+    # another row, and a second heading mark would be a second opening. So does the second
+    # heading of a run the rule before runs were one opening marked twice.
+    gone_headings = {next_listed[index] for index in breaks_before_gone_heading} | {
+        following
+        for index, following in next_listed.items()
+        if marked(index, SCENE_HEADING)
+        and marked(following, SCENE_HEADING)
+        and not prepared_heading(following)
+    }
+    positions = {row.id: index for index, row in enumerate(old)}
+    for match in matches:
         row = rows[match.new]
         block = old[match.parents[0]]
         if match.kind == SAME or (
@@ -654,7 +725,13 @@ def _kept_rows_and_lineage(
             and block.id in edited_from
             and block.text == row["text"]
         ):
-            compared, row = _carried_edits(row, block, edited_from.get(block.id))
+            compared, row = _carried_edits(
+                row,
+                block,
+                edited_from.get(block.id),
+                drop_break=positions[block.id] in breaks_before_gone_heading,
+                drop_heading=positions[block.id] in gone_headings,
+            )
             rows[match.new] = row
             speech_plan = compared["speech_plan_json"]
             xml = speech_plan.get("speech_xml")

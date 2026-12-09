@@ -52,6 +52,9 @@ async function createPlan(page: Page) {
   return { id, blocks, planRevisionId: listed.plan_revision_id as string };
 }
 
+/** The flags the preview gives each heading and break item. */
+const unmarked = { cleared: false, manual_pause_overrides: false };
+
 function previewFor(
   sessionId: string,
   planRevisionId: string,
@@ -76,15 +79,19 @@ function previewFor(
       already_marked: 0,
       to_mark: 3,
       proposals: 0,
-      proposals_acceptable: 0
+      proposals_acceptable: 0,
+      cleared: 0,
+      manual_pause_overrides: 0,
+      unmatched_headings: 0
     },
     headings: [
-      { ...at(0), already_marked: false },
-      { ...at(2), already_marked: false }
+      { ...at(0), ...unmarked, already_marked: false },
+      { ...at(2), ...unmarked, already_marked: false }
     ],
     breaks: [
       {
         ...at(1),
+        ...unmarked,
         already_marked: false,
         opening_segment_id: blocks[2].id,
         opening_ordinal: blocks[2].ordinal,
@@ -93,6 +100,7 @@ function previewFor(
     ],
     separators: [],
     skipped: [{ ...at(0), opening_kind: 'heading', reason: 'first_block' }],
+    unmatched_headings: [],
     proposals: [],
     proposal_set: noProposals
   };
@@ -198,6 +206,7 @@ test('the dialog lists the preview and applies it with the detection hash', asyn
           detection_hash: 'sb1:first',
           written_count: 3,
           already_set_count: 0,
+          skipped_count: 0,
           marks: []
         }
       });
@@ -228,6 +237,142 @@ test('the dialog lists the preview and applies it with the detection hash', asyn
   await expect(apply).toBeDisabled();
   await dialog.getByRole('button', { name: 'Close' }).click();
   await expect(dialog).toHaveCount(0);
+});
+
+test('an opening with a cleared mark starts unticked and an apply leaves it alone', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  const applied: unknown[] = [];
+  const base = previewFor(id, planRevisionId, blocks, 'sb1:cleared');
+  const cleared = {
+    ...base,
+    counts: {
+      ...base.counts,
+      cleared: 2,
+      manual_pause_overrides: 1,
+      unmatched_headings: 1
+    },
+    headings: [
+      base.headings[0],
+      { ...base.headings[1], cleared: true, manual_pause_overrides: true }
+    ],
+    breaks: [{ ...base.breaks[0], cleared: true }],
+    unmatched_headings: [
+      {
+        segment_id: blocks[3].id,
+        ordinal: blocks[3].ordinal,
+        text: blocks[3].text
+      }
+    ]
+  };
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) =>
+    route.fulfill({ json: cleared })
+  );
+  await page.route(
+    `**/api/v1/sessions/${id}/scene-breaks/apply`,
+    async (route) => {
+      applied.push(route.request().postDataJSON());
+      await route.fulfill({
+        json: {
+          session_id: id,
+          plan_revision_id: planRevisionId,
+          detection_hash: 'sb1:cleared',
+          written_count: 1,
+          already_set_count: 0,
+          skipped_count: 2,
+          marks: [
+            {
+              segment_id: blocks[2].id,
+              ordinal: blocks[2].ordinal,
+              mark: 'scene_heading',
+              status: 'skipped',
+              source: 'rule'
+            },
+            {
+              segment_id: blocks[1].id,
+              ordinal: blocks[1].ordinal,
+              mark: 'scene_break_after',
+              status: 'skipped',
+              source: 'rule'
+            }
+          ]
+        }
+      });
+    }
+  );
+  const drawer = await openDrawer(page, id);
+  const dialog = await openDialog(page, drawer);
+  const notes = dialog.getByTestId('scene-break-note');
+  await expect(notes).toHaveCount(3);
+  await expect(notes.nth(0)).toContainText('2 marks cleared earlier');
+  await expect(notes.nth(1)).toContainText('manual pause');
+  await expect(notes.nth(2)).toContainText('heading mark that this list does');
+  const checks = dialog.getByTestId('scene-break-opening-check');
+  await expect(checks.nth(0)).toBeChecked();
+  await expect(checks.nth(1)).not.toBeChecked();
+  await expect(dialog.getByTestId('scene-break-opening').nth(1)).toContainText(
+    'mark cleared earlier, unticked'
+  );
+  await expect(
+    dialog.getByRole('button', { name: 'Mark 1 scene mark' })
+  ).toBeVisible();
+  await dialog.getByRole('button', { name: 'Mark 1 scene mark' }).click();
+  expect(applied).toEqual([
+    { detection_hash: 'sb1:cleared', skip_openings: [blocks[2].id] }
+  ]);
+  await expect(dialog.getByTestId('scene-break-result')).toContainText(
+    'left unchanged because you unticked'
+  );
+  await expect(dialog.getByTestId('scene-break-skipped')).toHaveCount(2);
+});
+
+test('ticking and unticking openings changes what an apply leaves alone', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  const applied: unknown[] = [];
+  const base = previewFor(id, planRevisionId, blocks, 'sb1:toggled');
+  const cleared = {
+    ...base,
+    counts: { ...base.counts, cleared: 2 },
+    headings: [base.headings[0], { ...base.headings[1], cleared: true }],
+    breaks: [{ ...base.breaks[0], cleared: true }]
+  };
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) =>
+    route.fulfill({ json: cleared })
+  );
+  await page.route(
+    `**/api/v1/sessions/${id}/scene-breaks/apply`,
+    async (route) => {
+      applied.push(route.request().postDataJSON());
+      await route.fulfill({
+        json: {
+          session_id: id,
+          plan_revision_id: planRevisionId,
+          detection_hash: 'sb1:toggled',
+          written_count: 2,
+          already_set_count: 0,
+          skipped_count: 1,
+          marks: []
+        }
+      });
+    }
+  );
+  const drawer = await openDrawer(page, id);
+  const dialog = await openDialog(page, drawer);
+  const checks = dialog.getByTestId('scene-break-opening-check');
+  // Tick the cleared opening back on: both its marks count again.
+  await checks.nth(1).check();
+  await expect(
+    dialog.getByRole('button', { name: 'Mark 3 scene marks' })
+  ).toBeVisible();
+  // Untick the first opening: its heading mark is left alone.
+  await checks.nth(0).uncheck();
+  await dialog.getByRole('button', { name: 'Mark 2 scene marks' }).click();
+  expect(applied).toEqual([
+    { detection_hash: 'sb1:toggled', skip_openings: [blocks[0].id] }
+  ]);
 });
 
 test('a stale preview offers Preview again and applies the new hash', async ({
@@ -265,6 +410,7 @@ test('a stale preview offers Preview again and applies the new hash', async ({
           detection_hash: hash,
           written_count: 3,
           already_set_count: 0,
+          skipped_count: 0,
           marks: []
         }
       });
@@ -408,12 +554,16 @@ test('openings that need no mark, or none found, say so', async ({ page }) => {
       already_marked: 0,
       to_mark: 0,
       proposals: 0,
-      proposals_acceptable: 0
+      proposals_acceptable: 0,
+      cleared: 0,
+      manual_pause_overrides: 0,
+      unmatched_headings: 0
     },
     headings: [],
     breaks: [],
     separators: [],
     skipped: [],
+    unmatched_headings: [],
     proposals: [],
     proposal_set: noProposals
   };
@@ -660,6 +810,7 @@ test('Suggest breaks waits for the job, lists proposals unticked and marks only 
           detection_hash: 'sb1:first',
           written_count: 4,
           already_set_count: 0,
+          skipped_count: 0,
           marks: []
         }
       });
@@ -739,6 +890,7 @@ test('an untouched proposal list applies the rule marks alone, and a book with o
           detection_hash: 'sb1:done',
           written_count: 3,
           already_set_count: 0,
+          skipped_count: 0,
           marks: []
         }
       });

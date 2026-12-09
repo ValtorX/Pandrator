@@ -93,6 +93,7 @@ def register_scene_break_routes(app, context):
                     body.detection_hash,
                     proposal_job_id=body.proposal_job_id,
                     accepted_proposal_ids=body.accepted_proposals,
+                    skip_openings=body.skip_openings,
                 )
                 services.idempotency.complete(
                     session,

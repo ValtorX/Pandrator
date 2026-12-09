@@ -1268,3 +1268,182 @@ def test_segment_narration_records_carry_the_scene_marks(tmp_path):
         ("She sat down.", {"scene_break_after": True}),
         ("He left.", None),
     ]
+
+
+# Re-preparation carries an old scene mark onto a same-text row that has none of its own.
+# A break placed before a heading the rule found in place must not stay when preparation
+# puts the opening's break elsewhere (7-A1, F14).
+
+OPENING_TEXTS = [
+    "The scene ends.",
+    "Three days later.",
+    "Draconia.",
+    "Anna — The Hall.",
+    "She walked in.",
+]
+
+
+def _marked_records(**marks):
+    """The five opening texts, each with the speech plan marks given by index."""
+    return [
+        {"text": text, **({"speech_plan": marks[str(index)]} if str(index) in marks else {})}
+        for index, text in enumerate(OPENING_TEXTS)
+    ]
+
+
+def _scene_marks(case, block_ids):
+    return [
+        {
+            key: value
+            for key, value in (_block(case, block_id).speech_plan_json or {}).items()
+            if key in {"scene_break_after", "scene_heading"}
+        }
+        for block_id in block_ids
+    ]
+
+
+def test_an_old_break_before_a_heading_the_rule_found_is_not_carried_to_a_second_opening(case):
+    # In place only the dashed row is a heading, so the break sits on the name row before it.
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"2": {"scene_break_after": True}, "3": {"scene_heading": True}}),
+    )
+    assert _scene_marks(case, ids)[2:4] == [{"scene_break_after": True}, {"scene_heading": True}]
+    # Prepared again, "Three days later" opens the scene and the rows after it continue it:
+    # the opening's break is on the block before the first row.
+    revision, new_ids = _rebuild(
+        case,
+        _marked_records(**{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert marks[0] == {"scene_break_after": True}
+    assert marks[1] == {"scene_heading": True}
+    assert "scene_break_after" not in marks[2], "a second break for the one opening"
+    assert "scene_heading" not in marks[3], "a second heading for the one opening"
+    assert sum("scene_break_after" in mark for mark in marks) == 1
+    assert sum("scene_heading" in mark for mark in marks) == 1
+    # A block whose mark changes is written anew, as any mark change at preparation is;
+    # the lineage names it as the old block's successor, which carries the old take over.
+    lineage = _lineage(case, revision)
+    for index in (2, 3):
+        assert new_ids[index] != ids[index]
+        assert lineage[ids[index]] == [new_ids[index]]
+
+
+def test_an_old_break_is_carried_when_the_heading_after_it_is_still_a_heading(case):
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"2": {"scene_break_after": True}, "3": {"scene_heading": True}}),
+    )
+    _, new_ids = _rebuild(case, _marked_records(**{"3": {"scene_heading": True}}), force_new=True)
+    assert _scene_marks(case, new_ids)[2:4] == [{"scene_break_after": True}, {"scene_heading": True}]
+
+
+def test_an_old_break_with_no_heading_after_it_is_carried_as_before(case):
+    # A break a proposal or a hand mark set has no rule opening after it.
+    _, ids = _rebuild(case, _marked_records(**{"2": {"scene_break_after": True}}))
+    _, new_ids = _rebuild(case, _marked_records(**{"0": {"scene_break_after": True}}), force_new=True)
+    marks = _scene_marks(case, new_ids)
+    assert marks[0] == {"scene_break_after": True} and marks[2] == {"scene_break_after": True}
+
+
+def test_a_cleared_mark_keeps_its_block_and_take_when_prepared_again(case):
+    # A cleared mark is stored as false; preparing again gives the same row with no mark,
+    # which must still be the old block, take and all.
+    _, ids = _rebuild(case, _marked_records(**{"2": {"scene_break_after": True}}))
+    block_id = _edit(case, ids[2], scene_break_after=False)
+    assert block_id == ids[2]
+    assert _scene_marks(case, [block_id]) == [{"scene_break_after": False}]
+    take_id = _voiced(case, block_id)
+    _, new_ids = _rebuild(case, _marked_records(), force_new=True)
+    assert new_ids[2] == block_id
+    assert _take(case, take_id) == (block_id, "completed")
+    assert _scene_marks(case, [block_id]) == [{"scene_break_after": False}]
+
+
+def _records(texts, **marks):
+    return [
+        {"text": text, **({"speech_plan": marks[str(index)]} if str(index) in marks else {})}
+        for index, text in enumerate(texts)
+    ]
+
+
+def _remove(case, revision, block_id):
+    with case["services"]["database"].session() as session:
+        session.execute(
+            update(m.generation_revision_blocks_table)
+            .where(
+                m.generation_revision_blocks_table.c.revision_id == revision,
+                m.generation_revision_blocks_table.c.block_id == block_id,
+            )
+            .values(removed=True)
+        )
+
+
+def test_the_block_after_an_old_break_is_the_next_one_the_revision_lists(case):
+    # The rule read no removed row, so its break sits on "Draconia." with the removed
+    # aside between it and the heading; preparing again drops that pair as well.
+    texts = [*OPENING_TEXTS[:3], "An aside.", *OPENING_TEXTS[3:]]
+    revision, ids = _rebuild(
+        case,
+        _records(texts, **{"2": {"scene_break_after": True}, "4": {"scene_heading": True}}),
+    )
+    _remove(case, revision, ids[3])
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert "scene_break_after" not in marks[2]
+    assert "scene_heading" not in marks[4]
+
+
+def test_hand_marks_away_from_the_prepared_opening_are_carried(case):
+    # A break and a heading set by hand on rows preparation does not judge as an opening.
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"1": {"scene_break_after": True}, "2": {"scene_heading": True}}),
+    )
+    _, new_ids = _rebuild(case, _marked_records(), force_new=True)
+    assert _scene_marks(case, new_ids)[1:3] == [
+        {"scene_break_after": True},
+        {"scene_heading": True},
+    ]
+    assert new_ids[1:3] == ids[1:3]
+
+
+def test_an_old_rule_s_second_heading_of_a_run_is_not_carried(case):
+    # The rule before runs were one opening marked both rows of a run as headings.
+    texts = ["The scene ends.", "Saturday Afternoon — Anna.", "Monday Morning — Bob.", "She sat."]
+    _, ids = _rebuild(
+        case,
+        _records(
+            texts,
+            **{
+                "0": {"scene_break_after": True},
+                "1": {"scene_heading": True},
+                "2": {"scene_heading": True},
+            },
+        ),
+    )
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert marks[:3] == [{"scene_break_after": True}, {"scene_heading": True}, {}]
+
+
+def test_a_cleared_mark_stays_cleared_when_preparation_marks_the_row_again(case):
+    _, ids = _rebuild(case, _marked_records(**{"0": {"scene_break_after": True}}))
+    block_id = _edit(case, ids[0], scene_break_after=False)
+    take_id = _voiced(case, block_id)
+    _, new_ids = _rebuild(
+        case, _marked_records(**{"0": {"scene_break_after": True}}), force_new=True
+    )
+    assert _scene_marks(case, new_ids)[:1] == [{"scene_break_after": False}]
+    assert new_ids[0] == block_id
+    assert _take(case, take_id) == (block_id, "completed")

@@ -137,6 +137,26 @@ class EpubParagraphSpacingTests(unittest.TestCase):
                     ],
                 )
 
+    def test_a_rule_and_an_ornament_paragraph_are_not_voiced_outside_audiobooks(self):
+        extracted = extract_clean_epub(
+            self._write_epub(
+                "<p>First scene ends.</p><hr/><p>Second scene opens.</p>"
+                "<p>* * *</p><p>Third scene opens.</p>"
+            )
+        )
+        self.assertIn("***", extracted)
+        with patch(
+            "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+            side_effect=lambda paragraph: [paragraph],
+        ):
+            segments = preprocess_text(extracted, {**SETTINGS, "audiobook_preparation": False})
+        spoken = [segment["original_sentence"] for segment in segments]
+        self.assertEqual(
+            [text for text in spoken if " scene " in text],
+            ["First scene ends.", "Second scene opens.", "Third scene opens."],
+        )
+        self.assertFalse(any("*" in text for text in spoken))
+
     def test_a_page_break_rule_is_not_a_scene_break(self):
         for attributes in (
             'class="pagebreak"',
@@ -211,6 +231,30 @@ class HorizontalRuleParserTests(unittest.TestCase):
 
                 self.assertNotIn("hr", [block["tag"] for block in parser.blocks])
 
+    def test_a_rule_between_the_paragraphs_of_a_page_break_wrapper_is_a_scene_break(self):
+        # Some EPUBs put a whole chapter in ``<div class="pagebreak">``; its rule is a scene
+        # break, as its prose is prose.
+        for wrapper in ("div", "section"):
+            with self.subTest(wrapper=wrapper):
+                parser = self.blocks(
+                    f'<{wrapper} class="pagebreak"><p>One.</p><hr/><p>Two.</p></{wrapper}>'
+                )
+                self.assertEqual(
+                    [(block["tag"], block["text"]) for block in parser.blocks],
+                    [("p", "One."), ("hr", "***"), ("p", "Two.")],
+                )
+
+    def test_a_rule_alone_in_a_page_break_wrapper_or_with_a_page_class_is_not_a_scene_break(self):
+        for html in (
+            '<p>One.</p><div class="pagebreak"><hr/></div><p>Two.</p>',
+            '<p>One.</p><div class="pb"><hr/></div><p>Two.</p>',
+            '<div class="pagebreak"><p>One.</p><hr class="pagebreak"/><p>Two.</p></div>',
+            # Before the wrapper's first block the rule would open the chapter.
+            '<div class="pagebreak"><hr/><p>One.</p></div>',
+        ):
+            with self.subTest(html=html):
+                self.assertNotIn("hr", [block["tag"] for block in self.blocks(html).blocks])
+
     def test_a_rule_in_an_aside_or_a_table_cell_is_not_a_scene_break(self):
         for html in (
             "<aside><p>Note one.</p><hr/><p>Note two.</p></aside>",
@@ -233,3 +277,52 @@ class HorizontalRuleParserTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EpubPreparationParityTests(unittest.TestCase):
+    """An EPUB `<hr>` and a point-of-view name, prepared and read by the in-place rule (V1)."""
+
+    setUp = EpubParagraphSpacingTests.setUp
+    _write_epub = EpubParagraphSpacingTests._write_epub
+
+    def test_preparation_and_the_in_place_rule_agree_on_an_epub_except_where_documented(self):
+        from pandrator.logic.scene_breaks import SceneRow, detect_scene_breaks
+
+        extracted = extract_clean_epub(
+            self._write_epub(
+                "<p>First scene ends here.</p><hr/><p>Second scene opens here.</p>"
+                "<p>Draconia</p><p>She walked into the hall.</p>"
+                "<p>Saturday Afternoon — Anna</p><p>The third scene opens here.</p>"
+            )
+        )
+        rows = [row for row in _prepare(extracted) if "Chapter" not in row["original_sentence"]]
+        prepared = {
+            (row["original_sentence"], key)
+            for row in rows
+            for key in (row.get("speech_plan") or {})
+        }
+        found = detect_scene_breaks(
+            SceneRow(str(index), index, "paragraph", row["original_sentence"])
+            for index, row in enumerate(rows)
+        )
+        by_id = {str(index): row["original_sentence"] for index, row in enumerate(rows)}
+        in_place = {(by_id[block_id], key) for block_id, key in found.marks()}
+        # The `<hr>` row is a separator preparation drops, leaving its break on the block
+        # before; the point-of-view name reads as an undashed heading on the source line only.
+        self.assertNotIn("***.", by_id.values())
+        self.assertEqual(
+            prepared - in_place,
+            {
+                ("First scene ends here.", "scene_break_after"),
+                ("Second scene opens here.", "scene_break_after"),
+                ("Draconia.", "scene_heading"),
+            },
+        )
+        self.assertEqual(
+            in_place & prepared,
+            {
+                ("She walked into the hall.", "scene_break_after"),
+                ("Saturday Afternoon — Anna.", "scene_heading"),
+            },
+        )
+        self.assertEqual(in_place - prepared, set())

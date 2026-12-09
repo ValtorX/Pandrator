@@ -16,11 +16,13 @@ from ..work_mapping import application_work_reference
 
 _PREVIEW_KEYS = (
     "session_id", "plan_revision_id", "detection_hash", "counts", "headings", "breaks",
-    "separators", "skipped", "proposals", "proposal_set",
+    "separators", "skipped", "unmatched_headings", "proposals", "proposal_set",
 )
+# The most segment ids one pandrator_list_generation_segments call takes.
+_LISTED_SEGMENTS_MAX = 100
 _APPLY_KEYS = (
     "session_id", "plan_revision_id", "detection_hash", "written_count", "already_set_count",
-    "marks",
+    "skipped_count", "marks",
 )
 
 
@@ -36,6 +38,35 @@ def preview_scene_breaks(runtime: McpRuntime, arguments: PreviewSceneBreaksInput
             arguments={"work_id": proposal_set["job_id"]},
             reason="A scene-break proposal request is still running; preview again once it ends.",
         ))
+    if counts.get("manual_pause_overrides"):
+        # The flagged blocks, each once, as many as one listing takes.
+        every_flagged = list(dict.fromkeys(
+            str(item["segment_id"])
+            for item in [*(payload.get("headings") or []), *(payload.get("breaks") or [])]
+            if item.get("manual_pause_overrides")
+        ))
+        flagged = every_flagged[:_LISTED_SEGMENTS_MAX]
+        listed_note = (
+            f" The listing names the first {len(flagged)} of them."
+            if len(every_flagged) > len(flagged)
+            else ""
+        )
+        list_arguments: dict[str, Any] = {
+            "session_id": arguments.session_id,
+            "fields": ["scene_break_after", "scene_heading", "silence_after_ms"],
+        }
+        if flagged:
+            list_arguments["segment_ids"] = flagged
+        actions.append(NextAction(
+            tool="pandrator_list_generation_segments",
+            arguments=list_arguments,
+            reason=(
+                f"{counts['manual_pause_overrides']} heading or break block(s) carry a manual "
+                "pause (manual_pause_overrides in the preview), which wins over a scene mark: "
+                "the mark has no effect until that block's manual pause is cleared "
+                "(clear_silence_after on the segment update tools)." + listed_note
+            ),
+        ))
     if counts.get("to_mark") or counts.get("proposals_acceptable"):
         mark_arguments: dict[str, Any] = {
             "session_id": arguments.session_id,
@@ -43,12 +74,25 @@ def preview_scene_breaks(runtime: McpRuntime, arguments: PreviewSceneBreaksInput
         }
         if counts.get("proposals_acceptable") and proposal_set.get("job_id"):
             mark_arguments["proposal_job_id"] = proposal_set["job_id"]
+        # Cleared on purpose: skipped, as the web dialog starts them unticked.
+        cleared_openings = list(dict.fromkeys(
+            [
+                *(str(item["segment_id"]) for item in payload.get("headings") or []
+                  if item.get("cleared")),
+                *(str(item["opening_segment_id"]) for item in payload.get("breaks") or []
+                  if item.get("cleared")),
+            ]
+        ))
+        if cleared_openings:
+            mark_arguments["skip_openings"] = cleared_openings
         actions.append(NextAction(
             tool="pandrator_mark_scene_breaks",
             arguments=mark_arguments,
             reason=(
                 "Mark the listed scene breaks and headings in place, with a fresh idempotency "
                 "key, once the list reads right; a wrong mark is cleared afterwards per block. "
+                "Items with cleared: true were cleared on purpose: their openings are in "
+                "skip_openings here; take an opening out of it to mark it again. "
                 "Proposals are never marked unless named: pass the segment_id of each "
                 "acceptable proposal you accept in accepted_proposals."
             ),
@@ -120,6 +164,7 @@ def mark_scene_breaks(runtime: McpRuntime, arguments: MarkSceneBreaksInput) -> T
             idempotency_key=arguments.idempotency_key,
             proposal_job_id=arguments.proposal_job_id,
             accepted_proposals=arguments.accepted_proposals,
+            skip_openings=arguments.skip_openings,
         )
     except PandratorMcpError as error:
         if error.details.get("downstream_code") in {

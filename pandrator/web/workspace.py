@@ -69,7 +69,7 @@ from .project_speech_references import (
     normalize_speech_reference_slot,
 )
 from .projects.identity import session_project
-from .scene_break_marks import refuse_marks_with_content
+from .scene_break_rows import refuse_marks_with_content
 from .settings_policy import BUILTIN_DEFAULTS as BUILTIN_DEFAULTS
 from .settings_policy import RUNTIME_SETTING_ALIASES as RUNTIME_SETTING_ALIASES
 from .settings_policy import SECRET_KEYS as SECRET_KEYS
@@ -89,7 +89,11 @@ from .source_library import SourceLibraryService as SourceLibraryService
 
 # Public compatibility re-export used by source-cleaning dispatch.
 from .source_resolution import resolve_primary_source as resolve_primary_source
-from .speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY, record_pause_metadata
+from .speech_boundaries import (
+    BLOCK_END_PLAN_KEYS,
+    PAUSE_BEFORE_OVERRIDE_KEY,
+    record_pause_metadata,
+)
 from .speech_plan_workspace import (
     HISTORICAL_PLAN_MESSAGE,
     SEGMENT_CHANGED_MESSAGE,
@@ -877,20 +881,16 @@ class GenerationService(GenerationHistoryReader):
             key: value
             for key, value in (segment.speech_plan_json or {}).items()
             # A block's scene marks stay with it through its other edits, as its pause does.
-            if key in {
-                "silence_override_ms", "pause_kind", PAUSE_BEFORE_OVERRIDE_KEY, *SCENE_MARK_KEYS
-            }
+            if key in BLOCK_END_PLAN_KEYS
         }
-        # Keys a cleared manual pause or scene mark takes out of the block's speech plan.
+        # Keys a cleared manual pause takes out of the block's speech plan.
         dropped_pause_keys: set[str] = set()
         for mark in SCENE_MARK_KEYS:
             if mark not in changes:
                 continue
-            if changes[mark]:
-                pause_metadata[mark] = True
-            else:
-                pause_metadata.pop(mark, None)
-                dropped_pause_keys.add(mark)
+            # A cleared mark is kept as false, so the Mark scene breaks preview can tell a
+            # mark that was cleared from one never set; every pause reader reads only true.
+            pause_metadata[mark] = bool(changes[mark])
         if "silence_after_ms" in changes:
             if changes["silence_after_ms"] is None:
                 # The manual pause is cleared: the rules apply again, and the

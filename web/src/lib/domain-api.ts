@@ -1296,7 +1296,9 @@ export const sceneBreakApi = {
     sessionId: string,
     detectionHash: string,
     attempt: ApiMutationAttempt = new ApiMutationAttempt(),
-    accepted?: SceneBreakAcceptedProposals
+    accepted?: SceneBreakAcceptedProposals,
+    /** Openings whose rule marks are left unchanged (unticked in the dialog). */
+    skipOpenings: readonly string[] = []
   ) => {
     const body = {
       detection_hash: detectionHash,
@@ -1305,7 +1307,8 @@ export const sceneBreakApi = {
             proposal_job_id: accepted.jobId,
             accepted_proposals: accepted.segmentIds
           }
-        : {})
+        : {}),
+      ...(skipOpenings.length ? { skip_openings: [...skipOpenings] } : {})
     };
     return typedApiJson<
       '/api/v1/sessions/{sessionId}/scene-breaks/apply',

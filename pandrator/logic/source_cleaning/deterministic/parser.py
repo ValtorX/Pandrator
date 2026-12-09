@@ -105,6 +105,9 @@ class EPUBHTMLParser(HTMLParser):
         
         # Tag stack to track parents and inherited structural semantics.
         self.tag_stack = []
+        # For each tag_stack entry: whether a block tag has opened inside it. A page-break
+        # wrapper that has held a block is a chapter-wide container, not a page label.
+        self.tag_stack_held_block = []
         
         # Block-level tag stack to track nested blocks
         self.block_stack = []
@@ -148,7 +151,10 @@ class EPUBHTMLParser(HTMLParser):
             if self.block_stack:
                 self.block_stack[-1]["narration_kind"] = narration_kind
         
+        if tag in BLOCK_TAGS:
+            self.tag_stack_held_block = [True] * len(self.tag_stack)
         self.tag_stack.append((tag, class_val, id_val, role_val, epub_type, aria_label))
+        self.tag_stack_held_block.append(False)
         
         if class_val:
             for c in class_val.split():
@@ -289,6 +295,7 @@ class EPUBHTMLParser(HTMLParser):
             
         if self.tag_stack:
             self.tag_stack.pop()
+            self.tag_stack_held_block.pop()
 
     def _resume_parent_block(self):
         """Continue the innermost open block, or none, after an inner block ended."""
@@ -316,8 +323,15 @@ class EPUBHTMLParser(HTMLParser):
             self.classes[c] += 1
         own = (class_val, attr_dict.get("role") or "", attr_dict.get("epub:type") or "")
         ancestors = [(item[1], item[3], item[4]) for item in self.tag_stack]
+        # A page-break wrapper that has held a block (``handle_data`` reads such a wrapper's
+        # prose the same way) is not a page label: the rule inside it is a scene break.
+        page_labels = [
+            values
+            for values, held in zip(ancestors, self.tag_stack_held_block, strict=True)
+            if not held
+        ]
         if (
-            any(_marks_page_break(*values) for values in (own, *ancestors))
+            any(_marks_page_break(*values) for values in (own, *page_labels))
             or any(block["tag"] in _NO_RULE_BLOCK_TAGS for block in self.block_stack)
             or any(_names_notes(*values) for values in ancestors)
         ):

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 
@@ -20,21 +21,29 @@ const {
   ApiMutationAttempt,
   acceptedProposalIds,
   chapterRangeInput,
+  clearedOpeningIds,
   proposalJobEnded,
   proposalSkipLabel,
   sceneBreakApi,
   sceneBreakFailure,
+  sceneBreakNotes,
   sceneBreakOpenings,
   sceneBreakProposals,
   sceneBreakSummary,
   sceneMarkLabel,
   sceneMarkTotal,
-  skipReasonLabel
+  skipReasonLabel,
+  skippedOpeningIds
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
 );
 
 const row = (segment_id, ordinal, text) => ({ segment_id, ordinal, text });
+const mark = (item) => ({
+  ...item,
+  cleared: false,
+  manual_pause_overrides: false
+});
 const preview = {
   session_id: 'project',
   plan_revision_id: 'revision',
@@ -48,27 +57,33 @@ const preview = {
     already_marked: 1,
     to_mark: 3,
     proposals: 0,
-    proposals_acceptable: 0
+    proposals_acceptable: 0,
+    cleared: 0,
+    manual_pause_overrides: 0,
+    unmatched_headings: 0
   },
   headings: [
-    { ...row('h1', 1, 'Saturday Afternoon — Anna.'), already_marked: false },
     {
-      ...row('h2', 5, 'Monday morning — The harbour.'),
+      ...mark(row('h1', 1, 'Saturday Afternoon — Anna.')),
+      already_marked: false
+    },
+    {
+      ...mark(row('h2', 5, 'Monday morning — The harbour.')),
       already_marked: true
     },
     // A heading right after the separator continues its opening: no break, no skip.
-    { ...row('h3', 9, 'Tuesday evening — Anna.'), already_marked: false }
+    { ...mark(row('h3', 9, 'Tuesday evening — Anna.')), already_marked: false }
   ],
   breaks: [
     {
-      ...row('b1', 4, 'He left the library.'),
+      ...mark(row('b1', 4, 'He left the library.')),
       already_marked: true,
       opening_segment_id: 'h2',
       opening_ordinal: 5,
       opening_kind: 'heading'
     },
     {
-      ...row('b2', 7, 'She ate in silence.'),
+      ...mark(row('b2', 7, 'She ate in silence.')),
       already_marked: false,
       opening_segment_id: 's1',
       opening_ordinal: 8,
@@ -76,6 +91,7 @@ const preview = {
     }
   ],
   separators: [row('s1', 8, '* * *')],
+  unmatched_headings: [],
   skipped: [
     {
       ...row('h1', 1, 'Saturday Afternoon — Anna.'),
@@ -242,7 +258,7 @@ test('the chapter range reads empty fields as the whole book and refuses nonsens
 test('labels and the summary name what was found and what is left', () => {
   assert.match(skipReasonLabel('first_block'), /First block/);
   assert.match(skipReasonLabel('after_chapter_title'), /chapter title/);
-  assert.match(skipReasonLabel('after_scene_heading'), /previous opening/);
+  assert.match(skipReasonLabel('after_scene_heading'), /heading above/);
   assert.equal(sceneMarkLabel('scene_break_after'), 'Scene break after');
   assert.equal(sceneMarkLabel('scene_heading'), 'Scene heading');
   assert.equal(
@@ -412,4 +428,123 @@ test('propose posts the optional range with an idempotency key', async (t) => {
   assert.notEqual(keys[0], keys[1]);
   // A retry of the same attempt replays; a new attempt is a new request.
   assert.equal(keys[2], keys[3]);
+});
+
+const clearedPreview = {
+  ...preview,
+  counts: {
+    ...preview.counts,
+    cleared: 2,
+    manual_pause_overrides: 1,
+    unmatched_headings: 1
+  },
+  headings: preview.headings.map((item) =>
+    item.segment_id === 'h1'
+      ? { ...item, cleared: true, manual_pause_overrides: true }
+      : item
+  ),
+  breaks: preview.breaks.map((item) =>
+    item.segment_id === 'b2' ? { ...item, cleared: true } : item
+  ),
+  unmatched_headings: [row('u1', 30, 'Three days later.')]
+};
+
+test('an opening with a cleared mark starts unticked and is left out of the count', () => {
+  assert.deepEqual([...clearedOpeningIds(preview)], []);
+  assert.deepEqual([...clearedOpeningIds(clearedPreview)].sort(), ['h1', 's1']);
+  const openings = sceneBreakOpenings(clearedPreview);
+  const byId = Object.fromEntries(
+    openings.map((item) => [item.segmentId, item])
+  );
+  assert.equal(byId.h1.cleared, true);
+  assert.equal(byId.h1.manualPause, true);
+  assert.equal(byId.h1.unsetMarks, 1);
+  // The separator's break (b2) is its only mark; h2 has two marks, both set.
+  assert.equal(byId.s1.unsetMarks, 1);
+  assert.equal(byId.h2.unsetMarks, 0);
+  assert.equal(byId.h2.hasMarks, true);
+  // The heading that continues a run carries a heading mark to write, so it has a check.
+  assert.equal(byId.h3.hasMarks, true);
+  // Three marks are left to write; unticking the two cleared openings leaves h3's.
+  assert.equal(sceneMarkTotal(clearedPreview, new Set(), new Set()), 3);
+  assert.equal(
+    sceneMarkTotal(
+      clearedPreview,
+      new Set(),
+      clearedOpeningIds(clearedPreview)
+    ),
+    1
+  );
+  assert.deepEqual(
+    skippedOpeningIds(clearedPreview, new Set(['s1', 'h1', 'nobody'])),
+    ['h1', 's1']
+  );
+});
+
+test('the notes name manual pauses, cleared marks and unmatched headings', () => {
+  assert.deepEqual(sceneBreakNotes(preview), []);
+  const notes = sceneBreakNotes(clearedPreview);
+  assert.equal(notes.length, 3);
+  assert.match(notes[0], /2 marks cleared earlier are unticked/);
+  assert.match(notes[1], /1 listed block has a manual pause/);
+  assert.match(
+    notes[2],
+    /1 row carries a heading mark that this list does not find/
+  );
+});
+
+test('apply sends the unticked openings as skip_openings only when there are some', async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    requests.push({ url: String(url), request });
+    return Response.json({});
+  });
+  await sceneBreakApi.apply('project', 'sb1:hash', new ApiMutationAttempt());
+  await sceneBreakApi.apply(
+    'project',
+    'sb1:hash',
+    new ApiMutationAttempt(),
+    undefined,
+    ['h1']
+  );
+  assert.deepEqual(JSON.parse(requests[0].request.body), {
+    detection_hash: 'sb1:hash'
+  });
+  assert.deepEqual(JSON.parse(requests[1].request.body), {
+    detection_hash: 'sb1:hash',
+    skip_openings: ['h1']
+  });
+});
+
+test('the apply body is the shared fixture the server test posts (V4)', async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    requests.push({ url: String(url), request });
+    return Response.json({});
+  });
+  await sceneBreakApi.apply(
+    'project',
+    '{{detection_hash}}',
+    new ApiMutationAttempt(),
+    { jobId: '{{proposal_job_id}}', segmentIds: ['{{accepted_proposal}}'] },
+    ['{{skipped_opening}}']
+  );
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL(
+        '../../tests/fixtures/scene-break-apply-body.json',
+        import.meta.url
+      ),
+      'utf8'
+    )
+  );
+  // Key order does not matter to the server; the keys and values do.
+  assert.deepEqual(JSON.parse(requests[0].request.body), fixture);
+});
+
+test('a heading that continues a run is labelled as continuing the heading above', () => {
+  assert.match(
+    skipReasonLabel('after_scene_heading'),
+    /Continues the heading above/
+  );
 });

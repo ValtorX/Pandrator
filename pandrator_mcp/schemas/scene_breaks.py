@@ -1,5 +1,7 @@
 """Inputs for previewing, proposing and marking a voiced book's scene breaks."""
 
+from typing import Annotated
+
 from pydantic import Field, model_validator
 
 from .common import ToolInput
@@ -23,8 +25,17 @@ class MarkSceneBreaksInput(PreviewSceneBreaksInput):
     detection_hash: str = Field(min_length=1, max_length=128)
     idempotency_key: str = _IDEMPOTENCY_KEY
     proposal_job_id: str | None = Field(default=None, min_length=1, max_length=80)
-    accepted_proposals: list[str] = Field(
+    accepted_proposals: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(
         default_factory=list, max_length=5000
+    )
+    skip_openings: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(
+        default_factory=list,
+        max_length=20000,
+        description=(
+            "segment_id of each opening of the preview (a heading, separator or skipped "
+            "opening) whose marks are left unchanged, for example one whose mark was cleared "
+            "on purpose; with none given every rule mark not set is written."
+        ),
     )
 
     @model_validator(mode="after")

@@ -1,0 +1,6 @@
+{
+  "detection_hash": "{{detection_hash}}",
+  "proposal_job_id": "{{proposal_job_id}}",
+  "accepted_proposals": ["{{accepted_proposal}}"],
+  "skip_openings": ["{{skipped_opening}}"]
+}

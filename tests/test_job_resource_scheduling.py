@@ -424,3 +424,81 @@ def test_service_display_name_and_alias_share_one_resource_key(queue):
         contender.id, "second", ["service:tts:vertex_ai"],
         lease_generation=second.lease_generation,
     )
+
+
+def test_a_scene_break_proposal_may_be_claimed_beside_a_render_in_its_project(queue):
+    """The session fence lets a worker claim it beside a render; the rest waits (V3).
+
+    The application's one main loop still runs one job at a time, so in the app a
+    proposal request waits for that loop's render to finish: it is not a delivery lane
+    kind, and only a second worker claims it beside the render here.
+    """
+
+    from pandrator.web.job_handler_domains import DELIVERY_LANE_JOB_KINDS
+    from pandrator.web.scene_break_proposals import PROPOSE_JOB_KIND
+
+    jobs, database = queue
+    project = SessionService(database).create("Rendering").id
+    render = jobs.enqueue(
+        "generation.run", session_id=project, resource_keys=[f"session:{project}"], max_attempts=2
+    )
+    running = jobs.claim("main", kinds={"generation.run"})
+    assert running is not None and running.id == render.id
+    assert jobs.acquire_resources(
+        render.id, "main", [f"session:{project}"], lease_generation=running.lease_generation
+    )
+    proposal = jobs.enqueue(
+        PROPOSE_JOB_KIND,
+        session_id=project,
+        resource_keys=[f"session:{project}:scene-break-proposals"],
+        max_attempts=1,
+    )
+    export = jobs.enqueue(
+        "export.create", session_id=project, resource_keys=[f"session:{project}"]
+    )
+
+    assert PROPOSE_JOB_KIND not in DELIVERY_LANE_JOB_KINDS
+    assert jobs.claim("main.delivery", kinds=DELIVERY_LANE_JOB_KINDS) is None
+    claimed = jobs.claim("second")
+    assert claimed is not None and claimed.id == proposal.id
+    assert jobs.get(render.id).status == "running"
+
+    # While it runs, the project's other jobs wait.
+    assert jobs.claim("third") is None
+    assert (jobs.get(export.id).status, jobs.get(export.id).attempts) == ("queued", 0)
+    # A second proposal request waits for the first as well.
+    second = jobs.enqueue(
+        PROPOSE_JOB_KIND, session_id=project, resource_keys=[f"session:{project}:scene-break-proposals"]
+    )
+    assert jobs.claim("third", kinds={PROPOSE_JOB_KIND}) is None
+
+    jobs.complete(proposal.id, "second", {}, lease_generation=claimed.lease_generation)
+    # The export still waits for the render; the second request is the next job.
+    nxt = jobs.claim("second")
+    assert nxt is not None and nxt.id == second.id
+
+
+def test_a_running_scene_break_proposal_alone_holds_back_its_project_s_other_jobs(queue):
+    """With nothing else running in the project, the proposal itself is what they wait for (V3)."""
+
+    from pandrator.web.scene_break_proposals import PROPOSE_JOB_KIND
+
+    jobs, database = queue
+    project = SessionService(database).create("Proposing").id
+    proposal = jobs.enqueue(
+        PROPOSE_JOB_KIND,
+        session_id=project,
+        resource_keys=[f"session:{project}:scene-break-proposals"],
+        max_attempts=1,
+    )
+    claimed = jobs.claim("main")
+    assert claimed is not None and claimed.id == proposal.id
+    export = jobs.enqueue(
+        "export.create", session_id=project, resource_keys=[f"session:{project}"]
+    )
+    assert jobs.claim("other") is None
+    assert (jobs.get(export.id).status, jobs.get(export.id).attempts) == ("queued", 0)
+
+    jobs.complete(proposal.id, "main", {}, lease_generation=claimed.lease_generation)
+    nxt = jobs.claim("other")
+    assert nxt is not None and nxt.id == export.id

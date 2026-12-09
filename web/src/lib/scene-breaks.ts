@@ -73,12 +73,21 @@ export function acceptedProposalIds(
     .map((item) => item.segmentId);
 }
 
-/** What the Mark button writes: the rule's marks still to set plus the ticked proposals. */
+/**
+ * What the Mark button writes: the rule's marks still to set, leaving out those of the
+ * openings that are unticked, plus the ticked proposals.
+ */
 export function sceneMarkTotal(
   preview: SceneBreakPreview,
-  ticked: ReadonlySet<string>
+  ticked: ReadonlySet<string>,
+  unticked: ReadonlySet<string> = new Set()
 ): number {
-  return preview.counts.to_mark + acceptedProposalIds(preview, ticked).length;
+  const left = sceneBreakOpenings(preview)
+    .filter((opening) => unticked.has(opening.segmentId))
+    .reduce((sum, opening) => sum + opening.unsetMarks, 0);
+  return (
+    preview.counts.to_mark - left + acceptedProposalIds(preview, ticked).length
+  );
 }
 
 export type ChapterRangeInput =
@@ -149,6 +158,14 @@ export type SceneBreakOpening = {
   } | null;
   /** Why no break is marked before this opening, if none is. */
   skippedReason: SceneBreakSkipReason | null;
+  /** A mark of this opening is stored false, cleared on purpose (it is unticked at first). */
+  cleared: boolean;
+  /** The opening has a rule mark to write or leave, so it has a checkbox. */
+  hasMarks: boolean;
+  /** How many of its rule marks are not set yet; an unticked opening writes none. */
+  unsetMarks: number;
+  /** A block of this opening carries a manual pause, which wins over its scene mark. */
+  manualPause: boolean;
   /**
    * No break and no skip entry: the opening continues the one above it (a
    * heading right after a separator, or a separator right after another).
@@ -166,34 +183,42 @@ export function sceneBreakOpenings(
   const skipped = new Map(
     preview.skipped.map((item) => [item.segment_id, item])
   );
-  const openings: SceneBreakOpening[] = [
-    ...preview.headings.map((item): SceneBreakOpening => ({
-      segmentId: item.segment_id,
-      ordinal: item.ordinal,
-      kind: 'heading',
-      text: item.text,
-      headingMarked: item.already_marked,
-      breakBlock: null,
-      skippedReason: null,
-      continues: false
-    })),
-    ...preview.separators.map((item): SceneBreakOpening => ({
-      segmentId: item.segment_id,
-      ordinal: item.ordinal,
-      kind: 'separator',
-      text: item.text,
-      headingMarked: false,
-      breakBlock: null,
-      skippedReason: null,
-      continues: false
-    }))
+  const headings = new Map(
+    preview.headings.map((item) => [item.segment_id, item])
+  );
+  const listed = new Set([
+    ...preview.headings.map((item) => item.segment_id),
+    ...preview.separators.map((item) => item.segment_id)
+  ]);
+  const base = (
+    item: { segment_id: string; ordinal: number; text: string },
+    kind: 'heading' | 'separator'
+  ) => ({
+    segmentId: item.segment_id,
+    ordinal: item.ordinal,
+    kind,
+    text: item.text
+  });
+  const openings = [
+    ...preview.headings.map((item) => base(item, 'heading')),
+    ...preview.separators.map((item) => base(item, 'separator')),
+    // A heading row that continues the heading above is not a heading to mark, but it is
+    // still an opening of the book that the list shows.
+    ...preview.skipped
+      .filter((item) => !listed.has(item.segment_id))
+      .map((item) => base(item, item.opening_kind))
   ];
   return openings
-    .map((opening) => {
+    .map((opening): SceneBreakOpening => {
       const found = breaks.get(opening.segmentId);
+      const heading = headings.get(opening.segmentId);
       const skippedReason = skipped.get(opening.segmentId)?.reason ?? null;
+      const unsetMarks =
+        (heading && !heading.already_marked ? 1 : 0) +
+        (found && !found.already_marked ? 1 : 0);
       return {
         ...opening,
+        headingMarked: heading?.already_marked ?? false,
         breakBlock: found
           ? {
               segmentId: found.segment_id,
@@ -203,10 +228,35 @@ export function sceneBreakOpenings(
             }
           : null,
         skippedReason,
-        continues: !found && !skippedReason
+        continues: !found && !skippedReason,
+        cleared: Boolean(heading?.cleared || found?.cleared),
+        hasMarks: Boolean(heading || found),
+        unsetMarks,
+        manualPause: Boolean(
+          heading?.manual_pause_overrides || found?.manual_pause_overrides
+        )
       };
     })
     .sort((a, b) => a.ordinal - b.ordinal);
+}
+
+/** The openings that start unticked: those a mark of which was cleared on purpose. */
+export function clearedOpeningIds(preview: SceneBreakPreview): Set<string> {
+  return new Set(
+    sceneBreakOpenings(preview)
+      .filter((opening) => opening.hasMarks && opening.cleared)
+      .map((opening) => opening.segmentId)
+  );
+}
+
+/** The unticked openings an apply leaves alone (`skip_openings`), in book order. */
+export function skippedOpeningIds(
+  preview: SceneBreakPreview,
+  unticked: ReadonlySet<string>
+): string[] {
+  return sceneBreakOpenings(preview)
+    .filter((opening) => opening.hasMarks && unticked.has(opening.segmentId))
+    .map((opening) => opening.segmentId);
 }
 
 export function skipReasonLabel(reason: SceneBreakSkipReason): string {
@@ -216,12 +266,32 @@ export function skipReasonLabel(reason: SceneBreakSkipReason): string {
     case 'after_chapter_title':
       return 'Follows a chapter title, which already has its own pause';
     case 'after_scene_heading':
-      return 'Continues the previous opening, so no second break is marked';
+      return 'Continues the heading above, so it gets no heading pause or break of its own';
   }
 }
 
 function plural(count: number, one: string, many = `${one}s`) {
   return `${count} ${count === 1 ? one : many}`;
+}
+
+/** What the dialog says beyond the counts: manual pauses and heading marks the rule does not find. */
+export function sceneBreakNotes(preview: SceneBreakPreview): string[] {
+  const notes: string[] = [];
+  const { manual_pause_overrides: overridden, cleared } = preview.counts;
+  if (cleared)
+    notes.push(
+      `${plural(cleared, 'mark')} cleared earlier ${cleared === 1 ? 'is' : 'are'} unticked below. Tick an opening to mark it again.`
+    );
+  if (overridden)
+    notes.push(
+      `${plural(overridden, 'listed block')} ${overridden === 1 ? 'has' : 'have'} a manual pause, which wins over a scene mark: the mark has no effect until that block's manual pause is cleared.`
+    );
+  const unmatched = preview.unmatched_headings.length;
+  if (unmatched)
+    notes.push(
+      `${plural(unmatched, 'row')} ${unmatched === 1 ? 'carries' : 'carry'} a heading mark that this list does not find: a heading without a spaced dash, which is found only when the book is prepared, or a row that continues the heading above. ${unmatched === 1 ? 'It keeps its' : 'They keep their'} heading pause; clear the mark on the segment if it should not have one.`
+    );
+  return notes;
 }
 
 /** One line for the dialog: what was found and what is left to mark. */

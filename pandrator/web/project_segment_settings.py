@@ -46,7 +46,7 @@ from .project_speech_references import (
     speech_reference_selector_hash,
 )
 from .projects.identity import session_project
-from .scene_break_marks import refuse_marks_with_content
+from .scene_break_rows import refuse_marks_with_content
 from .schemas import GenerationSegmentUpdate
 from .settings_policy import RevisionConflict
 from .speech_input_contracts import (
