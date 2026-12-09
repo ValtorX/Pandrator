@@ -91,13 +91,15 @@ def active_revision_id(session: Session, session_id: str) -> str:
 
 
 def marked_heading_ids(rows: Iterable[MarkedRow]) -> frozenset[str]:
-    """The paragraph rows whose stored scene heading mark is set, for the rule to read as
-    openings. A chapter title is not a scene heading, whatever it carries."""
+    """The rows that already open a scene as a heading, for the rule to read as openings:
+    paragraph rows carrying ``scene_heading`` and rows of kind ``heading``. A chapter title
+    is not a scene heading, whatever it carries."""
 
     return frozenset(
         item.row.id
         for item in rows
-        if SCENE_HEADING in item.marks and item.row.node_kind == "paragraph"
+        if (SCENE_HEADING in item.marks and item.row.node_kind == "paragraph")
+        or item.row.node_kind == "heading"
     )
 
 

@@ -20,6 +20,16 @@ class ProposeSceneBreaksInput(PreviewSceneBreaksInput):
     last_chapter: int | None = Field(default=None, ge=1, le=100000)
     idempotency_key: str = _IDEMPOTENCY_KEY
 
+    @model_validator(mode="after")
+    def _range_in_order(self):
+        if (
+            self.first_chapter is not None
+            and self.last_chapter is not None
+            and self.first_chapter > self.last_chapter
+        ):
+            raise ValueError("first_chapter must not come after last_chapter.")
+        return self
+
 
 class MarkSceneBreaksInput(PreviewSceneBreaksInput):
     detection_hash: str = Field(min_length=1, max_length=128)

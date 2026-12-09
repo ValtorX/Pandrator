@@ -1447,3 +1447,89 @@ def test_a_cleared_mark_stays_cleared_when_preparation_marks_the_row_again(case)
     assert _scene_marks(case, new_ids)[:1] == [{"scene_break_after": False}]
     assert new_ids[0] == block_id
     assert _take(case, take_id) == (block_id, "completed")
+
+
+def test_reprepare_carries_the_other_scene_mark_when_preparation_sets_one_on_the_same_block(case):
+    # A block can carry both scene_heading and scene_break_after: if preparation sets one
+    # of them, the other mark carried from the previous revision must survive.
+    texts = ["Intro.", "Saturday Afternoon — Anna.", "Next scene."]
+    _, ids = _rebuild(
+        case,
+        _records(texts, **{"1": {"scene_heading": True, "scene_break_after": True}}),
+    )
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    assert _scene_marks(case, new_ids)[1] == {"scene_heading": True, "scene_break_after": True}
+    assert new_ids[1] == ids[1]
+
+    # And vice versa: preparation setting scene_break_after must not drop a manual scene_heading.
+    _, new_ids_2 = _rebuild(
+        case,
+        _records(texts, **{"1": {"scene_break_after": True}}),
+        force_new=True,
+    )
+    assert _scene_marks(case, new_ids_2)[1] == {"scene_heading": True, "scene_break_after": True}
+    assert new_ids_2[1] == ids[1]
+
+
+def test_reprepare_keeps_scene_marks_after_a_one_paragraph_scene(case):
+    # Row 0 was already a prepared heading, Row 1 is a one-paragraph scene carrying
+    # scene_break_after, and Row 2 is a hand-marked heading not matched by preparation.
+    texts = ["Monday — Anna.", "She walked out.", "Later that night.", "The rain began."]
+    _, ids = _rebuild(
+        case,
+        _records(
+            texts,
+            **{
+                "0": {"scene_heading": True},
+                "1": {"scene_break_after": True},
+                "2": {"scene_heading": True},
+            },
+        ),
+    )
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"0": {"scene_heading": True}}),
+        force_new=True,
+    )
+    assert _scene_marks(case, new_ids)[:3] == [
+        {"scene_heading": True},
+        {"scene_break_after": True},
+        {"scene_heading": True},
+    ]
+    assert new_ids[:3] == ids[:3]
+
+
+def test_reviewed_spoken_form_carry_does_not_leak_dropped_scene_marks(case):
+    # Blocks 2 and 3 carry reviewed spoken forms AND old in-place marks that re-preparation
+    # drops when the scene opens at block 1 instead: spoken forms survive while dropped marks go.
+    import hashlib
+
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"2": {"scene_break_after": True}, "3": {"scene_heading": True}}),
+    )
+    with case["services"]["database"].session() as session:
+        for index, spoken in ((2, "Dra-co-nia."), (3, "Saturday afternoon, Anna.")):
+            block = plan_blocks.block_by_id(session, ids[index])
+            block.optimized_text = spoken
+            block.optimization_status = "reviewed"
+            block.optimization_reviewed = True
+            block.optimization_model = "test-model"
+            block.optimization_source_hash = hashlib.sha256(
+                block.text.encode("utf-8")
+            ).hexdigest()
+
+    _, new_ids = _rebuild(
+        case,
+        _marked_records(**{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert "scene_break_after" not in marks[2]
+    assert "scene_heading" not in marks[3]
+    assert _block(case, new_ids[2]).optimized_text == "Dra-co-nia."
+    assert _block(case, new_ids[3]).optimized_text == "Saturday afternoon, Anna."

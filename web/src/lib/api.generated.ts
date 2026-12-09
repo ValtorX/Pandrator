@@ -9597,7 +9597,7 @@ export interface components {
             headings: number;
             /**
              * Manual Pause Overrides
-             * @description Heading and break items whose block carries a manual pause, which wins over a scene mark: the mark has no effect until the manual pause is cleared.
+             * @description Distinct heading or break blocks that carry a manual pause, which wins over a scene mark: the mark has no effect until the manual pause is cleared.
              */
             manual_pause_overrides: number;
             /**
@@ -9766,6 +9766,16 @@ export interface components {
         SceneBreakProposalBlock: {
             /** Already Marked */
             already_marked: boolean;
+            /**
+             * Cleared
+             * @description The block's scene break mark is stored false (cleared, or sent false, on purpose); accepting the proposal sets it again.
+             */
+            cleared: boolean;
+            /**
+             * Manual Pause Overrides
+             * @description The block has a manual pause, so the mark has no effect until it is cleared.
+             */
+            manual_pause_overrides: boolean;
             /**
              * Ordinal
              * @description The block's zero-based position in the plan.

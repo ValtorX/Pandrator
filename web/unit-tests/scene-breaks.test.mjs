@@ -121,7 +121,9 @@ const proposed = {
       reason: 'A new night begins.',
       break_block: {
         ...row('b9', 19, 'She waited.'),
-        already_marked: false
+        already_marked: false,
+        cleared: false,
+        manual_pause_overrides: false
       },
       skipped: 'break_already_marked',
       acceptable: false
@@ -129,7 +131,12 @@ const proposed = {
     {
       ...row('p3', 12, 'Weeks later, she left.'),
       reason: 'Time skip.',
-      break_block: { ...row('b3', 11, 'He nodded.'), already_marked: false },
+      break_block: {
+        ...row('b3', 11, 'He nodded.'),
+        already_marked: false,
+        cleared: true,
+        manual_pause_overrides: true
+      },
       skipped: null,
       acceptable: true
     },
@@ -198,7 +205,9 @@ test('proposals are listed in book order with their break block and reason', () 
     segmentId: 'b3',
     ordinal: 11,
     text: 'He nodded.',
-    alreadyMarked: false
+    alreadyMarked: false,
+    cleared: true,
+    manualPause: true
   });
   assert.equal(rows[0].reason, 'Time skip.');
   assert.equal(rows[0].skippedReason, null);
@@ -547,4 +556,46 @@ test('a heading that continues a run is labelled as continuing the heading above
     skipReasonLabel('after_scene_heading'),
     /Continues the heading above/
   );
+});
+
+test('sceneBreakOpenings includes after_scene_heading skipped-only rows in book order', () => {
+  const withRun = {
+    ...preview,
+    skipped: [
+      ...preview.skipped,
+      {
+        ...row('h_cont', 6, 'Monday — Bob.'),
+        opening_kind: 'heading',
+        reason: 'after_scene_heading'
+      }
+    ]
+  };
+  const openings = sceneBreakOpenings(withRun);
+  const cont = openings.find((item) => item.segmentId === 'h_cont');
+  assert.ok(cont);
+  assert.deepEqual(
+    openings.map((item) => item.segmentId),
+    ['h1', 'h2', 'h_cont', 's1', 'h3']
+  );
+  assert.equal(cont.kind, 'heading');
+  assert.equal(cont.skippedReason, 'after_scene_heading');
+  assert.equal(cont.hasMarks, false);
+  assert.equal(cont.unsetMarks, 0);
+  assert.equal(cont.continues, false);
+});
+
+test('propose forwards zero chapter numbers rather than dropping them as falsy', async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    requests.push({ url: String(url), request });
+    return Response.json(
+      { job_id: 'job-0', status: 'queued' },
+      { status: 202 }
+    );
+  });
+  await sceneBreakApi.propose('project', { firstChapter: 0, lastChapter: 0 });
+  assert.deepEqual(JSON.parse(requests[0].request.body), {
+    first_chapter: 0,
+    last_chapter: 0
+  });
 });

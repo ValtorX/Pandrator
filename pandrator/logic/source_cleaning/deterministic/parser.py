@@ -333,7 +333,7 @@ class EPUBHTMLParser(HTMLParser):
         if (
             any(_marks_page_break(*values) for values in (own, *page_labels))
             or any(block["tag"] in _NO_RULE_BLOCK_TAGS for block in self.block_stack)
-            or any(_names_notes(*values) for values in ancestors)
+            or any(_names_notes(*values) for values in (own, *ancestors))
         ):
             # No block: its id goes where any inline element's id goes.
             if id_val:

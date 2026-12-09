@@ -27,6 +27,7 @@ from .scene_breaks import (
     detect_scene_breaks,
     is_scene_heading_line,
     is_separator_line,
+    word_count,
 )
 
 CHUNK_SIZE = 20000
@@ -726,18 +727,6 @@ def _mark_scene_breaks(rows: list[dict]) -> list[dict]:
     return marked
 
 
-# Scripts written without spaces between words. Han, Hiragana and Katakana count by
-# character; the others by grapheme cluster, because their characters include
-# vowel and tone marks that are not words of their own. Only a cluster that starts
-# with a letter or mark counts: their digits and punctuation count like any other
-# run, so a number is one word and a closing mark is none.
-_UNSPACED_WORD_UNIT = regex.compile(
-    r"[\p{Han}\p{Hiragana}\p{Katakana}]"
-    r"|(?=[\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}\p{Tibetan}\p{Yi}\p{Tai_Tham}"
-    r"\p{New_Tai_Lue}\p{Javanese}\p{Balinese}])(?=[\p{L}\p{M}])\X"
-)
-
-
 def _paragraph_word_count(text: str) -> int:
     """Words in a paragraph.
 
@@ -748,12 +737,7 @@ def _paragraph_word_count(text: str) -> int:
     digits between spaces counts as one, Hangul included, since Korean separates
     its words.
     """
-    others = (
-        run
-        for run in _UNSPACED_WORD_UNIT.sub(" ", text).split()
-        if any(character.isalnum() for character in run)
-    )
-    return len(_UNSPACED_WORD_UNIT.findall(text)) + sum(1 for _ in others)
+    return word_count(text)
 
 
 def _drop_join_flag(rows: list[dict]) -> None:
@@ -976,7 +960,10 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     # of the next complete sentence merely to fill a block.
     split_sentences = []
     for sentence_dict in processed_sentences:
-        if sentence_dict.get("chapter") == "yes":
+        if (
+            sentence_dict.get("chapter") == "yes"
+            or sentence_dict.get(_SCENE_LINE_KEY) == "separator"
+        ):
             split_sentences.append(sentence_dict)
         else:
             split_sentences.extend(
@@ -993,8 +980,12 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
         split_sentences = [
             part
             for segment in split_sentences
-            for part in _limit_segment_words(
-                segment, max_words, language, audiobook_preparation=True
+            for part in (
+                [segment]
+                if segment.get(_SCENE_LINE_KEY) == "separator"
+                else _limit_segment_words(
+                    segment, max_words, language, audiobook_preparation=True
+                )
             )
         ]
     byte_budget = settings.get("max_segment_tokenizer_bytes")
@@ -1002,8 +993,12 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
         split_sentences = [
             part
             for segment in split_sentences
-            for part in _limit_segment_tokenizer_bytes(
-                segment, byte_budget, language, audiobook_preparation=True
+            for part in (
+                [segment]
+                if segment.get(_SCENE_LINE_KEY) == "separator"
+                else _limit_segment_tokenizer_bytes(
+                    segment, byte_budget, language, audiobook_preparation=True
+                )
             )
         ]
 

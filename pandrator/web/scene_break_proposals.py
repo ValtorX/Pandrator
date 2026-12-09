@@ -11,6 +11,7 @@ proposals the caller accepts (``scene_break_after`` on the block before the open
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -295,8 +296,8 @@ def parse_openings(raw: object, valid: frozenset[int]) -> list[tuple[int, str]]:
     unknown: list[str] = []
     for item in openings:
         ordinal = item.get("ordinal") if isinstance(item, dict) else item
-        if isinstance(ordinal, str) and ordinal.strip().lstrip("-").isdecimal():
-            ordinal = int(ordinal)
+        if isinstance(ordinal, str) and re.fullmatch(r"-?\d{1,9}", ordinal.strip()):
+            ordinal = int(ordinal.strip())
         if isinstance(ordinal, bool) or not isinstance(ordinal, int):
             unknown.append(str(ordinal)[:20])
         elif ordinal not in valid:

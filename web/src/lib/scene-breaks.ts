@@ -23,6 +23,8 @@ export type SceneBreakProposalRow = {
     ordinal: number;
     text: string;
     alreadyMarked: boolean;
+    cleared: boolean;
+    manualPause: boolean;
   } | null;
   skippedReason: SceneBreakProposalSkip | null;
   acceptable: boolean;
@@ -43,7 +45,9 @@ export function sceneBreakProposals(
             segmentId: item.break_block.segment_id,
             ordinal: item.break_block.ordinal,
             text: item.break_block.text,
-            alreadyMarked: item.break_block.already_marked
+            alreadyMarked: item.break_block.already_marked,
+            cleared: item.break_block.cleared,
+            manualPause: item.break_block.manual_pause_overrides
           }
         : null,
       skippedReason: item.skipped ?? null,

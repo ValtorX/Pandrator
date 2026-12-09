@@ -20,7 +20,18 @@ from .scene_break_proposals import (
     queue_scene_break_proposals,
     require_llm_provider,
 )
+from .scene_break_rows import active_revision_id
 from .settings_policy import RevisionConflict
+
+
+def _json_object_body() -> dict:
+    raw = request.get_data(cache=True)
+    if not raw or not raw.strip():
+        return {}
+    parsed = request.get_json(silent=True)
+    if not isinstance(parsed, dict):
+        raise ValueError("Request body must be a JSON object.")
+    return parsed
 
 
 def register_scene_break_routes(app, context):
@@ -63,7 +74,7 @@ def register_scene_break_routes(app, context):
     @require_session_action(context, ProjectAction.EDIT)
     def scene_breaks_apply(session_id):
         try:
-            body = SceneBreakApplyRequest.model_validate(request.get_json(silent=True) or {})
+            body = SceneBreakApplyRequest.model_validate(_json_object_body())
             key = request.headers.get("Idempotency-Key", "")
             try:
                 services.idempotency.validate_key(key)
@@ -120,16 +131,31 @@ def register_scene_break_routes(app, context):
     @require_session_action(context, ProjectAction.EDIT)
     def scene_breaks_propose(session_id):
         try:
-            body = SceneBreakProposalsRequest.model_validate(request.get_json(silent=True) or {})
+            body = SceneBreakProposalsRequest.model_validate(_json_object_body())
             key = request.headers.get("Idempotency-Key", "")
             try:
                 services.idempotency.validate_key(key)
             except ValueError as error:
                 return guards.error_response("idempotency_key_required", str(error), 400)
+            idempotency_payload = {"session_id": session_id, **body.model_dump()}
             with services.database.session() as session:
                 require_generation_resource_access(
                     session, "session", session_id, ProjectAction.EDIT
                 )
+                replayed = services.idempotency.replay_if_present(
+                    session,
+                    principal=guards.principal(),
+                    operation_id="proposeSceneBreaks",
+                    idempotency_key=key,
+                    payload=idempotency_payload,
+                )
+                if replayed is not None and replayed.response is not None:
+                    result, status = replayed.response
+                    response = jsonify(result)
+                    response.status_code = status
+                    response.headers["Idempotency-Replayed"] = "true"
+                    return response
+                active_revision_id(session, session_id)
             # The provider's credentials are resolved before the write lock is taken.
             require_llm_provider(services.database, services.paths, session_id)
             with services.database.immediate_session() as session:
@@ -141,7 +167,7 @@ def register_scene_break_routes(app, context):
                     principal=guards.principal(),
                     operation_id="proposeSceneBreaks",
                     idempotency_key=key,
-                    payload={"session_id": session_id, **body.model_dump()},
+                    payload=idempotency_payload,
                 )
                 if reservation.response is not None:
                     result, status = reservation.response

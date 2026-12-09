@@ -691,3 +691,53 @@ def test_plan_bound_sound_placements_are_preserved(case):
     before = state(case)
     assert prepare(case)["status"] == "preserved"
     assert state(case) == before
+
+
+def test_untouched_prepared_plan_with_scene_marks_still_refreshes_on_model_switch(case):
+    # A newly prepared source containing a scene gap, separator and heading-style line carries
+    # scene_break_after / scene_heading in speech_plan_json at revision 1; those preparation
+    # marks must not block automatic narration refresh, while a user mark edit still preserves.
+    case.source_path.write_text(
+        (
+            "A careful narrator describes the village and the river beyond the old stone bridge. "
+            * 20
+            + "\n\n***\n\nSaturday Afternoon — Anna\n\n"
+            + "Another long paragraph follows the river road across the valley to the hills. " * 20
+            + "\n\n\n\n"
+            + "A final long paragraph closes the chapter in the quiet evening light. " * 20
+        ),
+        encoding="utf-8",
+    )
+    initial = case.services.workflows.resolve_stage(case.record.id, "prepare_text")
+    result = case.handlers.prepare_text(initial.payload, lambda *_: None, threading.Event())
+    case.revision_id = result["generation_plan_revision_id"]
+    with case.database.session() as unit:
+        rows = list(
+            unit.scalars(
+                select(m.GenerationSegment).where(
+                    m.GenerationSegment.plan_revision_id == case.revision_id
+                )
+            )
+        )
+        assert any((row.speech_plan_json or {}).get("scene_break_after") is True for row in rows)
+        assert any((row.speech_plan_json or {}).get("scene_heading") is True for row in rows)
+        assert all(row.revision == 1 for row in rows)
+
+    switch(case, BREEZE)
+    queued = prepare(case)
+    assert queued["status"] == "queued"
+
+    # Once a user edits a scene mark (incrementing row.revision > 1), the plan is preserved.
+    with case.database.immediate_session() as unit:
+        job = unit.get(m.Job, queued["job_id"])
+        job.status = "canceled"
+        target = unit.scalar(
+            select(m.GenerationSegment)
+            .where(m.GenerationSegment.plan_revision_id == case.revision_id)
+            .order_by(m.GenerationSegment.ordinal)
+            .limit(1)
+        )
+        assert target is not None
+        target.speech_plan_json = {**(target.speech_plan_json or {}), "scene_break_after": False}
+        target.revision += 1
+    assert prepare(case)["status"] == "preserved"

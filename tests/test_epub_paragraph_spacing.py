@@ -270,13 +270,13 @@ class HorizontalRuleParserTests(unittest.TestCase):
             '<p>Body.</p><section role="doc-endnotes"><hr/><p>Note.</p></section>',
             '<p>Body.</p><div class="footnotes"><hr/><ol><li>Note.</li></ol></div>',
             '<p>Body.</p><div class="rearnotes"><hr/><p>Note.</p></div>',
+            '<p>Body.</p><hr class="footnote-sep"/><p>Note.</p>',
+            '<p>Body.</p><hr class="endnote-rule"/><p>Note.</p>',
+            '<p>Body.</p><hr role="doc-footnote"/><p>Note.</p>',
+            '<p>Body.</p><hr epub:type="endnote"/><p>Note.</p>',
         ):
             with self.subTest(html=html):
                 self.assertNotIn("hr", [block["tag"] for block in self.blocks(html).blocks])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class EpubPreparationParityTests(unittest.TestCase):
@@ -326,3 +326,7 @@ class EpubPreparationParityTests(unittest.TestCase):
             },
         )
         self.assertEqual(in_place - prepared, set())
+
+
+if __name__ == "__main__":
+    unittest.main()

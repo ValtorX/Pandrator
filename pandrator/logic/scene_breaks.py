@@ -53,6 +53,16 @@ _UNMARKED_SENTENCE_SCRIPT = regex.compile(r"[\p{Thai}\p{Lao}]")
 # Scripts whose everyday letters Unicode files as lowercase although the script is written
 # without case: Georgian Mkhedruli (its Mtavruli capitals are display forms).
 _CASELESS_IN_USE = regex.compile(r"\p{Georgian}")
+# Scripts written without spaces between words. Han, Hiragana and Katakana count by
+# character; the others by grapheme cluster, because their characters include vowel and
+# tone marks that are not words of their own. Only a cluster that starts with a letter or
+# mark counts: their digits and punctuation count like any other run, so a number is one
+# word and a closing mark is none.
+_UNSPACED_WORD_UNIT = regex.compile(
+    r"[\p{Han}\p{Hiragana}\p{Katakana}]"
+    r"|(?=[\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}\p{Tibetan}\p{Yi}\p{Tai_Tham}"
+    r"\p{New_Tai_Lue}\p{Javanese}\p{Balinese}])(?=[\p{L}\p{M}])\X"
+)
 
 SkipReason = Literal["first_block", "after_chapter_title", "after_scene_heading"]
 OpeningKind = Literal["heading", "separator"]
@@ -130,6 +140,17 @@ def _normalized(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
+def word_count(text: str) -> int:
+    """Words in a line or paragraph, counting unspaced scripts by character or grapheme cluster."""
+
+    others = (
+        run
+        for run in _UNSPACED_WORD_UNIT.sub(" ", text).split()
+        if any(character.isalnum() for character in run)
+    )
+    return len(_UNSPACED_WORD_UNIT.findall(text)) + sum(1 for _ in others)
+
+
 def is_separator_line(text: str) -> bool:
     """Whether a line holds only ornament characters and spaces, with an optional full stop.
 
@@ -138,7 +159,7 @@ def is_separator_line(text: str) -> bool:
     """
 
     line = _normalized(text)
-    if line.endswith("."):
+    if line and line[-1] in _HEADING_FULL_STOPS:
         line = line[:-1].rstrip()
     if not line or not all(
         character in SEPARATOR_CHARACTERS or character == " " for character in line
@@ -181,8 +202,7 @@ def is_scene_heading_line(text: str) -> bool:
     ):
         return False
     core = line[:-1].rstrip() if line[-1] in _HEADING_FULL_STOPS else line
-    words = [token for token in core.split() if any(c.isalnum() for c in token)]
-    if not 1 <= len(words) <= HEADING_MAX_WORDS:
+    if not 1 <= word_count(core) <= HEADING_MAX_WORDS:
         return False
     if any(character in _INNER_STOPS for character in core):
         return False

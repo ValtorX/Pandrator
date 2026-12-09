@@ -9734,7 +9734,7 @@
             "type": "integer"
           },
           "manual_pause_overrides": {
-            "description": "Heading and break items whose block carries a manual pause, which wins over a scene mark: the mark has no effect until the manual pause is cleared.",
+            "description": "Distinct heading or break blocks that carry a manual pause, which wins over a scene mark: the mark has no effect until the manual pause is cleared.",
             "title": "Manual Pause Overrides",
             "type": "integer"
           },
@@ -10044,6 +10044,16 @@
             "title": "Already Marked",
             "type": "boolean"
           },
+          "cleared": {
+            "description": "The block's scene break mark is stored false (cleared, or sent false, on purpose); accepting the proposal sets it again.",
+            "title": "Cleared",
+            "type": "boolean"
+          },
+          "manual_pause_overrides": {
+            "description": "The block has a manual pause, so the mark has no effect until it is cleared.",
+            "title": "Manual Pause Overrides",
+            "type": "boolean"
+          },
           "ordinal": {
             "description": "The block's zero-based position in the plan.",
             "title": "Ordinal",
@@ -10063,7 +10073,9 @@
           "segment_id",
           "ordinal",
           "text",
-          "already_marked"
+          "already_marked",
+          "cleared",
+          "manual_pause_overrides"
         ],
         "title": "SceneBreakProposalBlock",
         "type": "object"

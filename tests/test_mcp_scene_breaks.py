@@ -124,6 +124,27 @@ class SceneApplication(FlaskApplication):
         }
         return self._post("proposals", body, idempotency_key)
 
+    def list_generation_segments(
+        self,
+        session_id: str,
+        *,
+        cursor: int = 0,
+        limit: int = 100,
+        plan_revision_id: str | None = None,
+        segment_ids: Any = None,
+        fields: Any = None,
+        **_extra: Any,
+    ) -> dict[str, Any]:
+        assert session_id == self.book["session_id"]
+        return self.book["services"]["generation"].list_segments(
+            session_id,
+            cursor=cursor,
+            limit=limit,
+            plan_revision_id=plan_revision_id,
+            segment_ids=segment_ids,
+            fields=fields,
+        )
+
 
 def _runtime(application: Any) -> SimpleNamespace:
     return SimpleNamespace(require_application=lambda: application)
@@ -515,7 +536,9 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
     assert set(mark_tool.input_schema["required"]) == {
         "session_id", "detection_hash", "idempotency_key"
     }
-    assert {"proposal_job_id", "accepted_proposals"} <= set(mark_tool.input_schema["properties"])
+    assert {"proposal_job_id", "accepted_proposals", "skip_openings"} <= set(
+        mark_tool.input_schema["properties"]
+    )
     Draft202012Validator(propose_tool.input_schema).validate(
         {"session_id": "s", "idempotency_key": "propose:1234", "first_chapter": None}
     )
@@ -557,10 +580,12 @@ def test_the_real_client_sends_the_scene_break_bodies_and_passes_the_provider_re
     remedy = "Bind a credential for the provider in this workspace under Providers."
     session = FakeSession(
         [
+            FakeResponse(200, {"detection_hash": "sb1:hash"}),
             FakeResponse(202, {"job_id": "job-1", "status": "queued"}),
             FakeResponse(202, {"job_id": "job-2", "status": "queued"}),
             FakeResponse(200, {"written_count": 4}),
             FakeResponse(200, {"written_count": 5}),
+            FakeResponse(200, {"written_count": 2, "skipped_count": 2}),
             FakeResponse(422, {"error": {"code": "llm_provider_required", "message": remedy}}),
         ]
     )
@@ -570,6 +595,7 @@ def test_the_real_client_sends_the_scene_break_bodies_and_passes_the_provider_re
         session=session,
         local_bootstrap=lambda _target, _session: "csrf-value",
     )
+    client.preview_scene_breaks("session-1")
     client.propose_scene_breaks("session-1", idempotency_key="scene-propose-0001")
     client.propose_scene_breaks(
         "session-1", first_chapter=1, last_chapter=6, idempotency_key="scene-propose-0002"
@@ -584,13 +610,21 @@ def test_the_real_client_sends_the_scene_break_bodies_and_passes_the_provider_re
         accepted_proposals=["row-a", "row-b"],
         idempotency_key="scene-apply-0002",
     )
+    client.apply_scene_breaks(
+        "session-1",
+        detection_hash="sb1:hash",
+        skip_openings=["opening-1"],
+        idempotency_key="scene-apply-0003",
+    )
     sent = [
         (call["method"], call["url"].rsplit("/api/v1", 1)[1], json.loads(call["data"]))
         for call in session.calls
     ]
+    preview_path = "/sessions/session-1/scene-breaks/preview"
     proposals = "/sessions/session-1/scene-breaks/proposals"
     apply_path = "/sessions/session-1/scene-breaks/apply"
     assert sent == [
+        ("POST", preview_path, {}),
         ("POST", proposals, {}),
         ("POST", proposals, {"first_chapter": 1, "last_chapter": 6}),
         ("POST", apply_path, {"detection_hash": "sb1:hash"}),
@@ -603,12 +637,19 @@ def test_the_real_client_sends_the_scene_break_bodies_and_passes_the_provider_re
                 "accepted_proposals": ["row-a", "row-b"],
             },
         ),
+        (
+            "POST",
+            apply_path,
+            {"detection_hash": "sb1:hash", "skip_openings": ["opening-1"]},
+        ),
     ]
-    assert [call["headers"]["Idempotency-Key"] for call in session.calls] == [
+    assert "Idempotency-Key" not in session.calls[0]["headers"]
+    assert [call["headers"]["Idempotency-Key"] for call in session.calls[1:]] == [
         "scene-propose-0001",
         "scene-propose-0002",
         "scene-apply-0001",
         "scene-apply-0002",
+        "scene-apply-0003",
     ]
     with pytest.raises(PandratorMcpError) as refused:
         client.propose_scene_breaks("session-1", idempotency_key="scene-propose-0003")
@@ -700,3 +741,171 @@ def test_the_preview_names_a_manual_pause_that_wins_over_a_scene_mark(book):
     # It names the flagged block, so the listing shows that block and no other.
     assert pause[0].arguments["segment_ids"] == [break_id]
     ListGenerationSegmentsInput.model_validate(pause[0].arguments)
+
+
+def test_propose_input_schema_rejects_inverted_chapter_range():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ProposeSceneBreaksInput(
+            session_id="session-1",
+            first_chapter=5,
+            last_chapter=2,
+            idempotency_key="scene-propose-bad",
+        )
+
+
+def test_list_generation_segments_projects_scene_marks(book):
+    from pandrator_mcp.tools.generation import list_generation_segments
+
+    runtime = _runtime(SceneApplication(book))
+    mark_scene_breaks(
+        runtime,
+        MarkSceneBreaksInput(
+            session_id=book["session_id"],
+            detection_hash=preview(book)["detection_hash"],
+            idempotency_key=f"scene-list:{uuid.uuid4()}",
+        ),
+    )
+    # view="full" with fields=None exercises _segment_projection in pandrator_mcp/tools/generation.py.
+    full = list_generation_segments(
+        runtime,
+        ListGenerationSegmentsInput(session_id=book["session_id"], view="full"),
+    )
+    by_id = {item["id"]: item for item in full["items"]}
+    assert by_id[book["segment_ids"][1]]["scene_heading"] is True
+    assert by_id[book["segment_ids"][4]]["scene_break_after"] is True
+    assert by_id[book["segment_ids"][2]]["scene_break_after"] is False
+    assert by_id[book["segment_ids"][2]]["scene_heading"] is False
+
+    # And requesting explicit fields keeps scene marks as next_actions directs.
+    filtered = list_generation_segments(
+        runtime,
+        ListGenerationSegmentsInput(
+            session_id=book["session_id"],
+            fields=["scene_break_after", "scene_heading", "assembly_silence_after_ms"],
+        ),
+    )
+    filtered_by_id = {item["id"]: item for item in filtered["items"]}
+    assert filtered_by_id[book["segment_ids"][1]]["scene_heading"] is True
+    assert filtered_by_id[book["segment_ids"][4]]["scene_break_after"] is True
+
+
+def test_registered_mcp_wrappers_forward_mark_and_segment_scene_mark_calls():
+    import asyncio
+
+    import mcp
+
+    from pandrator_mcp.server import build_server
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class RecordingApp:
+        def apply_scene_breaks(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+            calls.append(("apply", {"session_id": session_id, **kwargs}))
+            return {
+                "session_id": session_id,
+                "plan_revision_id": "rev-1",
+                "detection_hash": kwargs["detection_hash"],
+                "written_count": 1,
+                "already_set_count": 0,
+                "skipped_count": len(kwargs.get("skip_openings") or ()),
+                "marks": [],
+            }
+
+        def update_generation_segment(
+            self,
+            segment_id: str,
+            changes: dict[str, Any],
+            *,
+            expected_revision: int,
+            idempotency_key: str,
+        ) -> dict[str, Any]:
+            calls.append(
+                (
+                    "update",
+                    {
+                        "segment_id": segment_id,
+                        "changes": changes,
+                        "expected_revision": expected_revision,
+                        "idempotency_key": idempotency_key,
+                    },
+                )
+            )
+            return {
+                "segment": {
+                    "id": segment_id,
+                    "ordinal": 4,
+                    "revision": expected_revision + 1,
+                    "scene_break_after": changes.get("scene_break_after", False),
+                    "scene_heading": changes.get("scene_heading", False),
+                },
+                "plan_revision_id": "rev-1",
+            }
+
+    async def invoke():
+        runtime = _runtime(RecordingApp())
+        async with mcp.Client(build_server(runtime), mode="auto", raise_exceptions=True) as client:
+            # Omitting optional accepted_proposals and skip_openings must not fail validation.
+            await client.call_tool(
+                "pandrator_mark_scene_breaks",
+                {
+                    "session_id": "session-1",
+                    "detection_hash": "sb1:hash",
+                    "idempotency_key": "wrapper-mark-1",
+                },
+            )
+            await client.call_tool(
+                "pandrator_mark_scene_breaks",
+                {
+                    "session_id": "session-1",
+                    "detection_hash": "sb1:hash",
+                    "idempotency_key": "wrapper-mark-2",
+                    "skip_openings": ["opening-1"],
+                },
+            )
+            await client.call_tool(
+                "pandrator_update_generation_segment",
+                {
+                    "session_id": "session-1",
+                    "segment_id": "seg-4",
+                    "expected_revision": 2,
+                    "idempotency_key": "wrapper-seg-1",
+                    "scene_break_after": False,
+                },
+            )
+
+    asyncio.run(invoke())
+    assert calls == [
+        (
+            "apply",
+            {
+                "session_id": "session-1",
+                "detection_hash": "sb1:hash",
+                "idempotency_key": "wrapper-mark-1",
+                "proposal_job_id": None,
+                "accepted_proposals": [],
+                "skip_openings": [],
+            },
+        ),
+        (
+            "apply",
+            {
+                "session_id": "session-1",
+                "detection_hash": "sb1:hash",
+                "idempotency_key": "wrapper-mark-2",
+                "proposal_job_id": None,
+                "accepted_proposals": [],
+                "skip_openings": ["opening-1"],
+            },
+        ),
+        (
+            "update",
+            {
+                "segment_id": "seg-4",
+                "changes": {"scene_break_after": False},
+                "expected_revision": 2,
+                "idempotency_key": "wrapper-seg-1",
+            },
+        ),
+    ]

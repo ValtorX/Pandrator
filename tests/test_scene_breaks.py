@@ -447,3 +447,29 @@ def test_break_blocks_walks_each_row_with_the_nearest_earlier_non_separator():
         ("b5", "b4"),  # a chapter title is the nearest block
         ("b6", "b4"),
     ]
+
+
+@pytest.mark.parametrize("line", ["* * *。", "***．", "~~~।"])
+def test_separator_lines_may_end_with_a_non_ascii_full_stop(line):
+    assert is_separator_line(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # More than 12 CJK characters with a spaced dash or no terminal stop is prose.
+        "他在雨中静静地站了很久 — 然后转身走进了漆黑的巷子里再也没有回头。",
+        "彼は雨の中で長いあいだ黙って立ち尽くしていたがやがて静かに歩き出した",
+        # Thai prose with a spaced dash exceeding 12 grapheme clusters.
+        "เขายืนรออยู่หน้าบ้านนานมาก — แล้วเดินจากไปอย่างช้าๆ",
+    ],
+)
+def test_long_unspaced_script_prose_exceeds_the_heading_word_limit(line):
+    assert not is_scene_heading_line(line)
+
+
+def test_single_letter_word_between_two_spaced_dashes_still_checks_the_second_dash():
+    # Without overlapped=True, matching "d — I" consumes "I" and skips "I — cannot".
+    assert not is_scene_heading_line("He waited — I — cannot stay.")
+    assert not is_scene_heading_line("Part I — A — and more.")
+    assert is_scene_heading_line("Act I — A — Scene.")

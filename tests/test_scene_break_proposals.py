@@ -259,6 +259,8 @@ def test_asking_queues_a_job_and_writes_nothing_then_the_preview_lists_the_propo
         "ordinal": 2,
         "text": SCENE_BOOK[2]["text"],
         "already_marked": False,
+        "cleared": False,
+        "manual_pause_overrides": False,
     }
     assert (by_ordinal[3]["acceptable"], by_ordinal[3]["skipped"]) == (True, None)
     assert by_ordinal[7]["break_block"]["ordinal"] == 6  # the name row is a block too
@@ -1042,3 +1044,93 @@ def test_the_apply_body_the_web_client_sends_is_accepted_by_the_server(book):
     assert marks[ids[5]] == {}
     assert marks[ids[4]] == {}
     _assert_only_marks_changed(before, _state(book), [ids[1], ids[2], ids[7]])
+
+
+def test_malformed_or_non_object_json_on_proposals_is_refused(book):
+    with stubbed(_llm({})):
+        for raw in (b'{"first_chapter": 1', b"[]", b'"hello"', b"null"):
+            response = book["client"].post(
+                f"/api/v1/sessions/{book['session_id']}/scene-breaks/proposals",
+                data=raw,
+                content_type="application/json",
+                headers={**book["headers"], "Idempotency-Key": f"bad:{uuid.uuid4()}"},
+            )
+            assert response.status_code == 422, (raw, response.get_json())
+    with book["services"]["database"].session() as session:
+        assert session.scalars(select(m.Job).where(m.Job.kind == PROPOSE_JOB_KIND)).all() == []
+
+
+def test_parse_openings_refuses_malformed_and_oversized_ordinal_strings():
+    from pandrator.web.scene_break_proposals import UnusableReply
+
+    for bad in ("--1", "- 1", "1" * 5000):
+        with pytest.raises(UnusableReply):
+            parse_openings({"openings": [{"ordinal": bad, "reason": "x"}]}, frozenset({1}))
+
+
+def test_propose_replays_idempotently_after_provider_removed_and_checks_plan_before_provider(
+    book, case
+):
+    key = f"replay-provider:{uuid.uuid4()}"
+    with stubbed(_llm({})):
+        first = ask(book, key=key)
+        assert first.status_code == 202, first.get_json()
+        first_body = first.get_json()
+
+    # Even if the LLM provider is later removed, an idempotent retry replays the 202 response.
+    with patch(
+        "pandrator.web.provider_settings.build_llm_settings",
+        side_effect=ValueError(NO_PROVIDER_MESSAGE),
+    ):
+        replayed = ask(book, key=key)
+        assert replayed.status_code == 202, replayed.get_json()
+        assert replayed.headers.get("Idempotency-Replayed") == "true"
+        assert replayed.get_json() == first_body
+
+        # A project without a speech plan and without a provider returns 404 (not 422).
+        created = case["client"].post(
+            "/api/v1/sessions",
+            json={"name": "No plan and no provider", "workflow_kind": "audiobook"},
+            headers=case["headers"],
+        )
+        empty = {**case, "session_id": created.get_json()["id"]}
+        missing = ask(empty)
+        assert missing.status_code == 404, missing.get_json()
+
+
+def test_proposal_request_schema_rejects_inverted_chapter_range():
+    from pydantic import ValidationError
+
+    from pandrator.web.scene_break_openapi import SceneBreakProposalsRequest
+
+    with pytest.raises(ValidationError):
+        SceneBreakProposalsRequest.model_validate({"first_chapter": 5, "last_chapter": 2})
+
+
+def test_proposal_preview_flags_manual_pause_and_cleared_on_break_block(book):
+    propose(book, {3: "First proposed.", 7: "Second proposed."})
+    # Proposal 3's break block is row 2; proposal 7's break block is row 6.
+    cleared_block = book["segment_ids"][2]
+    manual_block = book["segment_ids"][6]
+    for block_id, changes in (
+        (cleared_block, {"scene_break_after": False}),
+        (manual_block, {"silence_after_ms": 900}),
+    ):
+        resp = book["client"].patch(
+            f"/api/v1/generation-segments/{block_id}",
+            json=changes,
+            headers={
+                **book["headers"],
+                "If-Match": f'"{_block(book, block_id).revision}"',
+                "Idempotency-Key": str(uuid.uuid4()),
+            },
+        )
+        assert resp.status_code == 200, resp.get_json()
+
+    listed = preview(book)
+    SceneBreakPreview.model_validate(listed)
+    by_opening = {item["segment_id"]: item for item in listed["proposals"]}
+    assert by_opening[book["segment_ids"][3]]["break_block"]["cleared"] is True
+    assert by_opening[book["segment_ids"][3]]["break_block"]["manual_pause_overrides"] is False
+    assert by_opening[book["segment_ids"][7]]["break_block"]["cleared"] is False
+    assert by_opening[book["segment_ids"][7]]["break_block"]["manual_pause_overrides"] is True

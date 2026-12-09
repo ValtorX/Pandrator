@@ -104,7 +104,12 @@ def _proposal_view(proposal: Proposal) -> dict[str, Any]:
         "break_block": (
             None
             if block is None
-            else {**_row_view(block.row), "already_marked": SCENE_BREAK_AFTER in block.marks}
+            else {
+                **_row_view(block.row),
+                "already_marked": SCENE_BREAK_AFTER in block.marks,
+                "cleared": SCENE_BREAK_AFTER in block.cleared,
+                "manual_pause_overrides": block.manual_pause,
+            }
         ),
         "skipped": proposal.skipped,
         "acceptable": proposal.acceptable,
@@ -151,7 +156,9 @@ def _preview(
     unmatched = [
         row_view(item.row)
         for item in rows.values()
-        if SCENE_HEADING in item.marks and item.row.id not in found
+        if item.row.node_kind == "paragraph"
+        and SCENE_HEADING in item.marks
+        and item.row.id not in found
     ]
     marked = sum(item["already_marked"] for item in [*headings, *breaks])
     # A block that is both a heading and a break block is one block with one manual pause.

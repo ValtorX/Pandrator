@@ -1327,8 +1327,12 @@ export const sceneBreakApi = {
     attempt: ApiMutationAttempt = new ApiMutationAttempt()
   ) => {
     const body = {
-      ...(range.firstChapter ? { first_chapter: range.firstChapter } : {}),
-      ...(range.lastChapter ? { last_chapter: range.lastChapter } : {})
+      ...(range.firstChapter !== undefined
+        ? { first_chapter: range.firstChapter }
+        : {}),
+      ...(range.lastChapter !== undefined
+        ? { last_chapter: range.lastChapter }
+        : {})
     };
     return typedApiJson<
       '/api/v1/sessions/{sessionId}/scene-breaks/proposals',

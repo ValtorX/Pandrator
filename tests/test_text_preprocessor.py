@@ -1857,6 +1857,18 @@ class SceneBreakPreparationTests(unittest.TestCase):
                     [("A.", self.BREAK), ("B.", None)],
                 )
 
+    def test_an_oversized_separator_line_does_not_abort_preparation(self):
+        separator = "*" * 180 + " *"
+        self.assertEqual(
+            self.marks(
+                f"A.\n\n{separator}\n\nB.",
+                max_sentence_length=120,
+                max_segment_words=20,
+                max_segment_tokenizer_bytes=100,
+            ),
+            [("A.", self.BREAK), ("B.", None)],
+        )
+
     def test_a_separator_after_a_chapter_title_or_first_marks_nothing(self):
         rows = self.prepare("[[Chapter]]One\n\n***\n\nB.")
         self.assertEqual(

@@ -138,14 +138,24 @@ function proposedFor(
       {
         ...at(1),
         reason: 'The scene moves to the library.',
-        break_block: { ...at(0), already_marked: false },
+        break_block: {
+          ...at(0),
+          already_marked: false,
+          cleared: false,
+          manual_pause_overrides: false
+        },
         skipped: 'break_already_marked',
         acceptable: false
       },
       {
         ...at(3),
         reason: 'A new evening begins.',
-        break_block: { ...at(2), already_marked: false },
+        break_block: {
+          ...at(2),
+          already_marked: false,
+          cleared: false,
+          manual_pause_overrides: false
+        },
         skipped: null,
         acceptable: true
       }
@@ -1134,4 +1144,112 @@ test('reopening the dialog while a request runs follows it again, and Cancel sto
   });
   await expect(dialog.getByTestId('scene-break-cancel-button')).toHaveCount(0);
   expect(cancelRequests).toBe(1);
+});
+
+test('unticked cleared marks, already-marked checks, proposal warnings and conflict reload behave accurately', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  const base = proposedFor(id, planRevisionId, blocks, 'sb1:edge-1');
+  let reloadCount = 0;
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) => {
+    reloadCount += 1;
+    if (reloadCount === 1) {
+      // Opening 0 is already fully marked; opening 1 has cleared unset marks -> all unset unticked.
+      return route.fulfill({
+        json: {
+          ...base,
+          counts: {
+            ...base.counts,
+            already_marked: 1,
+            to_mark: 2,
+            cleared: 2
+          },
+          headings: [
+            { ...base.headings[0], already_marked: true },
+            { ...base.headings[1], already_marked: false, cleared: true }
+          ],
+          breaks: [{ ...base.breaks[0], already_marked: false, cleared: true }],
+          proposals: [
+            base.proposals[0],
+            {
+              ...base.proposals[1],
+              break_block: {
+                ...base.proposals[1].break_block,
+                cleared: true,
+                manual_pause_overrides: true
+              }
+            }
+          ]
+        }
+      });
+    }
+    // Second preview (after conflict reload) shows a running proposal job and proposal becomes unacceptable.
+    return route.fulfill({
+      json: {
+        ...base,
+        proposals: [
+          base.proposals[0],
+          {
+            ...base.proposals[1],
+            acceptable: false,
+            skipped: 'break_already_marked'
+          }
+        ],
+        proposal_set: {
+          ...noProposals,
+          job_id: 'job-resumed',
+          status: 'running',
+          message: 'The proposal request is being made (job job-resumed).'
+        }
+      }
+    });
+  });
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/apply`, (route) =>
+    route.fulfill({
+      status: 409,
+      json: {
+        error: {
+          code: 'scene_break_proposals_changed',
+          message:
+            'An accepted proposal is not a current, acceptable proposal. Preview the scene breaks again.'
+        }
+      }
+    })
+  );
+  await routeJob(page, 'job-resumed', ['running']);
+
+  const drawer = await openDrawer(page, id);
+  const dialog = await openDialog(page, drawer);
+  // All unset rule marks are unticked (cleared earlier): banner must not claim everything is marked.
+  await expect(dialog.getByTestId('scene-break-nothing')).toContainText(
+    'All found scene breaks are unticked. Tick an opening to mark it.'
+  );
+  // Opening 0 has unsetMarks === 0, so its checkbox is disabled.
+  const openingChecks = dialog.getByTestId('scene-break-opening-check');
+  await expect(openingChecks.nth(0)).toBeDisabled();
+  await expect(openingChecks.nth(1)).toBeEnabled();
+  // Proposal break block shows cleared and manual-pause warnings.
+  const proposal = dialog.getByTestId('scene-break-proposal').nth(1);
+  await expect(
+    proposal.getByTestId('scene-break-proposal-cleared')
+  ).toContainText('mark cleared earlier');
+  await expect(
+    proposal.getByTestId('scene-break-proposal-manual-pause')
+  ).toContainText('manual pause set, the mark has no effect');
+
+  // Tick the proposal, hit 409 conflict, then click Preview again: ticked clears & running job resumes.
+  const proposalCheck = proposal.getByRole('checkbox');
+  await proposalCheck.check();
+  await dialog.getByRole('button', { name: 'Mark 1 scene mark' }).click();
+  await expect(dialog.getByRole('alert')).toContainText(
+    'Preview the scene breaks again.'
+  );
+  await dialog.getByRole('button', { name: 'Preview again' }).click();
+  await expect(proposalCheck).not.toBeChecked();
+  await expect(proposalCheck).toBeDisabled();
+  await expect(dialog.getByTestId('scene-break-suggest-status')).toContainText(
+    'Read 0 of 1 batches of rows'
+  );
+  await expect(dialog.getByTestId('scene-break-cancel-button')).toBeVisible();
 });

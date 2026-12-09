@@ -77,6 +77,16 @@ class SceneBreakProposalsRequest(StrictModel):
         description="The last chapter to read (1-based, not before first_chapter).",
     )
 
+    @model_validator(mode="after")
+    def _range_in_order(self):
+        if (
+            self.first_chapter is not None
+            and self.last_chapter is not None
+            and self.first_chapter > self.last_chapter
+        ):
+            raise ValueError("first_chapter must not come after last_chapter.")
+        return self
+
 
 class SceneBreakProposalsQueued(StrictModel):
     job_id: str = Field(description="The job making the proposals; follow it, then preview.")
@@ -109,7 +119,7 @@ class SceneBreakCounts(StrictModel):
     )
     manual_pause_overrides: int = Field(
         description=(
-            "Heading and break items whose block carries a manual pause, which wins over a "
+            "Distinct heading or break blocks that carry a manual pause, which wins over a "
             "scene mark: the mark has no effect until the manual pause is cleared."
         )
     )
@@ -170,6 +180,15 @@ class SceneBreakProposalBlock(SceneBreakRow):
     """The block before a proposed opening, which would get the scene break."""
 
     already_marked: bool
+    cleared: bool = Field(
+        description=(
+            "The block's scene break mark is stored false (cleared, or sent false, on purpose); "
+            "accepting the proposal sets it again."
+        )
+    )
+    manual_pause_overrides: bool = Field(
+        description="The block has a manual pause, so the mark has no effect until it is cleared."
+    )
 
 
 class SceneBreakProposal(SceneBreakRow):

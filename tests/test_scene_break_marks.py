@@ -768,3 +768,107 @@ def test_the_contract_offers_the_marks_as_plain_booleans():
     for key in ("scene_break_after", "scene_heading"):
         assert properties[key]["type"] == "boolean"
         assert "default" not in properties[key] and "anyOf" not in properties[key]
+
+
+def test_a_heading_row_after_a_node_kind_heading_block_continues_it(book):
+    heading_block, follower = book["segment_ids"][2], book["segment_ids"][3]
+    with book["services"]["database"].session() as session:
+        plan_blocks.block_by_id(session, heading_block).node_kind = "heading"
+        plan_blocks.block_by_id(session, follower).text = "Anna — The Hall."
+    listed = preview(book)
+    assert (follower, "after_scene_heading") in [
+        (item["segment_id"], item["reason"]) for item in listed["skipped"]
+    ]
+    assert heading_block not in {item["segment_id"] for item in listed["breaks"]}
+    assert follower not in {item["segment_id"] for item in listed["headings"]}
+
+
+def test_unmatched_headings_excludes_non_paragraph_rows(book):
+    title_id = book["segment_ids"][0]
+    assert _patch_block(book, title_id, {"scene_heading": True}).status_code == 200
+    listed = preview(book)
+    assert listed["unmatched_headings"] == []
+    assert listed["counts"]["unmatched_headings"] == 0
+
+
+def test_text_edit_and_clearing_optimized_text_preserve_scene_marks(book):
+    block_id = book["segment_ids"][4]
+    assert (
+        _patch_block(book, block_id, {"scene_break_after": True, "scene_heading": False}).status_code
+        == 200
+    )
+    opt = _patch_block(book, block_id, {"optimized_text": "He left the room."})
+    assert opt.status_code == 200, opt.get_json()
+    opt_id = opt.get_json()["id"]
+    # Editing display text runs speech_plan_json = {} internally and must restore scene marks.
+    edited = _patch_block(book, opt_id, {"text": "He walked out of the library."})
+    assert edited.status_code == 200, edited.get_json()
+    new_id = edited.get_json()["id"]
+    assert {
+        key: value
+        for key, value in (_block(book, new_id).speech_plan_json or {}).items()
+        if key in {"scene_break_after", "scene_heading"}
+    } == {"scene_break_after": True, "scene_heading": False}
+    # Clearing optimized_text also resets speech_plan_json and must preserve both marks.
+    cleared = _patch_block(book, new_id, {"optimized_text": ""})
+    assert cleared.status_code == 200, cleared.get_json()
+    final_id = cleared.get_json()["id"]
+    assert {
+        key: value
+        for key, value in (_block(book, final_id).speech_plan_json or {}).items()
+        if key in {"scene_break_after", "scene_heading"}
+    } == {"scene_break_after": True, "scene_heading": False}
+
+
+def test_scene_mark_changes_stale_current_selection_assemblies(book):
+    database = book["services"]["database"]
+    with database.immediate_session() as session:
+        existing = session.get(m.OutputAssembly, book["assembly_id"])
+        assert existing is not None and existing.artifact_id is not None
+        assembly = m.OutputAssembly(
+            id=m.new_id(),
+            session_id=book["session_id"],
+            generation_run_id=None,
+            status="completed",
+            artifact_id=existing.artifact_id,
+            settings_json={"takes": []},
+        )
+        session.add(assembly)
+        assembly_id, artifact_id = assembly.id, existing.artifact_id
+
+    # Batch apply invalidates current-selection assemblies and their artifacts.
+    assert apply(book, preview(book)["detection_hash"]).status_code == 200
+    with database.session() as session:
+        assert session.get(m.OutputAssembly, assembly_id).status == "stale"
+        assert session.get(m.Artifact, artifact_id).state == "stale"
+
+    # Reset and verify single-segment scene-mark clear also marks them stale.
+    with database.immediate_session() as session:
+        session.get(m.OutputAssembly, assembly_id).status = "completed"
+        session.get(m.Artifact, artifact_id).state = "current"
+    assert _patch_block(book, book["segment_ids"][4], {"scene_break_after": False}).status_code == 200
+    with database.session() as session:
+        assert session.get(m.OutputAssembly, assembly_id).status == "stale"
+        assert session.get(m.Artifact, artifact_id).state == "stale"
+
+
+def test_marking_and_clearing_preserve_blocks_and_takes_with_performance_mode_off(case):
+    plain = _book(case, segments=SCENE_BOOK)
+    services = plain["services"]
+    with services["database"].session() as session:
+        plan_blocks.block_by_id(session, plain["segment_ids"][8]).optimized_text = "Pause."
+    services["workspace_settings"].update(plain["session_id"], "output", 0, {"format": "wav"})
+    run_id = services["generation"].start(plain["session_id"])["id"]
+    _complete_with_takes(plain, run_id)
+    _assemble(plain, run_id)
+    before = _state(plain)
+
+    listed = preview(plain)
+    assert apply(plain, listed["detection_hash"]).status_code == 200
+    _assert_only_marks_changed(before, _state(plain), _ids(plain, [*HEADINGS, *BREAKS]))
+    assert _pauses(plain) == PLAYLIST_MARKED
+
+    cleared = _patch_block(plain, plain["segment_ids"][4], {"scene_break_after": False})
+    assert cleared.status_code == 200
+    _assert_only_marks_changed(before, _state(plain), _ids(plain, [*HEADINGS, *BREAKS]))
+    assert _pauses(plain)[4] == 700

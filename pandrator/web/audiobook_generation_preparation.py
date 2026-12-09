@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import select
 
 from pandrator.logic.audiobook_chunking import audiobook_chunk_budget
+from pandrator.logic.scene_breaks import SCENE_MARK_KEYS
 
 from . import models as m
 from .access.contracts import ProjectAction
@@ -69,7 +70,7 @@ def _preservation_reason(session, revision, source) -> str | None:
         or row.marked
         or row.optimization_reviewed
         or row.optimization_status != "not_requested"
-        or set(row.speech_plan_json or {}) - {"pause_kind"}
+        or set(row.speech_plan_json or {}) - {"pause_kind", *SCENE_MARK_KEYS}
         for row in rows
     ):
         return (

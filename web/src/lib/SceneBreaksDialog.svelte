@@ -186,6 +186,7 @@
       const loaded = await sceneBreakApi.preview(sessionId, request.signal);
       if (request.signal.aborted) return;
       preview = loaded;
+      ticked = new Set();
       // An opening whose mark was cleared on purpose is not written again unless ticked.
       unticked = clearedOpeningIds(loaded);
     } catch (caught) {
@@ -256,11 +257,13 @@
           class="mt-2 rounded-xl bg-[var(--surface-soft)] p-3 text-sm"
           data-testid="scene-break-nothing"
         >
-          {preview.counts.marks
-            ? 'Every scene break found is already marked. There is nothing left to mark.'
-            : openings.length
-              ? 'Openings were found, but none needs a break mark. There is nothing to mark.'
-              : 'No scene breaks were found. There is nothing to mark.'}{preview
+          {preview.counts.to_mark
+            ? 'All found scene breaks are unticked. Tick an opening to mark it.'
+            : preview.counts.marks
+              ? 'Every scene break found is already marked. There is nothing left to mark.'
+              : openings.length
+                ? 'Openings were found, but none needs a break mark. There is nothing to mark.'
+                : 'No scene breaks were found. There is nothing to mark.'}{preview
             .counts.proposals_acceptable
             ? ' Tick a proposed break below to mark it.'
             : ''}
@@ -293,7 +296,9 @@
                 {#if opening.hasMarks}<input
                     type="checkbox"
                     checked={!unticked.has(opening.segmentId)}
-                    disabled={Boolean(result)}
+                    disabled={applying ||
+                      Boolean(result) ||
+                      opening.unsetMarks === 0}
                     onchange={(event) =>
                       toggleOpening(
                         opening.segmentId,
@@ -454,7 +459,9 @@
                   <input
                     type="checkbox"
                     class="mt-1"
-                    disabled={!proposal.acceptable || Boolean(result)}
+                    disabled={!proposal.acceptable ||
+                      applying ||
+                      Boolean(result)}
                     checked={ticked.has(proposal.segmentId)}
                     onchange={(event) =>
                       toggleProposal(
@@ -464,9 +471,21 @@
                     aria-label={`Mark a scene break before segment ${proposal.ordinal + 1}`}
                   />
                   <span class="min-w-0 flex-1">
-                    <span class="muted block text-xs"
-                      >Proposed opening · segment {proposal.ordinal + 1}</span
-                    >
+                    <span class="flex flex-wrap items-baseline gap-2">
+                      <span class="muted text-xs"
+                        >Proposed opening · segment {proposal.ordinal + 1}</span
+                      >
+                      {#if proposal.breakBlock?.cleared}<span
+                          class="text-xs text-amber-800"
+                          data-testid="scene-break-proposal-cleared"
+                          >mark cleared earlier</span
+                        >{/if}
+                      {#if proposal.breakBlock?.manualPause}<span
+                          class="text-xs text-amber-800"
+                          data-testid="scene-break-proposal-manual-pause"
+                          >manual pause set, the mark has no effect</span
+                        >{/if}
+                    </span>
                     <span
                       class="block font-semibold break-words"
                       data-testid="scene-break-proposal-text"
@@ -523,15 +542,19 @@
         </ul>{/if}{/if}
     {#if failure?.kind === 'changed' || failure?.kind === 'proposals_changed'}
       <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
-      <button class="btn mt-2" disabled={loading} onclick={() => void load()}
-        >Preview again</button
+      <button
+        class="btn mt-2"
+        disabled={loading}
+        onclick={() => void load().then(resumeIfRunning)}>Preview again</button
       >
     {:else if failure?.kind === 'no_plan'}
       <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
     {:else if failure}
       <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
-      <button class="btn mt-2" disabled={loading} onclick={() => void load()}
-        >Preview again</button
+      <button
+        class="btn mt-2"
+        disabled={loading}
+        onclick={() => void load().then(resumeIfRunning)}>Preview again</button
       >
     {/if}
     <div class="mt-5 flex flex-wrap justify-end gap-2">

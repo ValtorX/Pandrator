@@ -577,10 +577,13 @@ def _carried_edits(
         if drop
     }
     marks = {key: False for key in SCENE_MARK_KEYS if old_plan.get(key) is False}
-    if not any(key in speech_plan for key in SCENE_MARK_KEYS):
-        marks.update(
-            {key: True for key in SCENE_MARK_KEYS if old_plan.get(key) is True and key not in dropped}
-        )
+    marks.update(
+        {
+            key: True
+            for key in SCENE_MARK_KEYS
+            if old_plan.get(key) is True and key not in dropped and key not in speech_plan
+        }
+    )
     carries_marks = any(speech_plan.get(key) is not value for key, value in marks.items())
     if carries_marks:
         speech_plan.update(marks)
@@ -677,7 +680,9 @@ def _kept_rows_and_lineage(
         (row["speech_plan_json"] or {}).get(SCENE_HEADING) is True for row in rows
     ]
     new_row_of: dict[int, int] = {}
+    parents_of_new: dict[int, list[int]] = {}
     for match in matches:
+        parents_of_new.setdefault(match.new, []).extend(match.parents)
         for parent in match.parents:
             new_row_of.setdefault(parent, match.new)
     # The block after a break is the next one the revision did not remove, as the rule read it.
@@ -689,10 +694,15 @@ def _kept_rows_and_lineage(
     def prepared_heading(index: int) -> bool:
         return index in new_row_of and prepared_headings[new_row_of[index]]
 
+    def newly_prepared_heading(new_index: int) -> bool:
+        return prepared_headings[new_index] and not any(
+            marked(parent, SCENE_HEADING) for parent in parents_of_new.get(new_index, ())
+        )
+
     def opened_beside(index: int) -> bool:
         new = new_row_of.get(index)
         return new is not None and (
-            prepared_headings[new] or (new > 0 and prepared_headings[new - 1])
+            newly_prepared_heading(new) or (new > 0 and newly_prepared_heading(new - 1))
         )
 
     breaks_before_gone_heading = {
