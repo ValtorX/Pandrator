@@ -131,6 +131,27 @@ with `scene_breaks_changed`; preview again. Clear a wrong mark with
 (true sets one by hand), alone or with the pause; with any other change it is
 refused.
 
+Where the source marks no scene change at all, `pandrator_propose_scene_breaks`
+(optionally `first_chapter` and `last_chapter`) queues a job that asks the app's
+configured LLM provider and default model which rows open a new scene. The rows'
+text (up to 1,200 characters a row) is sent to that third-party provider, which
+may cost; the job writes no mark and no pause. Chapter k starts at the k-th
+chapter title row, rows before the first belong to chapter 1, and a book without
+chapter titles is one chapter. A new request replaces the listed proposals (only
+the latest request is listed), so mark the ones you want before asking for
+another range. Follow its work reference with
+`pandrator_get_work`, then `pandrator_preview_scene_breaks`: `proposals` lists each
+proposed opening with the block before it, the model's reason and a `skipped`
+reason where it cannot be accepted, and `proposal_set` gives the job, its status
+and what to do next (ask again after an edit, a failure or a cancel). Call
+`pandrator_mark_scene_breaks` with `proposal_job_id` (the preview's
+`proposal_set.job_id`) and the `segment_id` of each acceptable proposal to accept
+in `accepted_proposals`; only those are marked, as `scene_break_after` on the
+block before the opening, and a proposal that is not named changes nothing. An id
+that is not a current, acceptable proposal of that finished request refuses the
+call with `scene_break_proposals_changed` and writes nothing. Without a provider
+and default model the request is refused with `llm_provider_required`.
+
 For dependent split/merge edits, use `pandrator_revise_speech_block_plan_batch`
 with references to preceding results. If an application response times out,
 inspect speech-plan status, then replay the exact original request with the

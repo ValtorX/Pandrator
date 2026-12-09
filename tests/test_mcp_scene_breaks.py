@@ -1,4 +1,4 @@
-"""Scene breaks through MCP: the preview and mark tools, and the segment tools' mark fields.
+"""Scene breaks through MCP: the preview, propose and mark tools, and the segment tools' mark fields.
 
 The tools are called against the test application's routes, so they give the same
 results as the routes; a mark set or cleared through the segment tools is written
@@ -8,6 +8,7 @@ in place, as the routes write it.
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import uuid
 from pathlib import Path
@@ -20,6 +21,7 @@ from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from pydantic import ValidationError
 
 from pandrator.web.scene_break_marks import CHANGED_MESSAGE
+from pandrator.web.scene_break_proposals import PROPOSALS_CHANGED_MESSAGE
 from pandrator_mcp.clients.application import _unmodelled_conflict
 from pandrator_mcp.errors import PandratorMcpError
 from pandrator_mcp.schemas.generation import (
@@ -27,9 +29,17 @@ from pandrator_mcp.schemas.generation import (
     UpdateGenerationSegmentInput,
     UpdateGenerationSegmentsInput,
 )
-from pandrator_mcp.schemas.scene_breaks import MarkSceneBreaksInput, PreviewSceneBreaksInput
+from pandrator_mcp.schemas.scene_breaks import (
+    MarkSceneBreaksInput,
+    PreviewSceneBreaksInput,
+    ProposeSceneBreaksInput,
+)
 from pandrator_mcp.tools.generation import update_generation_segment, update_generation_segments
-from pandrator_mcp.tools.scene_breaks import mark_scene_breaks, preview_scene_breaks
+from pandrator_mcp.tools.scene_breaks import (
+    mark_scene_breaks,
+    preview_scene_breaks,
+    propose_scene_breaks,
+)
 from tests.test_playlist_pause_projection import _pauses
 from tests.test_scene_break_marks import (
     BREAKS,
@@ -43,6 +53,9 @@ from tests.test_scene_break_marks import (
     preview,
 )
 from tests.test_scene_break_marks import book as book
+from tests.test_scene_break_proposals import CHOSEN, stubbed
+from tests.test_scene_break_proposals import _llm as _llm
+from tests.test_scene_break_proposals import run_job as run_job
 from tests.test_segment_pause_edit import FlaskApplication, _block, _state
 
 pytest_plugins = ("tests.test_performance_plans",)
@@ -63,7 +76,11 @@ class SceneApplication(FlaskApplication):
         error = (response.get_json() or {}).get("error") or {}
         if response.status_code == 409:
             raise _unmodelled_conflict(error, 409)
-        if response.status_code != 200:
+        if response.status_code == 422 and error.get("code") == "llm_provider_required":
+            raise PandratorMcpError(
+                "llm_provider_required", str(error.get("message")), details={"status": 422}
+            )
+        if response.status_code not in {200, 202}:
             raise PandratorMcpError("validation_error", str(error), details={"status": 422})
         return response.get_json()
 
@@ -72,10 +89,35 @@ class SceneApplication(FlaskApplication):
         return self._post("preview", {})
 
     def apply_scene_breaks(
-        self, session_id: str, *, detection_hash: str, idempotency_key: str
+        self,
+        session_id: str,
+        *,
+        detection_hash: str,
+        idempotency_key: str,
+        proposal_job_id: str | None = None,
+        accepted_proposals: Any = (),
     ) -> dict[str, Any]:
         assert session_id == self.book["session_id"]
-        return self._post("apply", {"detection_hash": detection_hash}, idempotency_key)
+        body: dict[str, Any] = {"detection_hash": detection_hash}
+        if accepted_proposals:
+            body.update(proposal_job_id=proposal_job_id, accepted_proposals=list(accepted_proposals))
+        return self._post("apply", body, idempotency_key)
+
+    def propose_scene_breaks(
+        self,
+        session_id: str,
+        *,
+        first_chapter: int | None = None,
+        last_chapter: int | None = None,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        assert session_id == self.book["session_id"]
+        body = {
+            key: value
+            for key, value in (("first_chapter", first_chapter), ("last_chapter", last_chapter))
+            if value is not None
+        }
+        return self._post("proposals", body, idempotency_key)
 
 
 def _runtime(application: Any) -> SimpleNamespace:
@@ -174,6 +216,173 @@ def test_tools_preview_and_mark_as_the_routes_do_and_the_segment_tools_clear(boo
     assert _state(book)["revisions"] == before["revisions"]
 
 
+def test_tools_propose_follow_the_job_and_mark_only_the_accepted_proposals(book):
+    runtime = _runtime(SceneApplication(book))
+    before = _state(book)
+    with stubbed(_llm(CHOSEN)):
+        queued = propose_scene_breaks(
+            runtime,
+            ProposeSceneBreaksInput(
+                session_id=book["session_id"], idempotency_key=f"scene-propose:{uuid.uuid4()}"
+            ),
+        )
+        job_id = queued.result["job_id"]
+        assert queued.result["status"] == "queued"
+        assert queued.work is not None and queued.work.id == job_id
+        assert queued.work.state == "queued"
+        assert [action.tool for action in queued.next_actions] == [
+            "pandrator_get_work",
+            "pandrator_preview_scene_breaks",
+        ]
+        assert queued.next_actions[0].arguments == {"work_id": job_id}
+        assert _state(book) == before
+        # While it runs, the preview points to the work; a second request is refused.
+        running = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+        assert running.result["proposal_set"]["status"] == "running"
+        assert running.next_actions[0].tool == "pandrator_get_work"
+        assert running.next_actions[0].arguments == {"work_id": job_id}
+        with pytest.raises(PandratorMcpError) as busy:
+            propose_scene_breaks(
+                runtime,
+                ProposeSceneBreaksInput(
+                    session_id=book["session_id"], idempotency_key=f"scene-propose:{uuid.uuid4()}"
+                ),
+            )
+        assert busy.value.code == "state_conflict"
+        assert busy.value.details["downstream_code"] == "scene_break_proposals_running"
+        assert job_id in str(busy.value)
+        assert [action.tool for action in busy.value.next_actions] == [
+            "pandrator_preview_scene_breaks"
+        ]
+        run_job(book)
+
+    previewed = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    route = preview(book)
+    assert previewed.result == {"schema_version": "1", **route}
+    assert previewed.result["proposal_set"]["status"] == "succeeded"
+    mark_action = previewed.next_actions[-1]
+    assert mark_action.tool == "pandrator_mark_scene_breaks"
+    assert mark_action.arguments["proposal_job_id"] == job_id
+    assert "accepted_proposals" in mark_action.reason
+    accepted = [
+        item["segment_id"] for item in previewed.result["proposals"] if item["ordinal"] == 3
+    ]
+    marked = mark_scene_breaks(
+        runtime,
+        MarkSceneBreaksInput(
+            session_id=book["session_id"],
+            detection_hash=route["detection_hash"],
+            idempotency_key=f"scene-mcp:{uuid.uuid4()}",
+            proposal_job_id=job_id,
+            accepted_proposals=accepted,
+        ),
+    )
+    assert marked.result["written_count"] == 5
+    assert [(item["source"], item["segment_id"]) for item in marked.result["marks"]][-1] == (
+        "proposal",
+        book["segment_ids"][2],
+    )
+    _assert_only_marks_changed(before, _state(book), _ids(book, HEADINGS + BREAKS + [2]))
+    # With the rule's marks all set and a proposal still acceptable, the preview still offers
+    # the mark call, naming the proposal job.
+    later = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    assert later.result["counts"]["to_mark"] == 0
+    assert later.result["counts"]["proposals_acceptable"] == 1
+    assert [action.tool for action in later.next_actions] == ["pandrator_mark_scene_breaks"]
+    assert later.next_actions[0].arguments["proposal_job_id"] == job_id
+    # An id that is not an acceptable proposal refuses the call and names the preview.
+    with pytest.raises(PandratorMcpError) as refused:
+        mark_scene_breaks(
+            runtime,
+            MarkSceneBreaksInput(
+                session_id=book["session_id"],
+                detection_hash=route["detection_hash"],
+                idempotency_key=f"scene-mcp:{uuid.uuid4()}",
+                proposal_job_id=job_id,
+                accepted_proposals=[book["segment_ids"][4]],
+            ),
+        )
+    assert refused.value.code == "state_conflict"
+    assert str(refused.value) == PROPOSALS_CHANGED_MESSAGE
+    assert refused.value.details["downstream_code"] == "scene_break_proposals_changed"
+    assert [action.tool for action in refused.value.next_actions] == [
+        "pandrator_preview_scene_breaks"
+    ]
+    # Accepted ids need the job that proposed them.
+    with pytest.raises(ValidationError, match="proposal_job_id"):
+        MarkSceneBreaksInput(
+            session_id=book["session_id"],
+            detection_hash="sb1:x",
+            idempotency_key="scene-mcp:12345678",
+            accepted_proposals=["a"],
+        )
+
+
+def test_proposing_without_a_provider_names_the_remedy(book):
+    from unittest.mock import patch
+
+    runtime = _runtime(SceneApplication(book))
+    with patch(
+        "pandrator.web.provider_settings.build_llm_settings",
+        side_effect=ValueError("Configure an enabled LLM provider."),
+    ), pytest.raises(PandratorMcpError) as refused:
+        propose_scene_breaks(
+            runtime,
+            ProposeSceneBreaksInput(
+                session_id=book["session_id"], idempotency_key=f"scene-propose:{uuid.uuid4()}"
+            ),
+        )
+    assert refused.value.code == "llm_provider_required"
+    # The provider module's own remedy reaches the caller.
+    assert "Configure an enabled LLM provider." in str(refused.value)
+
+
+def test_tools_send_the_range_and_the_accepted_proposals():
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    class Recording:
+        def propose_scene_breaks(self, session_id, **kwargs):
+            sent.append(("propose", kwargs))
+            return {"job_id": "job-1", "status": "queued"}
+
+        def apply_scene_breaks(self, session_id, **kwargs):
+            sent.append(("apply", kwargs))
+            return {"session_id": session_id, "marks": []}
+
+    runtime = _runtime(Recording())
+    propose_scene_breaks(
+        runtime,
+        ProposeSceneBreaksInput(
+            session_id="s", first_chapter=1, last_chapter=6, idempotency_key="propose:1234"
+        ),
+    )
+    mark_scene_breaks(
+        runtime,
+        MarkSceneBreaksInput(
+            session_id="s",
+            detection_hash="sb1:x",
+            idempotency_key="scene-mcp:12345678",
+            proposal_job_id="job-1",
+            accepted_proposals=["a", "b"],
+        ),
+    )
+    assert sent == [
+        ("propose", {"first_chapter": 1, "last_chapter": 6, "idempotency_key": "propose:1234"}),
+        (
+            "apply",
+            {
+                "detection_hash": "sb1:x",
+                "idempotency_key": "scene-mcp:12345678",
+                "proposal_job_id": "job-1",
+                "accepted_proposals": ["a", "b"],
+            },
+        ),
+    ]
+    for chapters in ({"first_chapter": 0}, {"last_chapter": -1}):
+        with pytest.raises(ValidationError):
+            ProposeSceneBreaksInput(session_id="s", idempotency_key="propose:1234", **chapters)
+
+
 def test_a_stale_mark_names_the_preview_as_its_remedy(book):
     runtime = _runtime(SceneApplication(book))
     with pytest.raises(PandratorMcpError) as refused:
@@ -266,15 +475,25 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
 
     tools = {tool.name: tool for tool in asyncio.run(listed()).tools}
     preview_tool = tools["pandrator_preview_scene_breaks"]
+    propose_tool = tools["pandrator_propose_scene_breaks"]
     mark_tool = tools["pandrator_mark_scene_breaks"]
     assert preview_tool.annotations.read_only_hint is True
     assert mark_tool.annotations.read_only_hint is False
+    assert propose_tool.annotations.read_only_hint is False
+    assert set(propose_tool.input_schema["required"]) == {"session_id", "idempotency_key"}
+    assert {"first_chapter", "last_chapter"} <= set(propose_tool.input_schema["properties"])
     assert set(mark_tool.input_schema["required"]) == {
         "session_id", "detection_hash", "idempotency_key"
     }
+    assert {"proposal_job_id", "accepted_proposals"} <= set(mark_tool.input_schema["properties"])
+    Draft202012Validator(propose_tool.input_schema).validate(
+        {"session_id": "s", "idempotency_key": "propose:1234", "first_chapter": None}
+    )
     single = tools["pandrator_update_generation_segment"].input_schema
     batch = tools["pandrator_update_generation_segments"].input_schema
-    for schema in (preview_tool.input_schema, mark_tool.input_schema, single, batch):
+    for schema in (
+        preview_tool.input_schema, propose_tool.input_schema, mark_tool.input_schema, single, batch
+    ):
         Draft202012Validator.check_schema(schema)
     assert {"scene_break_after", "scene_heading"} <= set(single["properties"])
     base = {
@@ -298,3 +517,71 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
     with pytest.raises(JsonSchemaValidationError):
         Draft202012Validator(batch).validate(batch_call({"scene_break_after": None}))
     assert "scene_break_after" in tools["pandrator_update_generation_segments"].description
+
+
+def test_the_real_client_sends_the_scene_break_bodies_and_passes_the_provider_refusal_through():
+    from pandrator_mcp.clients.application import ApplicationClient
+    from pandrator_mcp.credentials import CredentialResolver
+    from tests.test_mcp_application_client import FakeResponse, FakeSession, local_registry
+
+    remedy = "Bind a credential for the provider in this workspace under Providers."
+    session = FakeSession(
+        [
+            FakeResponse(202, {"job_id": "job-1", "status": "queued"}),
+            FakeResponse(202, {"job_id": "job-2", "status": "queued"}),
+            FakeResponse(200, {"written_count": 4}),
+            FakeResponse(200, {"written_count": 5}),
+            FakeResponse(422, {"error": {"code": "llm_provider_required", "message": remedy}}),
+        ]
+    )
+    client = ApplicationClient(
+        local_registry("http://127.0.0.1:8097").bind("local"),
+        CredentialResolver(()),
+        session=session,
+        local_bootstrap=lambda _target, _session: "csrf-value",
+    )
+    client.propose_scene_breaks("session-1", idempotency_key="scene-propose-0001")
+    client.propose_scene_breaks(
+        "session-1", first_chapter=1, last_chapter=6, idempotency_key="scene-propose-0002"
+    )
+    client.apply_scene_breaks(
+        "session-1", detection_hash="sb1:hash", idempotency_key="scene-apply-0001"
+    )
+    client.apply_scene_breaks(
+        "session-1",
+        detection_hash="sb1:hash",
+        proposal_job_id="job-1",
+        accepted_proposals=["row-a", "row-b"],
+        idempotency_key="scene-apply-0002",
+    )
+    sent = [
+        (call["method"], call["url"].rsplit("/api/v1", 1)[1], json.loads(call["data"]))
+        for call in session.calls
+    ]
+    proposals = "/sessions/session-1/scene-breaks/proposals"
+    apply_path = "/sessions/session-1/scene-breaks/apply"
+    assert sent == [
+        ("POST", proposals, {}),
+        ("POST", proposals, {"first_chapter": 1, "last_chapter": 6}),
+        ("POST", apply_path, {"detection_hash": "sb1:hash"}),
+        (
+            "POST",
+            apply_path,
+            {
+                "detection_hash": "sb1:hash",
+                "proposal_job_id": "job-1",
+                "accepted_proposals": ["row-a", "row-b"],
+            },
+        ),
+    ]
+    assert [call["headers"]["Idempotency-Key"] for call in session.calls] == [
+        "scene-propose-0001",
+        "scene-propose-0002",
+        "scene-apply-0001",
+        "scene-apply-0002",
+    ]
+    with pytest.raises(PandratorMcpError) as refused:
+        client.propose_scene_breaks("session-1", idempotency_key="scene-propose-0003")
+    assert refused.value.code == "llm_provider_required"
+    assert str(refused.value) == remedy
+    assert refused.value.details["status"] == 422

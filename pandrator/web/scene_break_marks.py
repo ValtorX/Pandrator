@@ -12,11 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from pandrator.logic.scene_breaks import (
@@ -28,15 +26,19 @@ from pandrator.logic.scene_breaks import (
     detect_scene_breaks,
 )
 
-from . import models as m
+from .scene_break_proposals import (
+    Proposal,
+    ProposalState,
+    accepted_proposals,
+    proposal_state,
+)
+from .scene_break_rows import NO_PLAN_MESSAGE as NO_PLAN_MESSAGE
+from .scene_break_rows import MarkedRow, active_revision_id, read_rows
+from .scene_break_rows import NoSpeechPlan as NoSpeechPlan
 
 # The longest row text a preview shows.
 PREVIEW_TEXT_CHARS = 160
 
-NO_PLAN_MESSAGE = (
-    "This project has no speech plan to mark scene breaks in. Prepare the narration "
-    "(Segment narration) first, then preview the scene breaks again."
-)
 CHANGED_MESSAGE = (
     "The speech plan or the scene breaks it shows changed since the preview. Preview the "
     "scene breaks again and apply the detection_hash it returns."
@@ -78,64 +80,10 @@ def refuse_marks_with_content(change_sets: Iterable[Mapping[str, Any]]) -> None:
         )
 
 
-class NoSpeechPlan(KeyError):
-    """The session has no generation plan with an active revision."""
-
-
 class SceneBreaksChanged(Exception):
     """The preview a caller applies no longer matches the active revision."""
 
     code = "scene_breaks_changed"
-
-
-@dataclass(frozen=True, slots=True)
-class _Row:
-    """A row as the rule reads it, with its edit counter and the marks it carries."""
-
-    row: SceneRow
-    revision: int
-    marks: frozenset[str]
-
-
-def _active_revision_id(session: Session, session_id: str) -> str:
-    if session.get(m.SessionRecord, session_id) is None:
-        raise KeyError(session_id)
-    revision_id = session.scalar(
-        select(m.GenerationPlan.active_revision_id).where(
-            m.GenerationPlan.session_id == session_id
-        )
-    )
-    if not revision_id:
-        raise NoSpeechPlan(NO_PLAN_MESSAGE)
-    return revision_id
-
-
-def _rows(session: Session, revision_id: str) -> list[_Row]:
-    """The revision's non-removed rows in order, with their edit counters and marks."""
-
-    segment = m.GenerationSegment
-    plan = segment.speech_plan_json
-    result = []
-    for block_id, ordinal, node_kind, text, revision, break_after, heading in session.execute(
-        select(
-            segment.id,
-            segment.ordinal,
-            segment.node_kind,
-            segment.text,
-            segment.revision,
-            func.json_type(plan, f"$.{SCENE_BREAK_AFTER}"),
-            func.json_type(plan, f"$.{SCENE_HEADING}"),
-        )
-        .where(segment.plan_revision_id == revision_id, segment.removed.is_(False))
-        .order_by(segment.ordinal)
-    ):
-        # A mark is a JSON true, as the pause rules read it.
-        marks = frozenset(
-            key for key, value in ((SCENE_BREAK_AFTER, break_after), (SCENE_HEADING, heading))
-            if value == "true"
-        )
-        result.append(_Row(SceneRow(block_id, ordinal, node_kind, text or ""), revision, marks))
-    return result
 
 
 def detection_hash(revision_id: str, detection: SceneBreakDetection) -> str:
@@ -154,19 +102,40 @@ def _excerpt(text: str) -> str:
 
 def _detect(
     session: Session, session_id: str
-) -> tuple[str, dict[str, _Row], SceneBreakDetection]:
-    revision_id = _active_revision_id(session, session_id)
-    rows = _rows(session, revision_id)
+) -> tuple[str, list[MarkedRow], SceneBreakDetection]:
+    revision_id = active_revision_id(session, session_id)
+    rows = read_rows(session, revision_id)
     detection = detect_scene_breaks(item.row for item in rows)
-    return revision_id, {item.row.id: item for item in rows}, detection
+    return revision_id, rows, detection
+
+
+def _row_view(row: SceneRow) -> dict[str, Any]:
+    return {"segment_id": row.id, "ordinal": row.ordinal, "text": _excerpt(row.text)}
+
+
+def _proposal_view(proposal: Proposal) -> dict[str, Any]:
+    block = proposal.break_block
+    return {
+        **_row_view(proposal.opening),
+        "reason": proposal.reason,
+        "break_block": (
+            None
+            if block is None
+            else {**_row_view(block.row), "already_marked": SCENE_BREAK_AFTER in block.marks}
+        ),
+        "skipped": proposal.skipped,
+        "acceptable": proposal.acceptable,
+    }
 
 
 def _preview(
-    session_id: str, revision_id: str, rows: dict[str, _Row], detection: SceneBreakDetection
+    session_id: str,
+    revision_id: str,
+    rows: Mapping[str, MarkedRow],
+    detection: SceneBreakDetection,
+    state: ProposalState,
 ) -> dict[str, Any]:
-    def row_view(row: SceneRow) -> dict[str, Any]:
-        return {"segment_id": row.id, "ordinal": row.ordinal, "text": _excerpt(row.text)}
-
+    row_view = _row_view
     headings = [
         {**row_view(row), "already_marked": SCENE_HEADING in rows[row.id].marks}
         for row in detection.headings
@@ -186,6 +155,7 @@ def _preview(
         for item in detection.skipped
     ]
     marked = sum(item["already_marked"] for item in [*headings, *breaks])
+    proposals = [_proposal_view(proposal) for proposal in state.proposals]
     return {
         "session_id": session_id,
         "plan_revision_id": revision_id,
@@ -198,39 +168,77 @@ def _preview(
             "marks": len(headings) + len(breaks),
             "already_marked": marked,
             "to_mark": len(headings) + len(breaks) - marked,
+            "proposals": len(proposals),
+            "proposals_acceptable": sum(item["acceptable"] for item in proposals),
         },
         "headings": headings,
         "breaks": breaks,
         "separators": [row_view(row) for row in detection.separators],
         "skipped": skipped,
+        "proposals": proposals,
+        "proposal_set": state.proposal_set,
     }
 
 
 def preview_scene_breaks(session: Session, session_id: str) -> dict[str, Any]:
-    """The scene headings, break blocks, separator rows and skipped openings; writes nothing."""
+    """The rule's headings, break blocks, separator rows and skipped openings, and the latest
+    proposal request's proposals; writes nothing."""
 
     revision_id, rows, detection = _detect(session, session_id)
-    return _preview(session_id, revision_id, rows, detection)
+    state = proposal_state(session, session_id, revision_id, rows, detection)
+    return _preview(
+        session_id, revision_id, {item.row.id: item for item in rows}, detection, state
+    )
 
 
 def apply_scene_breaks(
-    generation: Any, session: Session, session_id: str, expected_hash: str
+    generation: Any,
+    session: Session,
+    session_id: str,
+    expected_hash: str,
+    *,
+    proposal_job_id: str | None = None,
+    accepted_proposal_ids: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Write the previewed marks in place, refusing when the preview is out of date.
+    """Write the previewed marks, and the proposals the caller accepted, in place.
 
-    Only marks a block does not carry yet are written, all in one batch through
-    the segment edit's in-place path; a mark already set is reported as such.
+    The rule's marks are fenced by the preview's hash; each accepted proposal must be an
+    acceptable proposal of the named finished request on the active revision, or the whole
+    apply is refused and nothing is written. Only marks a block does not carry yet are
+    written, all in one batch through the segment edit's in-place path; a mark already set
+    is reported as such.
     """
 
-    revision_id, rows, detection = _detect(session, session_id)
+    revision_id, ordered, detection = _detect(session, session_id)
+    rows = {item.row.id: item for item in ordered}
     current = detection_hash(revision_id, detection)
     if current != expected_hash:
         raise SceneBreaksChanged(CHANGED_MESSAGE)
+    accepted = (
+        accepted_proposals(
+            session,
+            session_id,
+            revision_id,
+            ordered,
+            detection,
+            proposal_job_id or "",
+            accepted_proposal_ids,
+        )
+        if accepted_proposal_ids
+        else []
+    )
+    # (block id, mark key, source), the rule's marks in row order, then the proposals'.
+    marks: list[tuple[str, str, str]] = [
+        (block_id, key, "rule") for block_id, key in detection.marks()
+    ]
+    for proposal in accepted:
+        assert proposal.break_block is not None  # an acceptable proposal has a break block
+        marks.append((proposal.break_block.row.id, SCENE_BREAK_AFTER, "proposal"))
     wanted: dict[str, dict[str, bool]] = {}
-    already: list[tuple[str, str]] = []
-    for block_id, key in detection.marks():
+    already: set[tuple[str, str]] = set()
+    for block_id, key, _source in marks:
         if key in rows[block_id].marks:
-            already.append((block_id, key))
+            already.add((block_id, key))
         else:
             wanted.setdefault(block_id, {})[key] = True
     if wanted:
@@ -256,7 +264,8 @@ def apply_scene_breaks(
                 "ordinal": rows[block_id].row.ordinal,
                 "mark": key,
                 "status": "written" if (block_id, key) in written else "already_set",
+                "source": source,
             }
-            for block_id, key in detection.marks()
+            for block_id, key, source in marks
         ],
     }

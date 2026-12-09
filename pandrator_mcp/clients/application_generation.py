@@ -429,16 +429,48 @@ class ApplicationGenerationMethods(ApplicationRequests):
         )
 
     def apply_scene_breaks(
-        self, session_id: str, *, detection_hash: str, idempotency_key: str
+        self,
+        session_id: str,
+        *,
+        detection_hash: str,
+        idempotency_key: str,
+        proposal_job_id: str | None = None,
+        accepted_proposals: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        """Mark the previewed scene breaks in place, fenced by the preview's hash."""
+        """Mark the previewed scene breaks, and the accepted proposals, in place."""
+        body: dict[str, Any] = {"detection_hash": detection_hash}
+        if accepted_proposals:
+            body["proposal_job_id"] = proposal_job_id
+            body["accepted_proposals"] = list(accepted_proposals)
         return self._request_json(
             f"/api/v1/sessions/{quote(session_id, safe='')}/scene-breaks/apply",
             method="POST",
-            body={"detection_hash": detection_hash},
+            body=body,
             idempotency_key=idempotency_key,
             maximum_body_bytes=1024 * 1024,
             request_timeout_seconds=max(self.timeout_seconds, 120.0),
+        )
+
+    def propose_scene_breaks(
+        self,
+        session_id: str,
+        *,
+        first_chapter: int | None = None,
+        last_chapter: int | None = None,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Queue the job that asks the configured LLM for unmarked scene breaks."""
+        body = {
+            key: value
+            for key, value in (("first_chapter", first_chapter), ("last_chapter", last_chapter))
+            if value is not None
+        }
+        return self._request_json(
+            f"/api/v1/sessions/{quote(session_id, safe='')}/scene-breaks/proposals",
+            method="POST",
+            body=body,
+            idempotency_key=idempotency_key,
+            request_timeout_seconds=max(self.timeout_seconds, 60.0),
         )
 
     def select_generation_take(

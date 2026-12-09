@@ -409,6 +409,7 @@ TEST_LANES: dict[str, tuple[str, ...]] = {
         "tests/test_playlist_pause_projection.py",
         "tests/test_segment_pause_edit.py",
         "tests/test_scene_break_marks.py",
+        "tests/test_scene_break_proposals.py",
         "tests/test_mcp_scene_breaks.py",
         "tests/test_generation_identity_settings_copy.py",
         "tests/test_speaker_plan_workflow_guard.py",

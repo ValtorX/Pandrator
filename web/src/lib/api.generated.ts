@@ -3402,6 +3402,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/scene-breaks/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask the configured LLM to propose scene openings the rule does not find
+         * @description Queues a background job that reads the active speech plan's rows (optionally a chapter range) and asks the app's configured LLM provider and default model which rows open a new scene. It writes no mark and no pause; follow the job, then preview to list the proposals and apply the ones accepted. The rows' text (up to 1,200 characters a row) is sent to the configured third-party provider, which is used and may cost. Chapter k starts at the k-th chapter title row; rows before the first belong to chapter 1, and a book without chapter titles is one chapter. A new request replaces the listed proposals: only the latest request is listed.
+         */
+        post: operations["proposeSceneBreaks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/settings/resolve": {
         parameters: {
             query?: never;
@@ -9469,10 +9489,21 @@ export interface components {
         /** SceneBreakApplyRequest */
         SceneBreakApplyRequest: {
             /**
+             * Accepted Proposals
+             * @description The segment_id of each proposed opening to accept. Only the accepted ones are marked (scene_break_after on the block before the opening); the rest change nothing. An id that is not a current, acceptable proposal of that finished request refuses the whole apply (409 scene_break_proposals_changed).
+             */
+            accepted_proposals?: string[];
+            /**
              * Detection Hash
              * @description The detection_hash of the preview being applied.
              */
             detection_hash: string;
+            /**
+             * Proposal Job Id
+             * @description The proposal_set.job_id of the preview whose proposals are accepted; needed with accepted_proposals.
+             * @default null
+             */
+            proposal_job_id?: string | null;
         };
         /** SceneBreakApplyResult */
         SceneBreakApplyResult: {
@@ -9544,6 +9575,16 @@ export interface components {
              */
             marks: number;
             /**
+             * Proposals
+             * @description Proposed openings listed from the latest proposal request; not marks.
+             */
+            proposals: number;
+            /**
+             * Proposals Acceptable
+             * @description Listed proposals that can be accepted; the others carry a skipped reason.
+             */
+            proposals_acceptable: number;
+            /**
              * Separators
              * @description Separator rows found. They carry no mark themselves, so they are not marks.
              */
@@ -9594,6 +9635,12 @@ export interface components {
             /** Segment Id */
             segment_id: string;
             /**
+             * Source
+             * @description rule (found by the rule) or proposal (accepted).
+             * @enum {string}
+             */
+            source: "rule" | "proposal";
+            /**
              * Status
              * @enum {string}
              */
@@ -9613,12 +9660,130 @@ export interface components {
             headings: components["schemas"]["SceneBreakHeading"][];
             /** Plan Revision Id */
             plan_revision_id: string;
+            proposal_set: components["schemas"]["SceneBreakProposalSet"];
+            /**
+             * Proposals
+             * @description The latest proposal request's proposals; empty unless it succeeded on this revision.
+             */
+            proposals: components["schemas"]["SceneBreakProposal"][];
             /** Separators */
             separators: components["schemas"]["SceneBreakRow"][];
             /** Session Id */
             session_id: string;
             /** Skipped */
             skipped: components["schemas"]["SceneBreakSkipped"][];
+        };
+        /**
+         * SceneBreakProposal
+         * @description A row the model proposes as a scene opening; segment_id and text are the opening's.
+         */
+        SceneBreakProposal: {
+            /**
+             * Acceptable
+             * @description Whether the proposal can be accepted.
+             */
+            acceptable: boolean;
+            /** @description The nearest earlier row that is not a separator row; null when there is none. */
+            break_block: components["schemas"]["SceneBreakProposalBlock"] | null;
+            /**
+             * Ordinal
+             * @description The block's zero-based position in the plan.
+             */
+            ordinal: number;
+            /**
+             * Reason
+             * @description The model's reason, in its own words.
+             */
+            reason: string;
+            /** Segment Id */
+            segment_id: string;
+            /**
+             * Skipped
+             * @description Why the proposal cannot be accepted; null when it can.
+             */
+            skipped: ("break_already_marked" | "after_chapter_title" | "first_block") | null;
+            /**
+             * Text
+             * @description An excerpt of the block's text, at most 160 characters.
+             */
+            text: string;
+        };
+        /**
+         * SceneBreakProposalBlock
+         * @description The block before a proposed opening, which would get the scene break.
+         */
+        SceneBreakProposalBlock: {
+            /** Already Marked */
+            already_marked: boolean;
+            /**
+             * Ordinal
+             * @description The block's zero-based position in the plan.
+             */
+            ordinal: number;
+            /** Segment Id */
+            segment_id: string;
+            /**
+             * Text
+             * @description An excerpt of the block's text, at most 160 characters.
+             */
+            text: string;
+        };
+        /**
+         * SceneBreakProposalSet
+         * @description The session's latest proposal request.
+         */
+        SceneBreakProposalSet: {
+            /** Chapter Count */
+            chapter_count: number | null;
+            /** First Chapter */
+            first_chapter: number | null;
+            /** Job Id */
+            job_id: string | null;
+            /** Last Chapter */
+            last_chapter: number | null;
+            /**
+             * Message
+             * @description What the status means and what to do next.
+             */
+            message: string;
+            /** Model */
+            model: string | null;
+            /** Plan Revision Id */
+            plan_revision_id: string | null;
+            /**
+             * Status
+             * @description none (never asked), running (queued or running), succeeded, failed, canceled, or stale (made on an earlier speech plan revision, so no proposals are listed).
+             * @enum {string}
+             */
+            status: "none" | "running" | "succeeded" | "failed" | "canceled" | "stale";
+        };
+        /** SceneBreakProposalsQueued */
+        SceneBreakProposalsQueued: {
+            /**
+             * Job Id
+             * @description The job making the proposals; follow it, then preview.
+             */
+            job_id: string;
+            /**
+             * Status
+             * @description The job's status when queued.
+             */
+            status: string;
+        };
+        /** SceneBreakProposalsRequest */
+        SceneBreakProposalsRequest: {
+            /**
+             * First Chapter
+             * @description The first chapter to read (1-based); the whole book when left out.
+             * @default null
+             */
+            first_chapter?: number | null;
+            /**
+             * Last Chapter
+             * @description The last chapter to read (1-based, not before first_chapter).
+             * @default null
+             */
+            last_chapter?: number | null;
         };
         /**
          * SceneBreakRow
@@ -22389,7 +22554,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), a block's revision conflicts, or the Idempotency-Key was already used for another request */
+            /** @description The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), an accepted proposal is not a current, acceptable proposal of the named finished request (code scene_break_proposals_changed), a block's revision conflicts, or the Idempotency-Key was already used for another request */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -22427,6 +22592,62 @@ export interface operations {
             };
             /** @description Project not found, or it has no speech plan yet */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    proposeSceneBreaks: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SceneBreakProposalsRequest"];
+            };
+        };
+        responses: {
+            /** @description The proposal job is queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneBreakProposalsQueued"];
+                };
+            };
+            /** @description The Idempotency-Key header is missing or malformed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project not found, or it has no speech plan yet */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A proposal request for the project is already queued or running (code scene_break_proposals_running), or the Idempotency-Key was already used for another request */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The chapter range is outside the book, or no enabled LLM provider with a default model is configured (code llm_provider_required) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -74,7 +74,9 @@ function previewFor(
       skipped: 1,
       marks: 3,
       already_marked: 0,
-      to_mark: 3
+      to_mark: 3,
+      proposals: 0,
+      proposals_acceptable: 0
     },
     headings: [
       { ...at(0), already_marked: false },
@@ -90,7 +92,66 @@ function previewFor(
       }
     ],
     separators: [],
-    skipped: [{ ...at(0), opening_kind: 'heading', reason: 'first_block' }]
+    skipped: [{ ...at(0), opening_kind: 'heading', reason: 'first_block' }],
+    proposals: [],
+    proposal_set: noProposals
+  };
+}
+
+const noProposals = {
+  job_id: null,
+  status: 'none',
+  message: 'No scene-break proposals have been asked for yet.',
+  model: null,
+  plan_revision_id: null,
+  first_chapter: null,
+  last_chapter: null,
+  chapter_count: null
+};
+
+/** The preview after a proposal request succeeded: one acceptable proposal, one not. */
+function proposedFor(
+  sessionId: string,
+  planRevisionId: string,
+  blocks: Block[],
+  detectionHash: string,
+  jobId = 'job-propose-1'
+) {
+  const preview = previewFor(sessionId, planRevisionId, blocks, detectionHash);
+  const at = (index: number) => ({
+    segment_id: blocks[index].id,
+    ordinal: blocks[index].ordinal,
+    text: blocks[index].text
+  });
+  return {
+    ...preview,
+    counts: { ...preview.counts, proposals: 2, proposals_acceptable: 1 },
+    proposals: [
+      {
+        ...at(1),
+        reason: 'The scene moves to the library.',
+        break_block: { ...at(0), already_marked: false },
+        skipped: 'break_already_marked',
+        acceptable: false
+      },
+      {
+        ...at(3),
+        reason: 'A new evening begins.',
+        break_block: { ...at(2), already_marked: false },
+        skipped: null,
+        acceptable: true
+      }
+    ],
+    proposal_set: {
+      job_id: jobId,
+      status: 'succeeded',
+      message: '2 proposed openings, 1 acceptable.',
+      model: 'local/test',
+      plan_revision_id: planRevisionId,
+      first_chapter: 1,
+      last_chapter: 1,
+      chapter_count: 1
+    }
   };
 }
 
@@ -345,12 +406,16 @@ test('openings that need no mark, or none found, say so', async ({ page }) => {
       skipped: 0,
       marks: 0,
       already_marked: 0,
-      to_mark: 0
+      to_mark: 0,
+      proposals: 0,
+      proposals_acceptable: 0
     },
     headings: [],
     breaks: [],
     separators: [],
-    skipped: []
+    skipped: [],
+    proposals: [],
+    proposal_set: noProposals
   };
   const separator = {
     segment_id: blocks[0].id,
@@ -533,4 +598,388 @@ test('a row sets and clears one mark with its revision and shows a badge', async
       scene_break_after: false
     });
   }
+});
+
+async function routeJob(page: Page, jobId: string, statuses: string[]) {
+  let polls = 0;
+  await page.route(`**/api/v1/jobs/${jobId}`, (route) => {
+    const status = statuses[Math.min(polls, statuses.length - 1)];
+    polls += 1;
+    return route.fulfill({
+      json: {
+        id: jobId,
+        kind: 'scene_breaks.propose',
+        status,
+        progress: status === 'succeeded' ? 1 : 0.4,
+        progress_detail:
+          status === 'succeeded'
+            ? 'Found 2 proposed scene openings; nothing was marked'
+            : 'Read 0 of 1 batches of rows'
+      }
+    });
+  });
+}
+
+test('Suggest breaks waits for the job, lists proposals unticked and marks only the ticked ones', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  const proposed: { body: unknown; key: string | undefined }[] = [];
+  const applied: { body: unknown }[] = [];
+  let asked = false;
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) =>
+    route.fulfill({
+      json: asked
+        ? proposedFor(id, planRevisionId, blocks, 'sb1:first')
+        : previewFor(id, planRevisionId, blocks, 'sb1:first')
+    })
+  );
+  await page.route(
+    `**/api/v1/sessions/${id}/scene-breaks/proposals`,
+    async (route) => {
+      proposed.push({
+        body: route.request().postDataJSON(),
+        key: route.request().headers()['idempotency-key']
+      });
+      asked = true;
+      await route.fulfill({
+        status: 202,
+        json: { job_id: 'job-propose-1', status: 'queued' }
+      });
+    }
+  );
+  await routeJob(page, 'job-propose-1', ['queued', 'running', 'succeeded']);
+  await page.route(
+    `**/api/v1/sessions/${id}/scene-breaks/apply`,
+    async (route) => {
+      applied.push({ body: route.request().postDataJSON() });
+      await route.fulfill({
+        json: {
+          session_id: id,
+          plan_revision_id: planRevisionId,
+          detection_hash: 'sb1:first',
+          written_count: 4,
+          already_set_count: 0,
+          marks: []
+        }
+      });
+    }
+  );
+  const drawer = await openDrawer(page, id);
+  const dialog = await openDialog(page, drawer);
+  await expect(dialog.getByTestId('scene-break-suggest')).toContainText(
+    'may cost'
+  );
+  await expect(dialog.getByTestId('scene-break-proposal')).toHaveCount(0);
+  await dialog.getByTestId('scene-break-first-chapter').fill('1');
+  await dialog.getByTestId('scene-break-last-chapter').fill('6');
+  await dialog.getByRole('button', { name: 'Suggest breaks' }).click();
+  await expect(dialog.getByTestId('scene-break-suggest-status')).toContainText(
+    'Read 0 of 1 batches of rows'
+  );
+  const proposals = dialog.getByTestId('scene-break-proposal');
+  await expect(proposals).toHaveCount(2, { timeout: 15_000 });
+  expect(proposed).toHaveLength(1);
+  expect(proposed[0].body).toEqual({ first_chapter: 1, last_chapter: 6 });
+  expect(proposed[0].key).toBeTruthy();
+  await expect(dialog.getByTestId('scene-break-proposal-status')).toContainText(
+    '2 proposed openings, 1 acceptable. Model: local/test.'
+  );
+  await expect(proposals.nth(0)).toContainText('He left the library.');
+  await expect(proposals.nth(0)).toContainText(
+    'The scene moves to the library.'
+  );
+  await expect(proposals.nth(0)).toContainText('Cannot be accepted');
+  await expect(proposals.nth(0).getByRole('checkbox')).toBeDisabled();
+  await expect(proposals.nth(1)).toContainText('She ate in silence.');
+  await expect(proposals.nth(1)).toContainText('A new evening begins.');
+  await expect(
+    proposals.nth(1).getByTestId('scene-break-proposal-block-text')
+  ).toHaveText('Monday morning — The harbour.');
+  // Unticked by default: the button counts the rule's marks only.
+  const box = proposals.nth(1).getByRole('checkbox');
+  await expect(box).not.toBeChecked();
+  await expect(
+    dialog.getByRole('button', { name: 'Mark 3 scene marks' })
+  ).toBeEnabled();
+  await box.check();
+  const apply = dialog.getByRole('button', { name: 'Mark 4 scene marks' });
+  await apply.click();
+  await expect(dialog.getByTestId('scene-break-result')).toContainText(
+    'Marked 4 scene marks'
+  );
+  expect(applied).toEqual([
+    {
+      body: {
+        detection_hash: 'sb1:first',
+        proposal_job_id: 'job-propose-1',
+        accepted_proposals: [blocks[3].id]
+      }
+    }
+  ]);
+});
+
+test('an untouched proposal list applies the rule marks alone, and a book with only proposals can mark one', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  const applied: unknown[] = [];
+  const base = proposedFor(id, planRevisionId, blocks, 'sb1:done');
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) =>
+    route.fulfill({ json: base })
+  );
+  await page.route(
+    `**/api/v1/sessions/${id}/scene-breaks/apply`,
+    async (route) => {
+      applied.push(route.request().postDataJSON());
+      await route.fulfill({
+        json: {
+          session_id: id,
+          plan_revision_id: planRevisionId,
+          detection_hash: 'sb1:done',
+          written_count: 3,
+          already_set_count: 0,
+          marks: []
+        }
+      });
+    }
+  );
+  const drawer = await openDrawer(page, id);
+  const dialog = await openDialog(page, drawer);
+  await dialog.getByRole('button', { name: 'Mark 3 scene marks' }).click();
+  await expect(dialog.getByTestId('scene-break-result')).toBeVisible();
+  // No proposal was ticked, so none is named: the request is the rule's alone.
+  expect(applied).toEqual([{ detection_hash: 'sb1:done' }]);
+  await dialog.getByRole('button', { name: 'Close' }).click();
+
+  // Every rule mark already set: only a ticked proposal can be marked.
+  await page.unroute(`**/api/v1/sessions/${id}/scene-breaks/preview`);
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) =>
+    route.fulfill({
+      json: {
+        ...base,
+        counts: { ...base.counts, already_marked: 3, to_mark: 0 }
+      }
+    })
+  );
+  const again = await openDialog(page, drawer);
+  await expect(again.getByTestId('scene-break-nothing')).toContainText(
+    'Tick a proposed break below to mark it.'
+  );
+  await expect(
+    again.getByRole('button', { name: 'Mark 0 scene marks' })
+  ).toBeDisabled();
+  await again
+    .getByTestId('scene-break-proposal')
+    .nth(1)
+    .getByRole('checkbox')
+    .check();
+  await expect(again.getByTestId('scene-break-nothing')).toHaveCount(0);
+  await again.getByRole('button', { name: 'Mark 1 scene mark' }).click();
+  await expect(again.getByTestId('scene-break-result')).toBeVisible();
+  expect(applied[1]).toEqual({
+    detection_hash: 'sb1:done',
+    proposal_job_id: 'job-propose-1',
+    accepted_proposals: [blocks[3].id]
+  });
+});
+
+test('asking without a provider, while one runs, or with a stale list names the remedy', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  let previews = 0;
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) => {
+    previews += 1;
+    return route.fulfill({
+      json: proposedFor(id, planRevisionId, blocks, `sb1:preview-${previews}`)
+    });
+  });
+  let refusal: { status: number; code: string; message: string } = {
+    status: 422,
+    code: 'llm_provider_required',
+    message:
+      'No enabled LLM provider with a default model is configured. Configure an enabled LLM provider and default model under Providers, then ask for scene-break proposals again.'
+  };
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/proposals`, (route) =>
+    route.fulfill({
+      status: refusal.status,
+      json: { error: { code: refusal.code, message: refusal.message } }
+    })
+  );
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/apply`, (route) =>
+    route.fulfill({
+      status: 409,
+      json: {
+        error: {
+          code: 'scene_break_proposals_changed',
+          message:
+            'An accepted proposal is not a current, acceptable proposal. Preview the scene breaks again.'
+        }
+      }
+    })
+  );
+  const drawer = await openDrawer(page, id);
+  const dialog = await openDialog(page, drawer);
+  const suggest = dialog.getByRole('button', { name: 'Suggest breaks' });
+  await suggest.click();
+  const failure = dialog.getByTestId('scene-break-suggest-failure');
+  await expect(failure).toContainText('default model under Providers');
+  await expect(failure).toHaveAttribute(
+    'data-failure-kind',
+    'provider_required'
+  );
+  await expect(suggest).toBeEnabled();
+
+  refusal = {
+    status: 409,
+    code: 'scene_break_proposals_running',
+    message:
+      'A scene-break proposal request is already running (job job-9). Wait for it to finish (or cancel it), then preview.'
+  };
+  await suggest.click();
+  await expect(failure).toContainText('already running (job job-9)');
+  await expect(failure).toHaveAttribute('data-failure-kind', 'running');
+  const before = previews;
+  await dialog.getByRole('button', { name: 'Preview again' }).click();
+  await expect(failure).toHaveCount(0);
+  expect(previews).toBe(before + 1);
+
+  // An accepted proposal that is no longer current refuses the apply.
+  await dialog
+    .getByTestId('scene-break-proposal')
+    .nth(1)
+    .getByRole('checkbox')
+    .check();
+  await dialog.getByRole('button', { name: 'Mark 4 scene marks' }).click();
+  await expect(dialog.getByRole('alert')).toContainText(
+    'Preview the scene breaks again.'
+  );
+  await expect(
+    dialog.getByRole('button', { name: 'Mark 4 scene marks' })
+  ).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Preview again' }).click();
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+
+  // A range the book cannot have is caught before anything is asked.
+  await dialog.getByTestId('scene-break-first-chapter').fill('4');
+  await dialog.getByTestId('scene-break-last-chapter').fill('2');
+  await suggest.click();
+  await expect(failure).toContainText('must not come after');
+});
+
+test('a failed, cancelled or stale request says so and lists no proposals', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  const states = [
+    {
+      status: 'failed',
+      message:
+        'The last proposal request failed: The model replied unusably twice. Ask again, or pick another default model under Providers.'
+    },
+    {
+      status: 'canceled',
+      message:
+        'The last proposal request was cancelled, so there are no proposals. Ask again.'
+    },
+    {
+      status: 'stale',
+      message:
+        'The last proposal request was made on an earlier speech plan revision, so its proposals no longer apply. Ask again.'
+    }
+  ];
+  let index = 0;
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) => {
+    const state = states[index];
+    return route.fulfill({
+      json: {
+        ...previewFor(id, planRevisionId, blocks, 'sb1:first'),
+        proposal_set: { ...noProposals, job_id: 'job-propose-1', ...state }
+      }
+    });
+  });
+  const drawer = await openDrawer(page, id);
+  for (index = 0; index < states.length; index += 1) {
+    const dialog = await openDialog(page, drawer);
+    const status = dialog.getByTestId('scene-break-proposal-status');
+    await expect(status).toContainText(states[index].message);
+    await expect(status).toHaveAttribute(
+      'data-proposal-status',
+      states[index].status
+    );
+    await expect(dialog.getByTestId('scene-break-proposal')).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+  }
+});
+
+test('reopening the dialog while a request runs follows it again, and Cancel stops it', async ({
+  page
+}) => {
+  const { id, blocks, planRevisionId } = await createPlan(page);
+  let cancelRequests = 0;
+  let polls = 0;
+  const jobStatus = () =>
+    cancelRequests === 0
+      ? 'running'
+      : polls++ === 0
+        ? 'cancel_requested'
+        : 'canceled';
+  await page.route(`**/api/v1/sessions/${id}/scene-breaks/preview`, (route) => {
+    const canceled = cancelRequests > 0 && polls > 1;
+    return route.fulfill({
+      json: {
+        ...previewFor(id, planRevisionId, blocks, 'sb1:first'),
+        proposal_set: {
+          ...noProposals,
+          job_id: 'job-propose-2',
+          status: canceled ? 'canceled' : 'running',
+          message: canceled
+            ? 'The last proposal request was cancelled, so there are no proposals. Ask again.'
+            : 'The proposal request is being made (job job-propose-2). Preview again when the request has finished, or cancel it.'
+        }
+      }
+    });
+  });
+  await page.route('**/api/v1/jobs/job-propose-2', (route) => {
+    const status = jobStatus();
+    return route.fulfill({
+      json: {
+        id: 'job-propose-2',
+        kind: 'scene_breaks.propose',
+        status,
+        progress: 0.4,
+        progress_detail: 'Read 0 of 1 batches of rows'
+      }
+    });
+  });
+  await page.route('**/api/v1/jobs/job-propose-2/cancel', (route) => {
+    cancelRequests += 1;
+    return route.fulfill({
+      json: {
+        id: 'job-propose-2',
+        kind: 'scene_breaks.propose',
+        status: 'cancel_requested'
+      }
+    });
+  });
+  const drawer = await openDrawer(page, id);
+  const dialog = await openDialog(page, drawer);
+  // The request was already running when the dialog opened: it is followed, with Cancel.
+  const status = dialog.getByTestId('scene-break-suggest-status');
+  await expect(status).toContainText('Read 0 of 1 batches of rows');
+  await expect(dialog.getByTestId('scene-break-suggest-button')).toBeDisabled();
+  const cancel = dialog.getByTestId('scene-break-cancel-button');
+  await expect(cancel).toBeEnabled();
+  await cancel.click();
+  await expect(cancel).toBeDisabled();
+  await expect(status).toHaveText('Cancelling the request…');
+  expect(cancelRequests).toBe(1);
+  // The job ends canceled: the dialog reloads and says so.
+  const note = dialog.getByTestId('scene-break-proposal-status');
+  await expect(note).toHaveAttribute('data-proposal-status', 'canceled', {
+    timeout: 15_000
+  });
+  await expect(dialog.getByTestId('scene-break-cancel-button')).toHaveCount(0);
+  expect(cancelRequests).toBe(1);
 });

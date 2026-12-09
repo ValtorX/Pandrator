@@ -332,6 +332,19 @@ def build_workflow_handler_registry(
             required_fields=("session_id", "clips", "selection_hash")
         ),
     )
+    from .scene_break_proposals import PROPOSE_JOB_KIND, run_scene_break_proposals
+
+    # Not a method of the workflow handlers module: the maintainer's file stays untouched.
+    registry.register(
+        PROPOSE_JOB_KIND,
+        lambda payload, progress, cancel_event: run_scene_break_proposals(
+            handlers, payload, progress, cancel_event
+        ),
+        domain="generation",
+        payload_contract=JobPayloadContract(
+            required_fields=("session_id", "plan_revision_id")
+        ),
+    )
     registry.register_many(
         "maintenance", purge_job_handlers(database, paths),
         payload_contracts=_contracts({

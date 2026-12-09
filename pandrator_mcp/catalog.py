@@ -374,6 +374,11 @@ ACTION_CATALOG = ActionCatalog(
             "/api/v1/sessions/{sessionId}/scene-breaks/preview", True, requires_idempotency=False,
         ),
         ActionSpec(
+            "pandrator_propose_scene_breaks", "Propose scene breaks", "ProposeSceneBreaksInput",
+            RiskClass.RUN, "app.run", "proposeSceneBreaks", "POST",
+            "/api/v1/sessions/{sessionId}/scene-breaks/proposals", True, requires_idempotency=True,
+        ),
+        ActionSpec(
             "pandrator_mark_scene_breaks", "Mark previewed scene breaks", "MarkSceneBreaksInput",
             RiskClass.WRITE, "app.write", "applySceneBreaks", "POST",
             "/api/v1/sessions/{sessionId}/scene-breaks/apply", True, requires_idempotency=True,

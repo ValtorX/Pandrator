@@ -6,6 +6,131 @@ export type SceneBreakPreview = ApiSchema<'SceneBreakPreview'>;
 export type SceneBreakCounts = ApiSchema<'SceneBreakCounts'>;
 export type SceneBreakSkipReason = ApiSchema<'SceneBreakSkipped'>['reason'];
 export type SceneMarkKey = ApiSchema<'SceneBreakMarkResult'>['mark'];
+export type SceneBreakProposalSkip = NonNullable<
+  ApiSchema<'SceneBreakProposal'>['skipped']
+>;
+
+/** A row the model proposes as a scene opening, as the dialog lists it. */
+export type SceneBreakProposalRow = {
+  /** The opening row's id, which is what an apply accepts. */
+  segmentId: string;
+  /** The opening's zero-based ordinal; display ordinal + 1. */
+  ordinal: number;
+  text: string;
+  reason: string;
+  breakBlock: {
+    segmentId: string;
+    ordinal: number;
+    text: string;
+    alreadyMarked: boolean;
+  } | null;
+  skippedReason: SceneBreakProposalSkip | null;
+  acceptable: boolean;
+};
+
+/** The preview's proposals in book order. */
+export function sceneBreakProposals(
+  preview: SceneBreakPreview
+): SceneBreakProposalRow[] {
+  return preview.proposals
+    .map((item): SceneBreakProposalRow => ({
+      segmentId: item.segment_id,
+      ordinal: item.ordinal,
+      text: item.text,
+      reason: item.reason,
+      breakBlock: item.break_block
+        ? {
+            segmentId: item.break_block.segment_id,
+            ordinal: item.break_block.ordinal,
+            text: item.break_block.text,
+            alreadyMarked: item.break_block.already_marked
+          }
+        : null,
+      skippedReason: item.skipped ?? null,
+      acceptable: item.acceptable
+    }))
+    .sort((a, b) => a.ordinal - b.ordinal);
+}
+
+export function proposalSkipLabel(reason: SceneBreakProposalSkip): string {
+  switch (reason) {
+    case 'first_block':
+      return 'First block of the book, so no block before it can carry a break';
+    case 'after_chapter_title':
+      return 'Follows a chapter title, which already has its own pause';
+    case 'break_already_marked':
+      return 'The block before it already carries a scene break';
+  }
+}
+
+/** The ticked proposals an apply accepts: acceptable ones only, in book order. */
+export function acceptedProposalIds(
+  preview: SceneBreakPreview,
+  ticked: ReadonlySet<string>
+): string[] {
+  return sceneBreakProposals(preview)
+    .filter((item) => item.acceptable && ticked.has(item.segmentId))
+    .map((item) => item.segmentId);
+}
+
+/** What the Mark button writes: the rule's marks still to set plus the ticked proposals. */
+export function sceneMarkTotal(
+  preview: SceneBreakPreview,
+  ticked: ReadonlySet<string>
+): number {
+  return preview.counts.to_mark + acceptedProposalIds(preview, ticked).length;
+}
+
+export type ChapterRangeInput =
+  | { range: { firstChapter?: number; lastChapter?: number } }
+  | { error: string };
+
+/** The most chapters the API accepts in a range. */
+const MAX_CHAPTER = 100000;
+
+/** Reads the optional chapter fields; both empty means the whole book. */
+export function chapterRangeInput(
+  first: string,
+  last: string
+): ChapterRangeInput {
+  const read = (text: string) => {
+    const value = text.trim();
+    if (!value) return undefined;
+    return /^\d{1,6}$/.test(value) ? Number(value) : Number.NaN;
+  };
+  const firstChapter = read(first);
+  const lastChapter = read(last);
+  if (
+    (firstChapter !== undefined && !(firstChapter >= 1)) ||
+    (lastChapter !== undefined && !(lastChapter >= 1))
+  )
+    return {
+      error:
+        'Chapters are counted from 1; leave a field empty for the whole book.'
+    };
+  if (
+    (firstChapter !== undefined && firstChapter > MAX_CHAPTER) ||
+    (lastChapter !== undefined && lastChapter > MAX_CHAPTER)
+  )
+    return {
+      error: `Chapter numbers go up to ${MAX_CHAPTER}; leave a field empty for the whole book.`
+    };
+  if (
+    firstChapter !== undefined &&
+    lastChapter !== undefined &&
+    firstChapter > lastChapter
+  )
+    return { error: 'The first chapter must not come after the last chapter.' };
+  return { range: { firstChapter, lastChapter } };
+}
+
+/**
+ * A proposal job that will not change any more: a Job is queued, running or
+ * cancel_requested until it ends as succeeded, failed or canceled.
+ */
+export function proposalJobEnded(status: string): boolean {
+  return !['queued', 'running', 'cancel_requested'].includes(status);
+}
 
 export type SceneBreakOpening = {
   segmentId: string;
@@ -107,7 +232,10 @@ export function sceneBreakSummary(counts: SceneBreakCounts): string {
     plural(counts.separators, 'separator row'),
     `${counts.skipped} skipped`
   ].join(', ');
-  return `${found}. ${plural(counts.marks, 'mark')} in all: ${counts.already_marked} already set, ${counts.to_mark} to mark.`;
+  const proposals = counts.proposals
+    ? ` ${plural(counts.proposals, 'proposed opening')}, ${counts.proposals_acceptable} acceptable, none marked until ticked.`
+    : '';
+  return `${found}. ${plural(counts.marks, 'mark')} in all: ${counts.already_marked} already set, ${counts.to_mark} to mark.${proposals}`;
 }
 
 export function sceneMarkLabel(key: SceneMarkKey): string {
@@ -115,15 +243,27 @@ export function sceneMarkLabel(key: SceneMarkKey): string {
 }
 
 export type SceneBreakFailure = {
-  kind: 'changed' | 'no_plan' | 'other';
+  kind:
+    | 'changed'
+    | 'proposals_changed'
+    | 'no_plan'
+    | 'provider_required'
+    | 'running'
+    | 'other';
   message: string;
 };
 
-/** Sorts a refused preview or apply into the remedy the dialog shows. */
+/** Sorts a refused preview, apply or proposal request into the remedy the dialog shows. */
 export function sceneBreakFailure(error: unknown): SceneBreakFailure {
   if (error instanceof ApiError) {
     if (error.status === 409 && error.code === 'scene_breaks_changed')
       return { kind: 'changed', message: error.message };
+    if (error.status === 409 && error.code === 'scene_break_proposals_changed')
+      return { kind: 'proposals_changed', message: error.message };
+    if (error.status === 409 && error.code === 'scene_break_proposals_running')
+      return { kind: 'running', message: error.message };
+    if (error.status === 422 && error.code === 'llm_provider_required')
+      return { kind: 'provider_required', message: error.message };
     if (error.status === 404)
       return { kind: 'no_plan', message: error.message };
   }

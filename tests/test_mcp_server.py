@@ -213,6 +213,7 @@ class McpServerContractTests(unittest.IsolatedAsyncioTestCase):
                         "pandrator_preview_undo_recast",
                         "pandrator_preview_scene_breaks",
                         "pandrator_mark_scene_breaks",
+                        "pandrator_propose_scene_breaks",
                         "pandrator_preview_session_deletion",
                         "pandrator_propose_media_edit",
                         "pandrator_recommend_next_steps",

@@ -490,6 +490,31 @@ The web app offers the same action as **Plans → Mark scene breaks…** in the 
 workspace, which lists the preview and applies it. The menu item is available on the active plan
 when no run is selected or running and no edit is pending; otherwise it is disabled.
 
+**Suggest breaks.** A book whose scenes change with no marker at all, such as one whose first
+chapters have no heading lines, gets no scene pause from the rule. The optional proposal pass
+(Mark scene breaks → **Suggest breaks**, the MCP tool `pandrator_propose_scene_breaks`, or
+`POST /api/v1/sessions/{sessionId}/scene-breaks/proposals`) queues a background job that sends
+the active plan's rows, optionally one chapter range, to the LLM provider and default model set
+under Providers, and asks which rows open a new scene (a time skip, a change of place or of
+point of view). The rows' text, up to 1,200 characters a row, is sent to that third-party
+provider, which is used and may cost. Chapter k starts at the k-th chapter title row, rows
+before the first belong to chapter 1, and a book without chapter titles is one chapter. A new
+request replaces the listed proposals (only the latest request is listed), so mark the ones you
+want before asking for another range. Asking fails with `llm_provider_required`
+when none is configured. The job writes no mark and no pause and stores only row ids, ordinals
+and the model's reasons. The preview then lists each proposal, unticked, beside the rule's
+openings, with the block before it that would carry the break and the model's reason. A
+proposal is not offered for an opening the rule already lists, for a chapter title or for the
+row right after a rule heading or separator row (that row belongs to the rule's opening), and
+one whose block before it is a chapter title, nothing or already carries a scene break is listed
+with its reason and cannot be accepted. Proposals belong to the speech plan revision they were made on: after
+an edit the preview lists none and says to ask again; while a request runs, or after one fails
+or is cancelled, it says so. Apply writes only the proposals named in `accepted_proposals`
+(with the preview's `proposal_set.job_id` as `proposal_job_id`), as `scene_break_after` on the
+block before the opening, in place like the rule's marks; a proposal that is not accepted
+changes nothing, and an accepted id that is not a current, acceptable proposal of that
+finished request refuses the whole apply with `scene_break_proposals_changed`.
+
 No break goes on a chapter title or before the first block; the preview lists such openings
 as skipped. The preview writes nothing and returns a `detection_hash`; applying it writes the
 marks in place, so every block keeps its id, takes, take reuse and adopted speaker plan, and no

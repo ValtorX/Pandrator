@@ -153,6 +153,7 @@ from .scene_breaks import (
     SCENE_BREAK_INPUT_MODELS,
     MarkSceneBreaksInput,
     PreviewSceneBreaksInput,
+    ProposeSceneBreaksInput,
 )
 from .session_branches import (
     SESSION_BRANCH_INPUT_MODELS,
@@ -582,6 +583,7 @@ __all__ = [
     "UndoRecastInput",
     "SCENE_BREAK_INPUT_MODELS",
     "PreviewSceneBreaksInput",
+    "ProposeSceneBreaksInput",
     "MarkSceneBreaksInput",
 
     "ListDispatchRunsInput",

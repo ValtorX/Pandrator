@@ -180,6 +180,8 @@ def test_preview_lists_headings_breaks_separators_and_skips_and_writes_nothing(b
         "marks": 4,
         "already_marked": 0,
         "to_mark": 4,
+        "proposals": 0,
+        "proposals_acceptable": 0,
     }
     assert _state(book) == before
     assert preview(book)["detection_hash"] == result["detection_hash"]
