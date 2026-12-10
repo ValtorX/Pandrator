@@ -736,7 +736,13 @@ test('a row sets and clears one mark with its revision and shows a badge', async
     .toMatch(/^patch,(.*,)?assembly/);
 
   // A refused edit shows the server's message and the row keeps its mark.
+  // Wait for the mark to be saved (badge back, third PATCH sent) before
+  // refusing, so the refusal cannot catch this PATCH instead.
   await breakBox.check();
+  await expect(row.getByTestId('scene-mark-badges')).toContainText(
+    'Scene break'
+  );
+  expect(patches).toHaveLength(3);
   await expect(breakBox).toBeChecked();
   for (const refusal of [
     {
