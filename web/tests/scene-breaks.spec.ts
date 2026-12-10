@@ -186,6 +186,12 @@ async function openDialog(page: Page, drawer: ReturnType<Page['locator']>) {
   await drawer
     .getByRole('button', { name: 'Speech plans', exact: true })
     .click();
+  // The menu's review status loads each time it opens and then grows the
+  // menu, which moves this item; click it only once the status has settled.
+  await expect(page.getByTestId('drawer-plan-review')).toHaveAttribute(
+    'aria-busy',
+    'false'
+  );
   await page.getByRole('button', { name: 'Mark scene breaks…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Mark scene breaks' });
   await expect(dialog).toBeVisible();
@@ -757,7 +763,11 @@ test('a row sets and clears one mark with its revision and shows a badge', async
     }
   ]) {
     refuse = refusal;
-    await breakBox.uncheck();
+    // A plain click: the refusal can tick the box again before uncheck()
+    // reads it, which uncheck() reports as a click that changed nothing.
+    const sent = patches.length;
+    await breakBox.click();
+    await expect.poll(() => patches.length).toBe(sent + 1);
     await expect(page.getByText(refusal.message)).toBeVisible();
     await expect(breakBox).toBeChecked();
     expect(patches[patches.length - 1].body).toEqual({
