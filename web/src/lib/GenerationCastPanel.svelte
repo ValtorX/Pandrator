@@ -99,10 +99,11 @@
   const impactByKey = $derived(
     new Map((impact?.selectors ?? []).map((item) => [item.key, item]))
   );
+  // A parent that re-assigns its settings object re-runs a prop getter even
+  // when the service and model are unchanged; only a changed value compares.
+  const impactInputs = $derived(JSON.stringify([service, model, revision]));
   $effect(() => {
-    void service;
-    void model;
-    void revision;
+    void impactInputs;
     const ready = loaded && open;
     untrack(() => impactRefresh.change(ready));
   });

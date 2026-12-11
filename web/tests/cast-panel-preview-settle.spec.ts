@@ -60,17 +60,44 @@ async function createAudiobookSession(page: Page) {
   return (await response.json()).id as string;
 }
 
+type Sent = { panel: number; dialog: number };
+
 // Count recast previews by origin and answer them locally. The panel sends an
-// empty body; the recast dialog always names its selection options.
+// empty body; the recast dialog always names its selection options. Counting
+// happens in the page as `fetch` is called, not when the route sees the
+// request, so a comparison that the last clock advance started is already
+// counted when a test reads the totals. The counts live in the page, so they
+// restart at zero on every navigation after this call.
 async function countPreviews(page: Page, selectors: Selector[] = []) {
-  const sent = { panel: 0, dialog: 0 };
-  await page.route('**/generation-recast/preview', async (route) => {
-    const body = (route.request().postDataJSON() ?? {}) as object;
-    if (Object.keys(body).length) sent.dialog++;
-    else sent.panel++;
-    await route.fulfill({ json: recastPreview(selectors) });
+  await page.addInitScript(() => {
+    const sent = { panel: 0, dialog: 0 };
+    const send = window.fetch;
+    Object.assign(window, { e2eRecastPreviews: sent });
+    window.fetch = (input, init) => {
+      const url = new URL(
+        input instanceof Request ? input.url : String(input),
+        location.href
+      );
+      if (url.pathname.endsWith('/generation-recast/preview')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as object;
+        if (Object.keys(body).length) sent.dialog++;
+        else sent.panel++;
+      }
+      return send.call(window, input, init);
+    };
   });
-  return sent;
+  await page.route('**/generation-recast/preview', (route) =>
+    route.fulfill({ json: recastPreview(selectors) })
+  );
+  const all = () =>
+    page.evaluate(() => ({
+      ...(window as unknown as { e2eRecastPreviews: Sent }).e2eRecastPreviews
+    }));
+  return {
+    all,
+    panel: async () => (await all()).panel,
+    dialog: async () => (await all()).dialog
+  };
 }
 
 // Serve the real cast with its revision raised by `bump.by`, so "Refresh cast"
@@ -90,6 +117,60 @@ async function bumpCastRevision(page: Page, id: string) {
     }
   );
   return bump;
+}
+
+// Hold the Voices card's setup reloads while `hold.on` is set. Saving the cast
+// reports a flow change, so the card reloads its setup and hands the panel the
+// same service and model again; holding the answer lets it land at a chosen
+// moment instead of whenever the network delivers it. With `hold.model` set,
+// the held answers carry that model instead. `release()` answers every held
+// reload and resolves once each answer has reached the page.
+async function holdVoiceSetup(page: Page, id: string) {
+  const held: (() => void)[] = [];
+  const answered: Promise<unknown>[] = [];
+  const hold = {
+    on: false,
+    model: undefined as string | undefined,
+    held,
+    async release() {
+      hold.on = false;
+      for (const answer of held.splice(0)) answer();
+      await Promise.all(answered.splice(0));
+    }
+  };
+  await page.route(
+    `**/api/v1/sessions/${id}/voice-setup{,?*}`,
+    async (route) => {
+      if (!hold.on || route.request().method() !== 'GET')
+        return route.fallback();
+      const request = route.request();
+      answered.push(
+        request.response().then((response) => response?.finished())
+      );
+      await new Promise<void>((resolve) => held.push(resolve));
+      if (hold.model === undefined) return route.fallback();
+      const response = await route.fetch();
+      const json = await response.json();
+      await route.fulfill({
+        response,
+        json: { ...json, tts: { ...json.tts, model: hold.model } }
+      });
+    }
+  );
+  return hold;
+}
+
+// Let the page finish the tasks already queued, such as applying a response
+// that has just arrived. A message channel is not on the fake clock.
+function drainPageTasks(page: Page) {
+  return page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => resolve();
+        channel.port2.postMessage(null);
+      })
+  );
 }
 
 async function openMultiVoiceCast(page: Page, id: string) {
@@ -139,13 +220,13 @@ test('opening the cast compares once, at once', async ({ page }) => {
   const id = await createAudiobookSession(page);
   const sent = await countPreviews(page);
   const card = await openMultiVoiceCast(page, id);
-  await expect.poll(() => sent.panel).toBe(1);
+  await expect.poll(sent.panel).toBe(1);
   await expect(card.getByText(COMPARING)).toHaveCount(0);
 
   // No trailing comparison follows the opening one.
   await pauseClock(page);
   await page.clock.runFor(SETTLE_MS * 3);
-  expect(sent).toEqual({ panel: 1, dialog: 0 });
+  expect(await sent.all()).toEqual({ panel: 1, dialog: 0 });
 });
 
 test('a burst of cast changes sends one comparison after it settles', async ({
@@ -155,7 +236,7 @@ test('a burst of cast changes sends one comparison after it settles', async ({
   const bump = await bumpCastRevision(page, id);
   const sent = await countPreviews(page);
   const card = await openMultiVoiceCast(page, id);
-  await expect.poll(() => sent.panel).toBe(1);
+  await expect.poll(sent.panel).toBe(1);
   await expect(card.getByText(COMPARING)).toHaveCount(0);
   await pauseClock(page);
 
@@ -165,17 +246,17 @@ test('a burst of cast changes sends one comparison after it settles', async ({
     await refreshCast(page, card);
     await expect(card.getByText(COMPARING)).toBeVisible();
   }
-  expect(sent.panel).toBe(1);
+  expect(await sent.panel()).toBe(1);
 
   await page.clock.runFor(SETTLE_MS - 1);
-  expect(sent.panel).toBe(1);
+  expect(await sent.panel()).toBe(1);
   await expect(card.getByText(COMPARING)).toBeVisible();
 
   await page.clock.runFor(1);
-  await expect.poll(() => sent.panel).toBe(2);
+  await expect.poll(sent.panel).toBe(2);
   await expect(card.getByText(COMPARING)).toHaveCount(0);
   await page.clock.runFor(SETTLE_MS * 3);
-  expect(sent).toEqual({ panel: 2, dialog: 0 });
+  expect(await sent.all()).toEqual({ panel: 2, dialog: 0 });
 });
 
 test('collapsing the cast drops a pending comparison', async ({ page }) => {
@@ -183,7 +264,7 @@ test('collapsing the cast drops a pending comparison', async ({ page }) => {
   const bump = await bumpCastRevision(page, id);
   const sent = await countPreviews(page);
   const card = await openMultiVoiceCast(page, id);
-  await expect.poll(() => sent.panel).toBe(1);
+  await expect.poll(sent.panel).toBe(1);
   await expect(card.getByText(COMPARING)).toHaveCount(0);
   await pauseClock(page);
 
@@ -193,19 +274,20 @@ test('collapsing the cast drops a pending comparison', async ({ page }) => {
   await card.getByTestId('cast-summary').click();
   await expect.poll(() => isOpen(card)).toBe(false);
   await page.clock.runFor(SETTLE_MS * 3);
-  expect(sent.panel).toBe(1);
+  expect(await sent.panel()).toBe(1);
 
   // Opening again compares at once, without waiting for fake time.
   await card.getByTestId('cast-summary').click();
   await expect.poll(() => isOpen(card)).toBe(true);
-  await expect.poll(() => sent.panel).toBe(2);
+  await expect.poll(sent.panel).toBe(2);
   await page.clock.runFor(SETTLE_MS * 3);
-  expect(sent.panel).toBe(2);
+  expect(await sent.panel()).toBe(2);
 });
 
-test('a comparison due while the recast dialog is open waits for it to close', async ({
-  page
-}) => {
+// Save while the recast dialog opens, hold the Voices card's setup reload,
+// check that nothing compares while the dialog is open, then cancel it and
+// wait for the held comparison. Returns with the reload still held.
+async function cancelRecastWithSetupHeld(page: Page, model?: string) {
   const id = await createAudiobookSession(page);
   const sent = await countPreviews(page, [
     {
@@ -218,8 +300,10 @@ test('a comparison due while the recast dialog is open waits for it to close', a
       overridden_count: 0
     }
   ]);
+  const setup = await holdVoiceSetup(page, id);
+  setup.model = model;
   const card = await openMultiVoiceCast(page, id);
-  await expect.poll(() => sent.panel).toBe(1);
+  await expect.poll(sent.panel).toBe(1);
   await expect(card.getByText(COMPARING)).toHaveCount(0);
   await card.getByRole('button', { name: 'Add speaker', exact: true }).click();
   await card
@@ -232,6 +316,8 @@ test('a comparison due while the recast dialog is open waits for it to close', a
 
   // Saving raises the revision and reports a flow change; both schedule a
   // panel comparison that must wait for the dialog's own preview to finish.
+  // The flow change also reloads the Voices card's setup: hold that reload.
+  setup.on = true;
   await card
     .getByRole('button', {
       name: 'Save & regenerate changed voices…',
@@ -242,13 +328,44 @@ test('a comparison due while the recast dialog is open waits for it to close', a
     name: 'Regenerate selected voices'
   });
   await expect(dialog).toBeVisible();
-  await expect.poll(() => sent.dialog).toBe(1);
+  await expect.poll(sent.dialog).toBe(1);
+  await expect.poll(() => setup.held.length).toBeGreaterThan(0);
   await page.clock.runFor(SETTLE_MS * 3);
-  expect(sent.panel).toBe(1);
+  expect(await sent.panel()).toBe(1);
 
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect.poll(() => sent.panel).toBe(2);
+  await expect.poll(sent.panel).toBe(2);
+  return { sent, setup };
+}
+
+test('a comparison due while the recast dialog is open waits for it to close', async ({
+  page
+}) => {
+  const { sent, setup } = await cancelRecastWithSetupHeld(page);
+
+  // The setup reload answers only now, after the held comparison has run. The
+  // service and model are unchanged, so it must not compare a third time.
+  await setup.release();
+  await drainPageTasks(page);
   await page.clock.runFor(SETTLE_MS * 3);
-  expect(sent).toEqual({ panel: 2, dialog: 1 });
+  expect(await sent.all()).toEqual({ panel: 2, dialog: 1 });
+});
+
+test('a setup reload that changes the model compares once after it settles', async ({
+  page
+}) => {
+  const { sent, setup } = await cancelRecastWithSetupHeld(
+    page,
+    'e2e-changed-model'
+  );
+
+  await setup.release();
+  await drainPageTasks(page);
+  await page.clock.runFor(SETTLE_MS - 1);
+  expect(await sent.panel()).toBe(2);
+  await page.clock.runFor(1);
+  await expect.poll(sent.panel).toBe(3);
+  await page.clock.runFor(SETTLE_MS * 3);
+  expect(await sent.all()).toEqual({ panel: 3, dialog: 1 });
 });
