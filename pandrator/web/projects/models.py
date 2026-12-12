@@ -33,7 +33,7 @@ class Project(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     created_by_user_id: Mapped[str | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT")
+        ForeignKey("users.id", ondelete="RESTRICT"), index=True
     )
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(
@@ -57,11 +57,11 @@ class ProjectMembership(Base):
         ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
     )
     user_id: Mapped[str] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True
+        ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True, index=True
     )
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     granted_by_user_id: Mapped[str | None] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT")
+        ForeignKey("users.id", ondelete="RESTRICT"), index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False

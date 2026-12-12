@@ -30,7 +30,7 @@ class ProjectSoundPlan(Base):
     )
     revision: Mapped[int] = mapped_column(Integer, nullable=False)
     speech_plan_revision_id: Mapped[str | None] = mapped_column(
-        ForeignKey("generation_plan_revisions.id", ondelete="SET NULL")
+        ForeignKey("generation_plan_revisions.id", ondelete="SET NULL"), index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -52,7 +52,7 @@ class ProjectSoundCue(Base):
         ForeignKey("project_sound_plans.id", ondelete="CASCADE"), nullable=False
     )
     variant_id: Mapped[str] = mapped_column(
-        ForeignKey("sound_variants.id", ondelete="RESTRICT"), nullable=False
+        ForeignKey("sound_variants.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     anchor_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     playback_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)

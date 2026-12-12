@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from sqlalchemy import func, insert, select
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from pandrator.logic.dubbing.repair_markers import EARLY_REPAIR_MARKER_KEY, REGROUP_MARKER_KEY
@@ -526,6 +525,32 @@ def find_matching_output_assembly(
         None,
     )
     return match, expected_snapshot, expected_settings_hash
+
+
+_SQLITE_ID_BATCH_SIZE = 500
+
+
+class _TakeDeleteRow(NamedTuple):
+    id: str
+    generation_segment_id: str
+    generation_run_id: str | None
+    artifact_id: str | None
+    status: str
+
+
+def _chunk_ids(
+    values: Sequence[str] | set[str], size: int | None = None
+) -> Iterator[list[str]]:
+    batch_size = _SQLITE_ID_BATCH_SIZE if size is None else size
+    if batch_size <= 0:
+        raise ValueError("Batch size must be positive.")
+    ordered = (
+        list(dict.fromkeys(values))
+        if isinstance(values, (list, tuple))
+        else sorted(values)
+    )
+    for start in range(0, len(ordered), batch_size):
+        yield ordered[start : start + batch_size]
 
 
 class GenerationService(GenerationHistoryReader):
@@ -2964,7 +2989,10 @@ class GenerationService(GenerationHistoryReader):
         return {"id": run.id, "job_id": job_id, "status": run.status}
 
     @staticmethod
-    def _takes_later_revisions_list(session: Session, takes: list[AudioTake]) -> set[str]:
+    def _takes_later_revisions_list(
+        session: Session,
+        takes: Sequence[_TakeDeleteRow],
+    ) -> set[str]:
         """The usable takes on blocks that a revision newer than their run's lists."""
 
         usable = [
@@ -2974,50 +3002,57 @@ class GenerationService(GenerationHistoryReader):
         ]
         if not usable:
             return set()
-        run_numbers = dict(
-            session.execute(
+        usable_run_ids = {
+            take.generation_run_id
+            for take in usable
+            if take.generation_run_id is not None
+        }
+        run_numbers: dict[str, int] = {}
+        for chunk in _chunk_ids(usable_run_ids):
+            for run_id_val, revision_number in session.execute(
                 select(GenerationRun.id, GenerationPlanRevision.revision_number)
                 .join(
                     GenerationPlanRevision,
                     GenerationPlanRevision.id == GenerationRun.plan_revision_id,
                 )
-                .where(
-                    GenerationRun.id.in_({take.generation_run_id for take in usable})
-                )
-            )
-            .tuples()
-            .all()
-        )
+                .where(GenerationRun.id.in_(chunk))
+            ).all():
+                run_numbers[run_id_val] = revision_number
         newest = plan_blocks.newest_listing_numbers(
             session, {take.generation_segment_id for take in usable}
         )
         return {
             take.id
             for take in usable
-            if take.generation_run_id in run_numbers
+            if take.generation_run_id is not None
+            and take.generation_run_id in run_numbers
             and newest.get(take.generation_segment_id, -1)
             > run_numbers[take.generation_run_id]
         }
 
     @staticmethod
-    def _takes_other_runs_list(session: Session, run_ids: list[str]) -> set[str]:
+    def _takes_other_runs_list(session: Session, run_ids: Sequence[str]) -> set[str]:
         """The takes these runs produced that a run outside them lists."""
 
         if not run_ids:
             return set()
-        return set(
-            session.scalars(
-                select(generation_run_takes_table.c.take_id)
-                .join(AudioTake, AudioTake.id == generation_run_takes_table.c.take_id)
-                .where(
-                    AudioTake.generation_run_id.in_(run_ids),
-                    generation_run_takes_table.c.run_id.not_in(run_ids),
+        run_id_set = set(run_ids)
+        carried: set[str] = set()
+        for chunk in _chunk_ids(run_ids):
+            for take_id, listing_run_id in session.execute(
+                select(
+                    generation_run_takes_table.c.take_id,
+                    generation_run_takes_table.c.run_id,
                 )
-            )
-        )
+                .join(AudioTake, AudioTake.id == generation_run_takes_table.c.take_id)
+                .where(AudioTake.generation_run_id.in_(chunk))
+            ).all():
+                if listing_run_id not in run_id_set:
+                    carried.add(take_id)
+        return carried
 
     def delete_run(self, run_id: str) -> dict[str, Any]:
-        paths_to_remove: list[Path] = []
+        relative_paths_to_remove: list[str] = []
         with self.database.immediate_session() as session:
             require_generation_resource_access(session, "run", run_id, ProjectAction.EDIT)
             run = session.get(GenerationRun, run_id)
@@ -3029,7 +3064,7 @@ class GenerationService(GenerationHistoryReader):
             current_job = session.get(Job, run.job_id) if run.job_id else None
             if current_job is not None and current_job.status in active_job_statuses:
                 raise ValueError("Wait for this run's job to stop before deleting it.")
-            grouped_children = []
+            grouped_children: list[GenerationRun] = []
             if run.output_generation_run_id is None:
                 history = self._run_payload(session, run) or {}
                 repair_ids = {
@@ -3037,30 +3072,48 @@ class GenerationService(GenerationHistoryReader):
                     for version in (history.get("timing_repair") or {}).get("versions", [])
                 }
                 output_ids = {run.id, *repair_ids}
-                grouped_children = list(
-                    session.scalars(
+                grouped_by_id: dict[str, GenerationRun] = {}
+                for chunk in _chunk_ids(repair_ids):
+                    for child in session.scalars(
                         select(GenerationRun).where(
                             GenerationRun.session_id == run.session_id,
-                            (GenerationRun.id.in_(repair_ids))
-                            | (GenerationRun.output_generation_run_id.in_(output_ids)),
+                            GenerationRun.id.in_(chunk),
                         )
-                    ).all()
-                )
+                    ).all():
+                        grouped_by_id[child.id] = child
+                for chunk in _chunk_ids(output_ids):
+                    for child in session.scalars(
+                        select(GenerationRun).where(
+                            GenerationRun.session_id == run.session_id,
+                            GenerationRun.output_generation_run_id.in_(chunk),
+                        )
+                    ).all():
+                        grouped_by_id[child.id] = child
+                grouped_children = list(grouped_by_id.values())
                 active_statuses = {
                     "queued",
                     "running",
                     "pausing",
                     "cancel_requested",
                 }
+                child_job_status_by_id: dict[str, str] = {}
+                grouped_job_ids = {
+                    child.job_id for child in grouped_children if child.job_id
+                }
+                for chunk in _chunk_ids(grouped_job_ids):
+                    for job_id_val, job_status in session.execute(
+                        select(Job.id, Job.status).where(Job.id.in_(chunk))
+                    ).all():
+                        child_job_status_by_id[job_id_val] = job_status
                 active_child = next(
                     (
                         child
                         for child in grouped_children
                         if child.status in active_statuses
                         or (
-                            child.job_id
-                            and (child_job := session.get(Job, child.job_id)) is not None
-                            and child_job.status in active_job_statuses
+                            child.job_id is not None
+                            and child_job_status_by_id.get(child.job_id)
+                            in active_job_statuses
                         )
                     ),
                     None,
@@ -3070,116 +3123,187 @@ class GenerationService(GenerationHistoryReader):
                         "Stop or cancel grouped regeneration before deleting its output run."
                     )
             run_ids = [run.id, *(child.id for child in grouped_children)]
-            takes = list(
-                session.scalars(
-                    select(AudioTake).where(AudioTake.generation_run_id.in_(run_ids))
-                ).all()
-            )
+            run_id_set = set(run_ids)
+            take_rows: list[_TakeDeleteRow] = []
+            for chunk in _chunk_ids(run_ids):
+                take_rows.extend(
+                    _TakeDeleteRow(take_id, segment_id, take_run_id, artifact_id, status)
+                    for take_id, segment_id, take_run_id, artifact_id, status in session.execute(
+                        select(
+                            AudioTake.id,
+                            AudioTake.generation_segment_id,
+                            AudioTake.generation_run_id,
+                            AudioTake.artifact_id,
+                            AudioTake.status,
+                        ).where(AudioTake.generation_run_id.in_(chunk))
+                    ).all()
+                )
             # A revision made after a run lists the blocks it leaves alone,
             # takes and all, so such a take is now that plan's audio too. And a
             # run that keeps a block's audio lists the take that made it, so a
             # take another run lists is that run's audio. Either way it stays,
             # without a run, as the copy a derived revision used to get.
-            carried = self._takes_later_revisions_list(session, takes)
-            carried |= self._takes_other_runs_list(session, run_ids)
-            for take in takes:
-                if take.id in carried:
-                    take.generation_run_id = None
+            carried: set[str] = set()
+            if take_rows:
+                carried = self._takes_later_revisions_list(session, take_rows)
+                carried |= self._takes_other_runs_list(session, run_ids)
+            carried_take_ids = [
+                row.id for row in take_rows if row.id in carried
+            ]
+            for chunk in _chunk_ids(carried_take_ids):
+                session.execute(
+                    update(AudioTake)
+                    .where(AudioTake.id.in_(chunk))
+                    .values(generation_run_id=None),
+                    execution_options={"synchronize_session": False},
+                )
             carried_artifact_ids = {
-                take.artifact_id for take in takes if take.id in carried
+                row.artifact_id
+                for row in take_rows
+                if row.id in carried and row.artifact_id is not None
             }
-            takes = [take for take in takes if take.id not in carried]
-            assemblies = list(
-                session.scalars(
-                    select(OutputAssembly).where(
-                        OutputAssembly.generation_run_id.in_(run_ids)
-                    )
-                ).all()
-            )
-            affected_segment_ids = {take.generation_segment_id for take in takes}
-            artifact_ids = {take.artifact_id for take in takes if take.artifact_id}
+            takes_to_delete = [row for row in take_rows if row.id not in carried]
+            assembly_rows: list[tuple[str, str | None]] = []
+            for chunk in _chunk_ids(run_ids):
+                assembly_rows.extend(
+                    (assembly_id, artifact_id)
+                    for assembly_id, artifact_id in session.execute(
+                        select(OutputAssembly.id, OutputAssembly.artifact_id).where(
+                            OutputAssembly.generation_run_id.in_(chunk)
+                        )
+                    ).all()
+                )
+            affected_segment_ids = {
+                row.generation_segment_id for row in takes_to_delete
+            }
+            artifact_ids = {
+                row.artifact_id
+                for row in takes_to_delete
+                if row.artifact_id
+            }
             artifact_ids.update(
-                item.artifact_id for item in assemblies if item.artifact_id
+                artifact_id for _assembly_id, artifact_id in assembly_rows if artifact_id
             )
             artifact_ids.difference_update(carried_artifact_ids)
             # Repair versions clone takes and share their audio artifacts. A
             # later independent run may still use one of those same files.
             if artifact_ids:
-                shared_take_artifacts = session.scalars(
-                    select(AudioTake.artifact_id).where(
-                        AudioTake.artifact_id.in_(artifact_ids),
-                        (AudioTake.generation_run_id.is_(None))
-                        | (AudioTake.generation_run_id.not_in(run_ids)),
-                    )
-                ).all()
-                shared_assembly_artifacts = session.scalars(
-                    select(OutputAssembly.artifact_id).where(
-                        OutputAssembly.artifact_id.in_(artifact_ids),
-                        (OutputAssembly.generation_run_id.is_(None))
-                        | (OutputAssembly.generation_run_id.not_in(run_ids)),
-                    )
-                ).all()
-                artifact_ids.difference_update(shared_take_artifacts)
-                artifact_ids.difference_update(shared_assembly_artifacts)
-            artifacts = (
-                list(
-                    session.scalars(
-                        select(Artifact).where(Artifact.id.in_(artifact_ids))
-                    ).all()
-                )
-                if artifact_ids
-                else []
-            )
-            if self.artifacts is not None:
-                for artifact in artifacts:
-                    try:
-                        paths_to_remove.append(
-                            self.artifacts.paths.managed_path(artifact.relative_path)
+                shared_artifacts: set[str] = set()
+                for chunk in _chunk_ids(artifact_ids):
+                    for artifact_id, row_run_id in session.execute(
+                        select(
+                            AudioTake.artifact_id,
+                            AudioTake.generation_run_id,
+                        ).where(AudioTake.artifact_id.in_(chunk))
+                    ).all():
+                        if artifact_id is not None and (
+                            row_run_id is None or row_run_id not in run_id_set
+                        ):
+                            shared_artifacts.add(artifact_id)
+                    for artifact_id, row_run_id in session.execute(
+                        select(
+                            OutputAssembly.artifact_id,
+                            OutputAssembly.generation_run_id,
+                        ).where(OutputAssembly.artifact_id.in_(chunk))
+                    ).all():
+                        if artifact_id is not None and (
+                            row_run_id is None or row_run_id not in run_id_set
+                        ):
+                            shared_artifacts.add(artifact_id)
+                artifact_ids.difference_update(shared_artifacts)
+            deletable_artifact_ids: list[str] = []
+            if artifact_ids:
+                for chunk in _chunk_ids(artifact_ids):
+                    for artifact_id, relative_path in session.execute(
+                        select(Artifact.id, Artifact.relative_path).where(
+                            Artifact.id.in_(chunk)
                         )
-                    except ValueError:
-                        pass
+                    ).all():
+                        deletable_artifact_ids.append(artifact_id)
+                        if self.artifacts is not None:
+                            relative_paths_to_remove.append(relative_path)
             from .artifacts import ArtifactService
 
-            for artifact in artifacts:
-                ArtifactService._mark_descendants_stale(session, artifact.id)
-            for assembly in assemblies:
-                session.delete(assembly)
-            for take in takes:
-                session.delete(take)
-            session.flush()
-            for segment_id in affected_segment_ids:
-                remaining = session.scalar(
-                    select(AudioTake)
-                    .where(
-                        AudioTake.generation_segment_id == segment_id,
-                        AudioTake.artifact_id.is_not(None),
-                    )
-                    .order_by(AudioTake.created_at.desc())
+            if deletable_artifact_ids:
+                ArtifactService._mark_descendants_stale_many(
+                    session, deletable_artifact_ids
                 )
-                for candidate in session.scalars(
-                    select(AudioTake).where(
-                        AudioTake.generation_segment_id == segment_id
+            assembly_ids = [assembly_id for assembly_id, _artifact_id in assembly_rows]
+            for chunk in _chunk_ids(assembly_ids):
+                session.execute(
+                    delete(OutputAssembly).where(OutputAssembly.id.in_(chunk)),
+                    execution_options={"synchronize_session": False},
+                )
+            take_ids_to_delete = [row.id for row in takes_to_delete]
+            for chunk in _chunk_ids(take_ids_to_delete):
+                session.execute(
+                    delete(AudioTake).where(AudioTake.id.in_(chunk)),
+                    execution_options={"synchronize_session": False},
+                )
+            if affected_segment_ids:
+                to_activate: list[str] = []
+                to_deactivate: list[str] = []
+                for chunk in _chunk_ids(affected_segment_ids):
+                    winner_by_segment: dict[str, str] = {}
+                    remaining_rows = session.execute(
+                        select(
+                            AudioTake.id,
+                            AudioTake.generation_segment_id,
+                            AudioTake.artifact_id,
+                            AudioTake.is_active,
+                        )
+                        .where(AudioTake.generation_segment_id.in_(chunk))
+                        .order_by(AudioTake.created_at.desc(), AudioTake.id.desc())
+                    ).all()
+                    for take_id, segment_id, artifact_id, _is_active in remaining_rows:
+                        if artifact_id is not None and segment_id not in winner_by_segment:
+                            winner_by_segment[segment_id] = take_id
+                    for take_id, segment_id, _artifact_id, is_active in remaining_rows:
+                        should_be_active = winner_by_segment.get(segment_id) == take_id
+                        if should_be_active and not is_active:
+                            to_activate.append(take_id)
+                        elif not should_be_active and is_active:
+                            to_deactivate.append(take_id)
+                for chunk in _chunk_ids(to_activate):
+                    session.execute(
+                        update(AudioTake)
+                        .where(AudioTake.id.in_(chunk))
+                        .values(is_active=True),
+                        execution_options={"synchronize_session": False},
                     )
-                ).all():
-                    candidate.is_active = (
-                        remaining is not None and candidate.id == remaining.id
+                for chunk in _chunk_ids(to_deactivate):
+                    session.execute(
+                        update(AudioTake)
+                        .where(AudioTake.id.in_(chunk))
+                        .values(is_active=False),
+                        execution_options={"synchronize_session": False},
                     )
-            for artifact in artifacts:
-                session.delete(artifact)
+            for chunk in _chunk_ids(deletable_artifact_ids):
+                session.execute(
+                    delete(Artifact).where(Artifact.id.in_(chunk)),
+                    execution_options={"synchronize_session": False},
+                )
             child_job_ids = {
-                child.job_id for child in grouped_children
+                child.job_id
+                for child in grouped_children
                 if child.job_id and child.job_id != run.job_id
             }
-            for job_id in child_job_ids:
-                outside_group = session.scalar(
-                    select(GenerationRun.id).where(
-                        GenerationRun.job_id == job_id,
-                        GenerationRun.id.not_in(run_ids),
-                    ).limit(1)
-                )
-                child_job = session.get(Job, job_id)
-                if outside_group is None and child_job is not None:
-                    session.delete(child_job)
+            if child_job_ids:
+                shared_job_ids: set[str] = set()
+                for chunk in _chunk_ids(child_job_ids):
+                    for job_id_val, row_run_id in session.execute(
+                        select(GenerationRun.job_id, GenerationRun.id).where(
+                            GenerationRun.job_id.in_(chunk)
+                        )
+                    ).all():
+                        if job_id_val is not None and row_run_id not in run_id_set:
+                            shared_job_ids.add(job_id_val)
+                exclusive_job_ids = child_job_ids - shared_job_ids
+                for chunk in _chunk_ids(exclusive_job_ids):
+                    session.execute(
+                        delete(Job).where(Job.id.in_(chunk)),
+                        execution_options={"synchronize_session": False},
+                    )
             # Flush output-owned tasks first so their owners' cascades do not
             # delete the same rows again in an unordered ORM delete batch.
             for child in grouped_children:
@@ -3192,11 +3316,16 @@ class GenerationService(GenerationHistoryReader):
                     session.delete(child)
             session.flush()
             session.delete(run)
-        for path in paths_to_remove:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        if self.artifacts is not None:
+            for relative_path in relative_paths_to_remove:
+                try:
+                    path = self.artifacts.paths.managed_path(relative_path)
+                except ValueError:
+                    continue
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return {"id": run_id, "status": "deleted"}
 
     def prepare_assembly(

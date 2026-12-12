@@ -7,11 +7,12 @@ import json
 import mimetypes
 import os
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from sqlalchemy import delete, or_, select, text
+from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from pandrator.runtime import DataPaths
@@ -36,6 +37,8 @@ from .models import (
     utcnow,
 )
 from .projects.artifact_identity import resolve_artifact_ownership
+
+_SQLITE_ID_BATCH_SIZE = 500
 
 SINGLETON_SESSION_ROLES = {
     "transcription",
@@ -358,25 +361,46 @@ class ArtifactService:
         return artifact
 
     @staticmethod
-    def _mark_descendants_stale(session, artifact_id: str) -> None:
-        """Invalidate derived artifacts while preserving every file for review."""
-        pending = [artifact_id]
+    def _mark_descendants_stale_many(session: Session, artifact_ids: Iterable[str]) -> None:
+        """Invalidate derived artifacts of one or more roots in batched queries."""
+        frontier = list(dict.fromkeys(artifact_id for artifact_id in artifact_ids if artifact_id))
+        if not frontier:
+            return
         visited: set[str] = set()
-        while pending:
-            parent_id = pending.pop()
-            if parent_id in visited:
-                continue
-            visited.add(parent_id)
-            child_ids = list(
-                session.scalars(
-                    select(ArtifactEdge.child_artifact_id).where(ArtifactEdge.parent_artifact_id == parent_id)
+        descendant_ids: set[str] = set()
+        while frontier:
+            batch_parents = [parent_id for parent_id in frontier if parent_id not in visited]
+            if not batch_parents:
+                break
+            visited.update(batch_parents)
+            next_frontier: list[str] = []
+            for start in range(0, len(batch_parents), _SQLITE_ID_BATCH_SIZE):
+                chunk = batch_parents[start : start + _SQLITE_ID_BATCH_SIZE]
+                child_ids = session.scalars(
+                    select(ArtifactEdge.child_artifact_id)
+                    .where(ArtifactEdge.parent_artifact_id.in_(chunk))
+                    .distinct()
                 ).all()
+                for child_id in child_ids:
+                    descendant_ids.add(child_id)
+                    if child_id not in visited:
+                        next_frontier.append(child_id)
+            frontier = list(dict.fromkeys(next_frontier))
+        if not descendant_ids:
+            return
+        ordered_descendants = sorted(descendant_ids)
+        for start in range(0, len(ordered_descendants), _SQLITE_ID_BATCH_SIZE):
+            chunk = ordered_descendants[start : start + _SQLITE_ID_BATCH_SIZE]
+            session.execute(
+                update(Artifact)
+                .where(Artifact.id.in_(chunk), Artifact.state == "current")
+                .values(state="stale")
             )
-            for child_id in child_ids:
-                child = session.get(Artifact, child_id)
-                if child is not None and child.state == "current":
-                    child.state = "stale"
-                pending.append(child_id)
+
+    @staticmethod
+    def _mark_descendants_stale(session: Session, artifact_id: str) -> None:
+        """Invalidate derived artifacts while preserving every file for review."""
+        ArtifactService._mark_descendants_stale_many(session, (artifact_id,))
 
     def invalidate_descendants(self, artifact_id: str) -> None:
         with self.database.session() as session:

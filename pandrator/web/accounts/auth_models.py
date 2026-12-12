@@ -100,6 +100,9 @@ class PasswordResetGrant(Base):
         ),
         nullable=False,
     )
+    # Indexed by migration 0095_foreign_key_indexes rather than Base.metadata
+    # because 0073_account_authentication enforces an exact pre-0095 index set
+    # when adopting early-created authentication tables.
     created_by_user_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey(

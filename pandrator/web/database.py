@@ -31,7 +31,7 @@ from .maintenance_threads import MaintenanceThread
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_HEAD = "0094_generation_run_takes"
+SCHEMA_HEAD = "0095_foreign_key_indexes"
 _WriteResult = TypeVar("_WriteResult")
 BACKGROUND_CHECKPOINT_SECONDS = 1.0
 # With background checkpoints a commit still checkpoints inline once the WAL
@@ -42,6 +42,11 @@ BACKGROUND_AUTOCHECKPOINT_PAGES = 10_000
 # restarts the log truncates it back to this size. Set on engine connections only;
 # raw sqlite3 connections (migrations, maintenance) leave it to the next app write.
 WAL_SIZE_LIMIT_BYTES = 8 * 1024 * 1024
+# WAL-safe durability and memory settings applied to SQLite engine connections.
+# synchronous=NORMAL is only enabled when PRAGMA journal_mode=WAL confirms WAL mode.
+SQLITE_SYNCHRONOUS = "NORMAL"
+SQLITE_CACHE_SIZE_KIB = 64_000
+SQLITE_TEMP_STORE = "MEMORY"
 DEFAULT_SLOW_WRITE_MS = 500.0
 SLOW_WRITE_ENVIRONMENT_VARIABLE = "PANDRATOR_SLOW_WRITE_MS"
 # Statements that take SQLite's single write lock. A transaction that only
@@ -220,9 +225,23 @@ def create_database_engine(path: Path, *, autocheckpoint_pages: int | None = Non
             cursor = dbapi_connection.cursor()
             try:
                 cursor.execute("PRAGMA foreign_keys = ON")
-                cursor.execute("PRAGMA journal_mode = WAL")
-                cursor.execute(f"PRAGMA journal_size_limit = {int(WAL_SIZE_LIMIT_BYTES)}")
                 cursor.execute("PRAGMA busy_timeout = 30000")
+                journal_mode_row = cursor.execute("PRAGMA journal_mode = WAL").fetchone()
+                journal_mode = (
+                    str(journal_mode_row[0]).strip().lower()
+                    if journal_mode_row is not None and journal_mode_row[0] is not None
+                    else ""
+                )
+                if journal_mode == "wal":
+                    cursor.execute(f"PRAGMA synchronous = {SQLITE_SYNCHRONOUS}")
+                else:
+                    logger.warning(
+                        "SQLite journal_mode=%s (expected wal); keeping default synchronous durability.",
+                        journal_mode or "unknown",
+                    )
+                cursor.execute(f"PRAGMA cache_size = -{int(SQLITE_CACHE_SIZE_KIB)}")
+                cursor.execute(f"PRAGMA temp_store = {SQLITE_TEMP_STORE}")
+                cursor.execute(f"PRAGMA journal_size_limit = {int(WAL_SIZE_LIMIT_BYTES)}")
                 if autocheckpoint_pages is not None:
                     cursor.execute(f"PRAGMA wal_autocheckpoint = {int(autocheckpoint_pages)}")
             finally:

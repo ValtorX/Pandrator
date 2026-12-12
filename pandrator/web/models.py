@@ -321,7 +321,7 @@ class TranslationProject(Base):
         ForeignKey("sessions.id", ondelete="RESTRICT"), nullable=False, unique=True
     )
     checkpoint_artifact_id: Mapped[str] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     source_content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     source_language: Mapped[str] = mapped_column(String(40), nullable=False)
@@ -344,7 +344,7 @@ class TranslationProjectBranch(Base):
     )
     target_language: Mapped[str] = mapped_column(String(40), nullable=False)
     source_checkpoint_artifact_id: Mapped[str] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     source_content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -396,6 +396,9 @@ class ProjectFolderMembership(Base):
     project_session_id: Mapped[str] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True
     )
+    # Indexed by migration 0095_foreign_key_indexes rather than Base.metadata
+    # because 0059_project_ownership drops this column via batch_alter_table
+    # without dropping an index first.
     project_id: Mapped[str] = mapped_column(
         ForeignKey(
             "projects.id",
@@ -502,12 +505,12 @@ class SourceRecord(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     session_id: Mapped[str] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+        ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     kind: Mapped[str] = mapped_column(String(48), nullable=False)
     display_name: Mapped[str] = mapped_column(String(255), nullable=False)
     artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
     external_path: Mapped[str | None] = mapped_column(Text)
     content_hash: Mapped[str | None] = mapped_column(String(128))
@@ -588,7 +591,7 @@ class WorkflowRun(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     session_id: Mapped[str] = mapped_column(
-        ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+        ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     preset: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
@@ -614,7 +617,7 @@ class StageRun(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ready")
     settings_hash: Mapped[str | None] = mapped_column(String(128))
     artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
     detail: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -651,7 +654,7 @@ class Job(Base):
         ForeignKey("sessions.id", ondelete="CASCADE"), index=True
     )
     workflow_run_id: Mapped[str | None] = mapped_column(
-        ForeignKey("workflow_runs.id", ondelete="CASCADE")
+        ForeignKey("workflow_runs.id", ondelete="CASCADE"), index=True
     )
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="queued", index=True
@@ -919,7 +922,7 @@ class DocumentRevision(Base):
         ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
     )
     parent_revision_id: Mapped[str | None] = mapped_column(
-        ForeignKey("document_revisions.id", ondelete="SET NULL")
+        ForeignKey("document_revisions.id", ondelete="SET NULL"), index=True
     )
     revision_number: Mapped[int] = mapped_column(Integer, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -1295,6 +1298,7 @@ performance_plan_entries_table = Table(
         "block_id",
         ForeignKey("generation_segments.id", ondelete="CASCADE"),
         primary_key=True,
+        index=True,
     ),
     Column(
         "entry_id",
@@ -1408,6 +1412,9 @@ generation_run_takes_table = Table(
         ForeignKey("generation_runs.id", ondelete="CASCADE"),
         primary_key=True,
     ),
+    # Indexed by migration 0095_foreign_key_indexes rather than Base.metadata
+    # so 0094_generation_run_takes fresh-database tests keep their exact
+    # pre-0095 index set.
     Column(
         "block_id",
         ForeignKey("generation_segments.id", ondelete="CASCADE"),
@@ -1611,7 +1618,7 @@ class OutputAssembly(Base):
         ForeignKey("jobs.id", ondelete="SET NULL"), index=True
     )
     artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     settings_json: Mapped[dict[str, Any]] = mapped_column(
@@ -1707,13 +1714,13 @@ class AgentRun(Base):
         ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     source_artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
     result_artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
     job_id: Mapped[str | None] = mapped_column(
-        ForeignKey("jobs.id", ondelete="SET NULL")
+        ForeignKey("jobs.id", ondelete="SET NULL"), index=True
     )
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="ready", index=True
@@ -2363,7 +2370,7 @@ class VoiceSample(Base):
         ForeignKey("voices.id", ondelete="CASCADE"), nullable=False, index=True
     )
     artifact_id: Mapped[str] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+        ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     transcript: Mapped[str | None] = mapped_column(Text)
     transcript_language: Mapped[str | None] = mapped_column(String(40))
@@ -2396,13 +2403,16 @@ class TrainingRun(Base):
         ForeignKey("jobs.id", ondelete="SET NULL"), unique=True
     )
     source_artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
+    # Indexed by migration 0095_foreign_key_indexes rather than Base.metadata
+    # because 0004_output_assembly_jobs drops this column via batch_alter_table
+    # without dropping an index first.
     source_text_artifact_id: Mapped[str | None] = mapped_column(
         ForeignKey("artifacts.id", ondelete="SET NULL")
     )
     output_artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
     model_name: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(
@@ -2454,7 +2464,7 @@ class UsageEvent(Base):
         ForeignKey("sessions.id", ondelete="SET NULL"), index=True
     )
     workflow_run_id: Mapped[str | None] = mapped_column(
-        ForeignKey("workflow_runs.id", ondelete="SET NULL")
+        ForeignKey("workflow_runs.id", ondelete="SET NULL"), index=True
     )
     job_id: Mapped[str | None] = mapped_column(
         ForeignKey("jobs.id", ondelete="SET NULL"), index=True
@@ -2501,10 +2511,10 @@ class ExportRecord(Base):
         ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     job_id: Mapped[str | None] = mapped_column(
-        ForeignKey("jobs.id", ondelete="SET NULL")
+        ForeignKey("jobs.id", ondelete="SET NULL"), index=True
     )
     artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="SET NULL")
+        ForeignKey("artifacts.id", ondelete="SET NULL"), index=True
     )
     options_json: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
@@ -2825,7 +2835,7 @@ class VoiceCollectionMember(Base):
     voice_key: Mapped[str] = mapped_column(String(1024), primary_key=True)
     voice_ref_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     managed_voice_id: Mapped[str | None] = mapped_column(
-        ForeignKey("voices.id", ondelete="CASCADE")
+        ForeignKey("voices.id", ondelete="CASCADE"), index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -2939,7 +2949,7 @@ class SoundItem(Base):
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     preferred_variant_id: Mapped[str | None] = mapped_column(
-        ForeignKey("sound_variants.id", ondelete="RESTRICT")
+        ForeignKey("sound_variants.id", ondelete="RESTRICT"), index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -2979,10 +2989,10 @@ class SoundVariant(Base):
         ForeignKey("sound_items.id", ondelete="RESTRICT")
     )
     job_id: Mapped[str | None] = mapped_column(
-        ForeignKey("jobs.id", ondelete="RESTRICT")
+        ForeignKey("jobs.id", ondelete="RESTRICT"), index=True
     )
     artifact_id: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.id", ondelete="RESTRICT")
+        ForeignKey("artifacts.id", ondelete="RESTRICT"), index=True
     )
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
     fingerprint: Mapped[str | None] = mapped_column(String(64))

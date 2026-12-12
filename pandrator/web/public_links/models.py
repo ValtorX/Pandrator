@@ -35,7 +35,9 @@ class ProjectLink(Base):
     project_id: Mapped[str] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"), index=True
     )
-    issuer_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    issuer_user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), index=True
+    )
     issuer_auth_revision: Mapped[int] = mapped_column(Integer)
     label: Mapped[str] = mapped_column(String(80))
     mode: Mapped[str] = mapped_column(String(32))

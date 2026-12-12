@@ -24,6 +24,7 @@ class WorkspaceInvitation(Base):
         ),
         Index("ix_workspace_invitations_user_created", "user_id", "created_at"),
         Index("ix_workspace_invitations_workspace_state", "workspace_id", "state"),
+        Index("ix_workspace_invitations_invited_by_user_id", "invited_by_user_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
