@@ -119,23 +119,70 @@ async function bumpCastRevision(page: Page, id: string) {
   return bump;
 }
 
+type VoiceSetupTtsOverride = Partial<{
+  service: string;
+  model: string;
+  voice: string;
+}>;
+
 // Hold the Voices card's setup reloads while `hold.on` is set. Saving the cast
 // reports a flow change, so the card reloads its setup and hands the panel the
-// same service and model again; holding the answer lets it land at a chosen
-// moment instead of whenever the network delivers it. With `hold.model` set,
-// the held answers carry that model instead. `release()` answers every held
-// reload and resolves once each answer has reached the page.
+// same service, model and project voice again; holding the answer lets it land
+// at a chosen moment instead of whenever the network delivers it. With
+// `hold.tts` set, the held answers carry those TTS fields instead. `release()`
+// answers every held reload and resolves once each answer has been parsed by
+// the page and its queued tasks have run.
 async function holdVoiceSetup(page: Page, id: string) {
-  const held: (() => void)[] = [];
-  const answered: Promise<unknown>[] = [];
+  const voiceSetupPath = `/api/v1/sessions/${id}/voice-setup`;
+  await page.addInitScript((targetPath: string) => {
+    const state = { applied: 0 };
+    const send = window.fetch;
+    Object.assign(window, { e2eVoiceSetupApplied: state });
+    window.fetch = (input, init) => {
+      const url = new URL(
+        input instanceof Request ? input.url : String(input),
+        location.href
+      );
+      const method = (
+        init?.method ?? (input instanceof Request ? input.method : 'GET')
+      ).toUpperCase();
+      const pending = send.call(window, input, init);
+      if (method !== 'GET' || url.pathname !== targetPath) return pending;
+      return pending.then((response) => {
+        const readJson = response.json.bind(response);
+        response.json = async () => {
+          const value = await readJson();
+          state.applied++;
+          return value;
+        };
+        return response;
+      });
+    };
+  }, voiceSetupPath);
+
+  const applied = () =>
+    page.evaluate(
+      () =>
+        (window as unknown as { e2eVoiceSetupApplied: { applied: number } })
+          .e2eVoiceSetupApplied.applied
+    );
+
+  const held: (() => Promise<void>)[] = [];
   const hold = {
     on: false,
-    model: undefined as string | undefined,
+    tts: undefined as VoiceSetupTtsOverride | undefined,
     held,
     async release() {
+      const before = await applied();
+      const pending = held.splice(0);
       hold.on = false;
-      for (const answer of held.splice(0)) answer();
-      await Promise.all(answered.splice(0));
+      await Promise.all(pending.map((answer) => answer()));
+      if (pending.length) {
+        await expect
+          .poll(applied)
+          .toBeGreaterThanOrEqual(before + pending.length);
+        await drainPageTasks(page);
+      }
     }
   };
   await page.route(
@@ -144,17 +191,49 @@ async function holdVoiceSetup(page: Page, id: string) {
       if (!hold.on || route.request().method() !== 'GET')
         return route.fallback();
       const request = route.request();
-      answered.push(
-        request.response().then((response) => response?.finished())
-      );
-      await new Promise<void>((resolve) => held.push(resolve));
-      if (hold.model === undefined) return route.fallback();
-      const response = await route.fetch();
-      const json = await response.json();
-      await route.fulfill({
-        response,
-        json: { ...json, tts: { ...json.tts, model: hold.model } }
+      let resolveGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        resolveGate = resolve;
       });
+      let resolveRouted!: () => void;
+      let rejectRouted!: (error: unknown) => void;
+      const routed = new Promise<void>((resolve, reject) => {
+        resolveRouted = resolve;
+        rejectRouted = reject;
+      });
+      held.push(async () => {
+        const responsePromise = request.response();
+        resolveGate();
+        await routed;
+        const response = await responsePromise;
+        if (!response || !response.ok()) {
+          throw new Error(
+            `Held voice-setup reload failed: ${response ? response.status() : 'no response'}`
+          );
+        }
+        const failure = await response.finished();
+        if (failure) throw failure;
+      });
+      await gate;
+      try {
+        if (hold.tts === undefined) {
+          await route.fallback();
+        } else {
+          const response = await route.fetch();
+          if (!response.ok()) {
+            await route.fulfill({ response });
+          } else {
+            const json = await response.json();
+            await route.fulfill({
+              response,
+              json: { ...json, tts: { ...json.tts, ...hold.tts } }
+            });
+          }
+        }
+        resolveRouted();
+      } catch (error) {
+        rejectRouted(error);
+      }
     }
   );
   return hold;
@@ -287,7 +366,10 @@ test('collapsing the cast drops a pending comparison', async ({ page }) => {
 // Save while the recast dialog opens, hold the Voices card's setup reload,
 // check that nothing compares while the dialog is open, then cancel it and
 // wait for the held comparison. Returns with the reload still held.
-async function cancelRecastWithSetupHeld(page: Page, model?: string) {
+async function cancelRecastWithSetupHeld(
+  page: Page,
+  tts?: VoiceSetupTtsOverride
+) {
   const id = await createAudiobookSession(page);
   const sent = await countPreviews(page, [
     {
@@ -301,7 +383,7 @@ async function cancelRecastWithSetupHeld(page: Page, model?: string) {
     }
   ]);
   const setup = await holdVoiceSetup(page, id);
-  setup.model = model;
+  setup.tts = tts;
   const card = await openMultiVoiceCast(page, id);
   await expect.poll(sent.panel).toBe(1);
   await expect(card.getByText(COMPARING)).toHaveCount(0);
@@ -336,36 +418,43 @@ async function cancelRecastWithSetupHeld(page: Page, model?: string) {
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect.poll(sent.panel).toBe(2);
-  return { sent, setup };
+  await expect(card.getByText(COMPARING)).toHaveCount(0);
+  return { card, sent, setup };
 }
 
 test('a comparison due while the recast dialog is open waits for it to close', async ({
   page
 }) => {
-  const { sent, setup } = await cancelRecastWithSetupHeld(page);
+  const { card, sent, setup } = await cancelRecastWithSetupHeld(page);
 
   // The setup reload answers only now, after the held comparison has run. The
-  // service and model are unchanged, so it must not compare a third time.
+  // service, model and project voice are unchanged, so it must not compare a
+  // third time.
   await setup.release();
-  await drainPageTasks(page);
+  await expect(card.getByText(COMPARING)).toHaveCount(0);
   await page.clock.runFor(SETTLE_MS * 3);
   expect(await sent.all()).toEqual({ panel: 2, dialog: 1 });
 });
 
-test('a setup reload that changes the model compares once after it settles', async ({
-  page
-}) => {
-  const { sent, setup } = await cancelRecastWithSetupHeld(
-    page,
-    'e2e-changed-model'
-  );
+for (const [field, tts] of [
+  ['model', { model: 'e2e-changed-model' }],
+  ['service', { service: 'e2e-changed-service' }],
+  ['project voice', { voice: 'e2e-changed-voice' }]
+] as const) {
+  test(`a setup reload that changes the ${field} compares once after it settles`, async ({
+    page
+  }) => {
+    const { card, sent, setup } = await cancelRecastWithSetupHeld(page, tts);
 
-  await setup.release();
-  await drainPageTasks(page);
-  await page.clock.runFor(SETTLE_MS - 1);
-  expect(await sent.panel()).toBe(2);
-  await page.clock.runFor(1);
-  await expect.poll(sent.panel).toBe(3);
-  await page.clock.runFor(SETTLE_MS * 3);
-  expect(await sent.all()).toEqual({ panel: 3, dialog: 1 });
-});
+    await setup.release();
+    await expect(card.getByText(COMPARING)).toBeVisible();
+    await page.clock.runFor(SETTLE_MS - 1);
+    expect(await sent.panel()).toBe(2);
+    await expect(card.getByText(COMPARING)).toBeVisible();
+    await page.clock.runFor(1);
+    await expect.poll(sent.panel).toBe(3);
+    await expect(card.getByText(COMPARING)).toHaveCount(0);
+    await page.clock.runFor(SETTLE_MS * 3);
+    expect(await sent.all()).toEqual({ panel: 3, dialog: 1 });
+  });
+}

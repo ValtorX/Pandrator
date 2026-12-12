@@ -100,8 +100,11 @@
     new Map((impact?.selectors ?? []).map((item) => [item.key, item]))
   );
   // A parent that re-assigns its settings object re-runs a prop getter even
-  // when the service and model are unchanged; only a changed value compares.
-  const impactInputs = $derived(JSON.stringify([service, model, revision]));
+  // when the service, model and project voice are unchanged; only a changed
+  // value compares.
+  const impactInputs = $derived(
+    JSON.stringify([service, model, sessionVoice, revision])
+  );
   $effect(() => {
     void impactInputs;
     const ready = loaded && open;
