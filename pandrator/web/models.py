@@ -1186,8 +1186,23 @@ class GenerationRun(Base):
     settings_snapshot_json: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
     )
-    audio_version_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    audio_version_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     settings_hash: Mapped[str | None] = mapped_column(String(128))
+    estimate_service: Mapped[str | None] = mapped_column(String(128))
+    estimate_model: Mapped[str | None] = mapped_column(String(255))
+    estimate_concurrency: Mapped[int | None] = mapped_column(Integer)
+    interrupted_generation_run_id: Mapped[str | None] = mapped_column(
+        String(64), index=True
+    )
+    settings_snapshot_hash: Mapped[str | None] = mapped_column(String(64))
+    has_audio_version: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    run_summary_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
@@ -1316,6 +1331,11 @@ performance_plan_entries_table = Table(
 # its alignment group (which depends on the neighbours) and whether that
 # revision lists it as removed. A new revision that changes one block writes one
 # block row and a new list, not a copy of every block.
+# Migration 0096 owns the SQLite partial expression index
+# ``ix_generation_segments_plan_boundary_flags`` on ``(plan_id, id)`` WHERE
+# ``json_type(speech_block_provenance_json, '$.risk_flags') = 'array' AND
+# json_array_length(speech_block_provenance_json, '$.risk_flags') > 0`` so
+# ``Base.metadata`` stays portable across dialects and pre-0096 tests.
 generation_blocks_table = Table(
     "generation_segments",
     Base.metadata,
@@ -1378,6 +1398,12 @@ generation_revision_blocks_table = Table(
     Column("removed", Boolean, nullable=False, default=False),
     UniqueConstraint(
         "revision_id", "ordinal", name="uq_generation_revision_block_ordinal"
+    ),
+    Index(
+        "ix_generation_revision_blocks_rev_removed_ordinal",
+        "revision_id",
+        "removed",
+        "ordinal",
     ),
 )
 

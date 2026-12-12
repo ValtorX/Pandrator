@@ -6,8 +6,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy import CompoundSelect, Subquery, func, literal, select, tuple_, union_all
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
+from .generation_run_summary import has_pending_snapshot_change
 from .models import (
     AudioTake,
     GenerationRun,
@@ -113,7 +114,14 @@ def answering_run(session: Session, run: GenerationRun) -> GenerationRun:
     """
     if run.output_generation_run_id is None:
         return run
-    output = session.get(GenerationRun, run.output_generation_run_id)
+    output = session.get(
+        GenerationRun,
+        run.output_generation_run_id,
+        options=[
+            defer(GenerationRun.settings_snapshot_json),
+            defer(GenerationRun.audio_version_json),
+        ],
+    )
     if (
         output is None
         or output.session_id != run.session_id
@@ -186,12 +194,30 @@ def resolve_generation_run_take_ids(
         )
     }
 
+    if run.operation != "regenerate" or run.output_generation_run_id is not None:
+        return selected
+    if scoped_ids is not None and all(sid in selected for sid in scoped_ids):
+        return selected
+    summary = run.run_summary_json
+    if not has_pending_snapshot_change(run) and isinstance(summary, Mapping):
+        if (
+            "has_nonempty_request_segment_ids" in summary
+            and not summary["has_nonempty_request_segment_ids"]
+        ):
+            return selected
+        if (
+            "has_request_segment_ids" in summary
+            and not summary["has_request_segment_ids"]
+        ):
+            return selected
+        if (
+            "has_selection_guards" in summary
+            and not summary["has_selection_guards"]
+        ):
+            return selected
+
     snapshot = run.settings_snapshot_json
-    if not (
-        run.operation == "regenerate"
-        and run.output_generation_run_id is None
-        and isinstance(snapshot, Mapping)
-    ):
+    if not isinstance(snapshot, Mapping):
         return selected
 
     requested_ids = snapshot.get("generation_request_segment_ids")

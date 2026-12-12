@@ -340,7 +340,7 @@ def test_sqlite_non_wal_journal_mode_does_not_downgrade_synchronous(
 def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_HEAD == "0095_foreign_key_indexes"
+    assert SCHEMA_HEAD == "0096_generation_read_summary_columns"
     fresh = tmp_path / "fresh.sqlite3"
     assert ScriptDirectory.from_config(_alembic_config(fresh)).get_current_head() == SCHEMA_HEAD
     upgrade_database(fresh)
@@ -448,11 +448,13 @@ def test_0095_downgrade_and_idempotent_reupgrade_preserve_rows_and_prior_indexes
         expected_new_by_table.setdefault(table_name, set()).add(index_name)
 
     cfg = _alembic_config(db_path)
+    command.downgrade(cfg, "0095_foreign_key_indexes")
+    indexes_at_0095 = _all_explicit_indexes(db_path)
     command.downgrade(cfg, "0094_generation_run_takes")
     indexes_at_0094 = _all_explicit_indexes(db_path)
-    for table_name, head_names in indexes_at_head.items():
+    for table_name, names_0095 in indexes_at_0095.items():
         removed = expected_new_by_table.get(table_name, set())
-        assert indexes_at_0094[table_name] == head_names - removed
+        assert indexes_at_0094[table_name] == names_0095 - removed
     assert len(_unindexed_foreign_keys(db_path)) == len(EXPECTED_0095_INDEXES)
 
     # Re-upgrade twice (once normally, once after stamping back to 0094 to prove idempotency).

@@ -816,7 +816,15 @@ def freeze_cast_snapshot(
 
     segment_references = _segment_references or {}
     if _segment_references is None and uses_segment_speech_references(settings):
-        segment_references = SegmentSpeechReferenceIndex(session).for_revision(plan.session_id, revision_id)
+        reference_index_lookup = SegmentSpeechReferenceIndex(session)
+        if _freeze_segment_ids is not None:
+            segment_references = reference_index_lookup.for_segments(
+                plan.session_id, _freeze_segment_ids
+            )
+        else:
+            segment_references = reference_index_lookup.for_revision(
+                plan.session_id, revision_id
+            )
     entries, resolutions = {}, {}
     current_resolutions: dict[str, dict[str, Any]] = {}
     live_resolutions: dict[str, dict[str, Any]] = {}

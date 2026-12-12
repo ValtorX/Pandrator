@@ -18,7 +18,7 @@ from typing import Any, ClassVar, TypeGuard
 
 from flask import g, has_request_context
 from sqlalchemy import and_, delete, false, func, or_, select, update
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, defer
 from sqlalchemy.sql.elements import ColumnElement
 
 from pandrator.logic.dubbing.repair_markers import EARLY_REPAIR_MARKER_KEY
@@ -408,7 +408,12 @@ class JobQueue:
             # completed root named in its payload. Close every unfinished
             # child so a failure or cancellation cannot leave one queued.
             children = session.scalars(
-                select(GenerationRun).where(
+                select(GenerationRun)
+                .options(
+                    defer(GenerationRun.settings_snapshot_json),
+                    defer(GenerationRun.audio_version_json),
+                )
+                .where(
                     GenerationRun.job_id == job.id,
                     GenerationRun.status.in_(self.GENERATION_ACTIVE_STATUSES),
                 )
@@ -426,7 +431,12 @@ class JobQueue:
         if not run_id:
             return
         run = session.scalar(
-            select(GenerationRun).where(
+            select(GenerationRun)
+            .options(
+                defer(GenerationRun.settings_snapshot_json),
+                defer(GenerationRun.audio_version_json),
+            )
+            .where(
                 GenerationRun.id == run_id,
                 GenerationRun.job_id == job.id,
                 GenerationRun.status.in_(self.GENERATION_ACTIVE_STATUSES),
@@ -450,6 +460,10 @@ class JobQueue:
             return
         pairs = session.execute(
             select(GenerationRun, Job)
+            .options(
+                defer(GenerationRun.settings_snapshot_json),
+                defer(GenerationRun.audio_version_json),
+            )
             .join(Job, GenerationRun.job_id == Job.id)
             .where(
                 GenerationRun.job_id.in_(job_ids),
@@ -469,6 +483,10 @@ class JobQueue:
 
         pairs = session.execute(
             select(GenerationRun, Job)
+            .options(
+                defer(GenerationRun.settings_snapshot_json),
+                defer(GenerationRun.audio_version_json),
+            )
             .outerjoin(Job, GenerationRun.job_id == Job.id)
             .where(GenerationRun.status.in_(self.GENERATION_ACTIVE_STATUSES))
         ).all()

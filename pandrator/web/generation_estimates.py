@@ -9,8 +9,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from pandrator.logic.tts_service_identity import normalize_service_id
-
+from .generation_run_summary import settings_pace_key
 from .model_base import as_utc
 from .models import AudioTake, GenerationRun, Project, SessionRecord
 
@@ -20,21 +19,6 @@ HISTORY_RUNS = 3
 HISTORY_TAKE_LIMIT = 2_000
 #: Completed runs this recent are the only ones considered.
 _HISTORY_RUN_SCAN = 20
-
-
-def _settings_pace_key(settings: dict[str, Any]) -> tuple[str, str, str] | None:
-    """The route attributes that change how long one block takes."""
-
-    tts = settings.get("tts") if isinstance(settings.get("tts"), dict) else settings
-    if not isinstance(tts, dict):
-        return None
-    service = normalize_service_id(tts.get("service") or tts.get("tts_service"))
-    model = str(tts.get("model") or tts.get("xtts_model") or "").strip().lower()
-    try:
-        concurrency = str(int(tts.get("tts_concurrent_requests") or 1))
-    except (TypeError, ValueError):
-        concurrency = "1"
-    return service, model, concurrency
 
 
 def _seconds_per_block(moments: list[datetime], concurrency: int) -> float | None:
@@ -107,14 +91,16 @@ def plan_time_estimate(
     unknown = {"estimated_seconds": None, "estimate_basis": "no_history"}
     if blocks is None or blocks < 1:
         return unknown
-    wanted = _settings_pace_key(settings)
+    wanted = settings_pace_key(settings)
     if wanted is None:
         return unknown
     recent = list(
         session.execute(
             select(
                 GenerationRun.id,
-                GenerationRun.settings_snapshot_json,
+                GenerationRun.estimate_service,
+                GenerationRun.estimate_model,
+                GenerationRun.estimate_concurrency,
                 GenerationRun.created_at,
             )
             .join(SessionRecord, SessionRecord.id == GenerationRun.session_id)
@@ -122,7 +108,7 @@ def plan_time_estimate(
             .where(
                 Project.workspace_id == workspace_id,
                 GenerationRun.status == "completed",
-                GenerationRun.settings_snapshot_json.is_not(None),
+                GenerationRun.estimate_service.is_not(None),
             )
             .order_by(GenerationRun.created_at.desc())
             .limit(_HISTORY_RUN_SCAN)
@@ -131,11 +117,11 @@ def plan_time_estimate(
     matching = [
         str(row.id)
         for row in recent
-        if _settings_pace_key(row.settings_snapshot_json or {}) == wanted
+        if (row.estimate_service, row.estimate_model, row.estimate_concurrency) == wanted
     ][:HISTORY_RUNS]
     if not matching:
         return unknown
-    pace = _run_pace(session, matching, int(wanted[2]))
+    pace = _run_pace(session, matching, wanted[2])
     if pace is None:
         return unknown
     seconds = round(float(pace["seconds_per_block"]) * blocks, 1)

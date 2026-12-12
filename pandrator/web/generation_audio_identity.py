@@ -603,6 +603,7 @@ class AudioIdentityContext:
                         self.session, revision_id, pinned, self._service_config_cache,
                         _settings_copy=self._copy_inspection_settings,
                         _voice_reference_index=self.voices if self._voice_references_loaded else None,
+                        _segment_reference_index=self._segment_references,
                         _freeze_segment_ids=self._cast_segment_ids,
                         _parsed_markup=self._parsed_markup,
                     )
@@ -797,12 +798,18 @@ class AudioIdentityContext:
                 # A frozen choice, including inheritance, outranks mutable
                 # legacy columns and today's saved selection.
                 binding = deepcopy(entry["voice_binding"])
-            elif self._segment_references_apply():
+            elif not segment.removed and self._segment_references_apply():
                 if self._segment_references is None:
                     self._segment_references = SegmentSpeechReferenceIndex(self.session)
-                saved_references = self._segment_references.for_revision(
-                    self._session_ids_by_revision[segment.plan_revision_id], segment.plan_revision_id,
-                )
+                seg_session_id = self._session_ids_by_revision[segment.plan_revision_id]
+                if self._cast_segment_ids is not None:
+                    saved_references = self._segment_references.for_segments(
+                        seg_session_id, self._cast_segment_ids,
+                    )
+                else:
+                    saved_references = self._segment_references.for_revision(
+                        seg_session_id, segment.plan_revision_id,
+                    )
                 saved_segment = saved_references.get(slot_key) if slot_key is not None else None
                 if saved_segment is not None:
                     binding = deepcopy(saved_segment.selector)

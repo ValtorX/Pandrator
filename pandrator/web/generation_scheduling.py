@@ -7,11 +7,19 @@ services or editorial audio propagation.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Protocol
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
+from .generation_run_summary import (
+    has_pending_snapshot_change,
+    run_has_audio_version,
+    run_request_segment_ids,
+    run_tts_resource_keys,
+)
 from .models import GenerationRun, Job, utcnow
 from .resource_keys import tts_resource_keys
 
@@ -43,7 +51,7 @@ def canonical_regeneration_root(
     """
     current = source_run
     visited: set[str] = set()
-    while current.operation == "regenerate" and current.audio_version_json is None:
+    while current.operation == "regenerate" and not run_has_audio_version(current):
         if current.id in visited:
             raise ValueError("The generation regeneration lineage contains a cycle.")
         visited.add(current.id)
@@ -52,7 +60,14 @@ def canonical_regeneration_root(
             # Regeneration on an edited plan can legitimately be an
             # independent output with no same-plan full-generation root.
             break
-        parent = session.get(GenerationRun, parent_id)
+        parent = session.get(
+            GenerationRun,
+            parent_id,
+            options=[
+                defer(GenerationRun.settings_snapshot_json),
+                defer(GenerationRun.audio_version_json),
+            ],
+        )
         if (
             parent is None
             or parent.session_id != session_id
@@ -113,12 +128,15 @@ def regeneration_baton_descendants(
         visited.update(parent_ids)
         descendants = list(
             session.scalars(
-                select(GenerationRun).where(
+                select(GenerationRun)
+                .options(
+                    defer(GenerationRun.settings_snapshot_json),
+                    defer(GenerationRun.audio_version_json),
+                )
+                .where(
                     (
                         GenerationRun.source_generation_run_id.in_(parent_ids)
-                        | GenerationRun.settings_snapshot_json["interrupted_generation_run_id"]
-                        .as_string()
-                        .in_(parent_ids)
+                        | GenerationRun.interrupted_generation_run_id.in_(parent_ids)
                     ),
                     GenerationRun.operation == "regenerate",
                 )
@@ -147,17 +165,36 @@ def generation_resource_keys(session_id: str, snapshot: dict[str, Any]) -> list[
 
 def interrupted_run_id(run: GenerationRun) -> str | None:
     """Scheduling ownership is distinct from the output's immutable revision."""
-    return (run.settings_snapshot_json or {}).get(
-        "interrupted_generation_run_id"
-    ) or run.source_generation_run_id
+    if has_pending_snapshot_change(run):
+        snapshot = run.settings_snapshot_json
+        if isinstance(snapshot, Mapping):
+            raw = snapshot.get("interrupted_generation_run_id")
+            if isinstance(raw, str) and raw:
+                return raw
+        state = sa_inspect(run, raiseerr=False)
+        if (
+            state is not None
+            and state.persistent
+            and not state.attrs["interrupted_generation_run_id"].history.has_changes()
+        ):
+            return run.source_generation_run_id
+    if run.interrupted_generation_run_id:
+        return run.interrupted_generation_run_id
+    if run.run_summary_json is None:
+        snapshot = run.settings_snapshot_json
+        if isinstance(snapshot, Mapping):
+            raw = snapshot.get("interrupted_generation_run_id")
+            if isinstance(raw, str) and raw:
+                return raw
+    return run.source_generation_run_id
 
 
 def resume_segment_ids(session: Session, run: GenerationRun) -> list[str]:
     """Resume the original request, not every row of a targeted output plan."""
 
-    snapshot = run.settings_snapshot_json or {}
-    if "generation_request_segment_ids" in snapshot:
-        return list(snapshot["generation_request_segment_ids"] or [])
+    has_req, req_ids = run_request_segment_ids(run)
+    if has_req:
+        return req_ids
     job = session.get(Job, run.job_id) if run.job_id else None
     return list((job.payload_json or {}).get("segment_ids") or []) if job else []
 
@@ -173,7 +210,18 @@ def release_interrupted_run(
     if not child.resume_source_on_completion:
         return None
     source_id = interrupted_run_id(child)
-    source = session.get(GenerationRun, source_id) if source_id else None
+    source = (
+        session.get(
+            GenerationRun,
+            source_id,
+            options=[
+                defer(GenerationRun.settings_snapshot_json),
+                defer(GenerationRun.audio_version_json),
+            ],
+        )
+        if source_id
+        else None
+    )
     if source is None or source.session_id != child.session_id:
         return None
 
@@ -185,6 +233,10 @@ def release_interrupted_run(
     # finish before the full run's temporary pause is released.
     sibling = session.scalar(
         select(GenerationRun)
+        .options(
+            defer(GenerationRun.settings_snapshot_json),
+            defer(GenerationRun.audio_version_json),
+        )
         .where(
             GenerationRun.id != child.id,
             GenerationRun.session_id == source.session_id,
@@ -192,10 +244,7 @@ def release_interrupted_run(
             GenerationRun.cancel_requested.is_(False),
             GenerationRun.status.in_(("queued", "running")),
             (GenerationRun.source_generation_run_id == source.id)
-            | (
-                GenerationRun.settings_snapshot_json["interrupted_generation_run_id"].as_string()
-                == source.id
-            ),
+            | (GenerationRun.interrupted_generation_run_id == source.id),
         )
         .order_by(GenerationRun.sequence_number.desc())
     )
@@ -243,9 +292,7 @@ def enqueue_generation_resume(
         "generation.run",
         payload,
         session_id=run.session_id,
-        resource_keys=generation_resource_keys(
-            run.session_id, dict(run.settings_snapshot_json or {})
-        ),
+        resource_keys=run_tts_resource_keys(run),
     )
     run.job_id = job.id
     return job

@@ -24,6 +24,7 @@ from .export_subtitle_selection import (
     collect_export_roles,
     resolve_subtitle_track_snapshot,
 )
+from .generation_run_summary import run_has_audio_version
 from .models import (
     Artifact,
     GenerationRun,
@@ -202,7 +203,7 @@ def resolve_export_inputs(
                 raise ValueError(
                     "The selected generation run does not belong to this session."
                 )
-            if generation_run.status != "completed" and generation_run.audio_version_json is None:
+            if generation_run.status != "completed" and not run_has_audio_version(generation_run):
                 raise ValueError(
                     "Only a completed generation run can be exported."
                 )

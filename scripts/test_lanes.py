@@ -956,6 +956,7 @@ TEST_LANES: dict[str, tuple[str, ...]] = {
         "tests/test_dispatch_short_transactions.py",
         "tests/test_export_subtitle_selection.py",
         "tests/test_export_subtitle_issues.py",
+        "tests/test_generation_reads_and_snapshots.py",
         "tests/test_installed_wheel_upgrade.py",
         "tests/test_job_resource_scheduling.py",
         "tests/test_job_storage_wait.py",

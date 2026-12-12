@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, select
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer, load_only
 
 from pandrator.runtime import DataPaths
 
@@ -25,6 +25,7 @@ from .generation_run_selection import (
     resolve_generation_run_take_ids,
     run_take_candidates,
 )
+from .generation_run_summary import run_has_audio_version, run_settings_snapshot_hash
 from .jobs import JobQueue
 from .models import (
     Artifact,
@@ -87,7 +88,7 @@ def _direction_source_hash(segment: GenerationSegment) -> str:
 
 
 def _run_settings_snapshot_hash(run: GenerationRun) -> str:
-    return stable_hash(run.settings_snapshot_json or {})
+    return run_settings_snapshot_hash(run)
 
 
 def comparison_export_selection_hash(payload: dict[str, Any]) -> str:
@@ -112,9 +113,17 @@ def _require_session(session, session_id: str) -> SessionRecord:
 
 
 def _require_run(session, session_id: str, run_id: str) -> tuple[GenerationRun, GenerationPlanRevision]:
-    run = session.scalar(select(GenerationRun).where(
-        GenerationRun.id == run_id, GenerationRun.session_id == session_id,
-    ))
+    run = session.scalar(
+        select(GenerationRun)
+        .options(
+            defer(GenerationRun.settings_snapshot_json),
+            defer(GenerationRun.audio_version_json),
+        )
+        .where(
+            GenerationRun.id == run_id,
+            GenerationRun.session_id == session_id,
+        )
+    )
     if run is None or run.session_id != session_id:
         raise KeyError(run_id)
     revision = session.scalar(select(GenerationPlanRevision)
@@ -180,7 +189,11 @@ def _select_regular_take(
         .join(AudioTake, AudioTake.id == candidates.c.take_id)
         .join(GenerationRun, GenerationRun.id == candidates.c.run_id)
         .outerjoin(Artifact, artifact_scope)
-        .options(load_only(*COMPARISON_AUDIO_FIELDS, raiseload=True))
+        .options(
+            defer(GenerationRun.settings_snapshot_json),
+            defer(GenerationRun.audio_version_json),
+            load_only(*COMPARISON_AUDIO_FIELDS, raiseload=True),
+        )
         .where(candidates.c.segment_id == segment.id, candidates.c.take_id == wanted_take_id))
     # One row in both cases: a take one run produced and a later run lists is
     # two candidates, and the ranked order says which run is the origin.
@@ -222,7 +235,14 @@ def _guarded_origin(session, take: AudioTake, answering: GenerationRun) -> Gener
     """The run that made a guarded take, if it is a fair origin; else the holder."""
     if take.generation_run_id is None:
         return answering
-    maker = session.get(GenerationRun, take.generation_run_id)
+    maker = session.get(
+        GenerationRun,
+        take.generation_run_id,
+        options=[
+            defer(GenerationRun.settings_snapshot_json),
+            defer(GenerationRun.audio_version_json),
+        ],
+    )
     if (
         maker is None
         or maker.session_id != answering.session_id
@@ -320,7 +340,6 @@ def _descriptor(
     )
     del path
     direction_source_refs = _direction_source_refs(segment)
-    run_settings = dict(origin_run.settings_snapshot_json or {})
     return {
         "ordinal": ordinal,
         "generation_run_id": selected_run.id,
@@ -351,7 +370,7 @@ def _descriptor(
         "origin_run_operation": origin_run.operation,
         "origin_source_generation_run_id": origin_run.source_generation_run_id,
         "origin_run_settings_hash": origin_run.settings_hash,
-        "origin_run_settings_snapshot_hash": stable_hash(run_settings),
+        "origin_run_settings_snapshot_hash": _run_settings_snapshot_hash(origin_run),
         "artifact_id": artifact.id,
         "artifact_relative_path": managed_relative_path,
         "artifact_content_hash": artifact.content_hash,
@@ -377,14 +396,19 @@ def prepare_comparison_export(
                 session, session_id, requested["generation_run_id"]
             )
             segment = _require_segment(session, requested["segment_id"], revision.id)
-            run_audio_version = run.audio_version_json
-            is_recast = bool(
-                isinstance(run_audio_version, dict)
-                and run_audio_version.get("version") == 1
-                and run_audio_version.get("kind") == "recast"
-            )
-            if run_audio_version is not None and not is_recast:
-                raise ValueError("The selected generation run has an invalid audio-version selection.")
+            if run_has_audio_version(run):
+                run_audio_version = run.audio_version_json
+                is_recast = bool(
+                    isinstance(run_audio_version, dict)
+                    and run_audio_version.get("version") == 1
+                    and run_audio_version.get("kind") == "recast"
+                )
+                if not is_recast:
+                    raise ValueError(
+                        "The selected generation run has an invalid audio-version selection."
+                    )
+            else:
+                is_recast = False
             recast_selection_hash = None
             if is_recast:
                 selection, pinned_rows = audio_version_assembly_selection(
@@ -502,7 +526,18 @@ def revalidate_comparison_export_in_session(
             raise ValueError("The comparison export source selection changed after it was prepared.")
 
         side = str(descriptor.get("audio_version_side") or "")
-        recast = isinstance(run.audio_version_json, dict) and run.audio_version_json.get("kind") == "recast"
+        if run_has_audio_version(run):
+            run_audio_version = run.audio_version_json
+            recast = bool(
+                isinstance(run_audio_version, dict)
+                and run_audio_version.get("kind") == "recast"
+            )
+            if not recast:
+                raise ValueError(
+                    "The selected generation run has an invalid audio-version selection."
+                )
+        else:
+            recast = False
         if recast:
             cache_key = (run.id, side)
             selection = recast_cache.get(cache_key)
@@ -535,7 +570,7 @@ def revalidate_comparison_export_in_session(
                 or origin_run.operation != descriptor.get("origin_run_operation")
                 or origin_run.source_generation_run_id != descriptor.get("origin_source_generation_run_id")
                 or origin_run.settings_hash != descriptor.get("origin_run_settings_hash")
-                or stable_hash(origin_run.settings_snapshot_json or {}) != descriptor.get("origin_run_settings_snapshot_hash")
+                or _run_settings_snapshot_hash(origin_run) != descriptor.get("origin_run_settings_snapshot_hash")
             ):
                 raise ValueError("The pinned recast take provenance changed after it was prepared.")
             if descriptor.get("requested_take_id") and descriptor.get("requested_take_id") != take.id:
@@ -565,7 +600,7 @@ def revalidate_comparison_export_in_session(
                 or origin_run.operation != descriptor.get("origin_run_operation")
                 or origin_run.source_generation_run_id != descriptor.get("origin_source_generation_run_id")
                 or origin_run.settings_hash != descriptor.get("origin_run_settings_hash")
-                or stable_hash(origin_run.settings_snapshot_json or {}) != descriptor.get("origin_run_settings_snapshot_hash")
+                or _run_settings_snapshot_hash(origin_run) != descriptor.get("origin_run_settings_snapshot_hash")
             ):
                 raise ValueError("The selected comparison take changed after it was prepared.")
 

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .generation_run_summary import run_has_audio_version_sql
 from .jobs import JobQueue
 from .models import Artifact, GenerationRun, Job, OutputAssembly, utcnow
 
@@ -66,17 +65,20 @@ def mark_output_assemblies_stale(
             run_filter = OutputAssembly.generation_run_id.in_(later_run_ids)
         filters.append((OutputAssembly.generation_run_id.is_(None)) | run_filter)
     records = list(session.scalars(select(OutputAssembly).where(*filters)).all())
-    # One column read for every assembly's run, not one run row each: this runs
-    # once per published take, and a run row holds a whole settings snapshot.
-    audio_versions: dict[str, Any] = {}
+    # One 1-byte presence check per assembly's run, not the full JSON blob:
+    # this runs once per published take, and audio_version_json can be megabytes.
+    audio_versions: dict[str, bool] = {}
     run_ids = sorted({record.generation_run_id for record in records if record.generation_run_id})
     for offset in range(0, len(run_ids), 500):
         audio_versions.update(
-            session.execute(
-                select(GenerationRun.id, GenerationRun.audio_version_json).where(
+            (str(run_id), bool(has_av))
+            for run_id, has_av in session.execute(
+                select(GenerationRun.id, run_has_audio_version_sql()).where(
                     GenerationRun.id.in_(run_ids[offset : offset + 500])
                 )
-            ).tuples().all()
+            )
+            .tuples()
+            .all()
         )
     for record in records:
         if audio_versions.get(record.generation_run_id or ""):

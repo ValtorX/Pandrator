@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, defer
 
 from .artifacts import ArtifactService, PreparedArtifactRegistration
+from .generation_run_summary import run_has_audio_version
 from .models import AudioTake, GenerationRun, GenerationSegment, UsageEvent, utcnow
 from .usage_identity import bind_usage_ownership
 
@@ -87,8 +88,12 @@ def publish_generation_take(
     # reading one key in SQL still parses the whole 12 MB document (43 ms,
     # measured); the rest of the run row is all this transaction reads.
     run = session.get(
-        GenerationRun, publication.run_id,
-        options=[defer(GenerationRun.settings_snapshot_json, raiseload=True)],
+        GenerationRun,
+        publication.run_id,
+        options=[
+            defer(GenerationRun.settings_snapshot_json, raiseload=True),
+            defer(GenerationRun.audio_version_json),
+        ],
     )
     controls_revision = publication.recast_controls_revision
     if controls_revision is not None:
@@ -119,14 +124,16 @@ def publish_generation_take(
     )
     session.add(new_take)
     session.flush()
-    from .generation_audio_versions import record_audio_version_take
+    is_audio_version_run = run is not None and run_has_audio_version(run)
+    if is_audio_version_run:
+        from .generation_audio_versions import record_audio_version_take
 
-    record_audio_version_take(session, publication.run_id, new_take, applied=activate_new)
+        record_audio_version_take(session, publication.run_id, new_take, applied=activate_new)
     from .generation_edit_audio import publish_to_edit_copy
 
     publish_to_edit_copy(
         session, segment, new_take, artifact, expected_selection,
-        allow_activation=activate_new if run is not None and run.audio_version_json else True,
+        allow_activation=activate_new if is_audio_version_run else True,
     )
     segment.status = (
         "completed" if activate_new else (selected_before.status if selected_before else "ready")

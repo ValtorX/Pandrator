@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .database import Database
+from .generation_run_summary import run_has_audio_version
 from .models import (
     Artifact,
     GenerationPlan,
@@ -420,7 +421,7 @@ def resolve_workflow_stage_in_session(
                 raise ValueError(
                     "The selected generation run does not belong to this session."
                 )
-            if generation_run.status != "completed" and generation_run.audio_version_json is None:
+            if generation_run.status != "completed" and not run_has_audio_version(generation_run):
                 raise ValueError(
                     "Only a completed generation run can be exported."
                 )

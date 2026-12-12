@@ -919,7 +919,10 @@ def _run_generation(
             # read of the run defers the 12 MB document rather than decoding it.
             run = session.get(
                 GenerationRun, run_id,
-                options=[defer(GenerationRun.settings_snapshot_json, raiseload=True)],
+                options=[
+                    defer(GenerationRun.settings_snapshot_json, raiseload=True),
+                    defer(GenerationRun.audio_version_json, raiseload=True),
+                ],
             )
             segment = plan_blocks.block_in_revision(session, plan_revision_id, segment_id)
             if run is None:

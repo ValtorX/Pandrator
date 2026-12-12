@@ -14,7 +14,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session, defer, load_only
 
 from .access.contracts import AccessContext, AccessDenied, ProjectAction
 from .access.session_policy import require_session_access
@@ -34,6 +34,10 @@ from .export_contract import (
     export_uses_generated_audio,
 )
 from .generation_audio_versions import audio_version_take_ids
+from .generation_run_summary import (
+    run_has_audio_version,
+    run_settings_snapshot_hash,
+)
 from .idempotency import IdempotencyService
 from .jobs import JobQueue
 from .models import (
@@ -469,6 +473,10 @@ class WorkflowExecutionPlanService:
         generation_runs = list(
             db_session.scalars(
                 select(GenerationRun)
+                .options(
+                    defer(GenerationRun.settings_snapshot_json),
+                    defer(GenerationRun.audio_version_json),
+                )
                 .where(GenerationRun.session_id == session_id)
                 .order_by(GenerationRun.id)
             ).all()
@@ -610,9 +618,7 @@ class WorkflowExecutionPlanService:
                     "plan_revision_id": item.plan_revision_id,
                     "sequence_number": item.sequence_number,
                     "status": item.status,
-                    "settings_digest": canonical_digest(
-                        item.settings_snapshot_json or {}
-                    ),
+                    "settings_digest": run_settings_snapshot_hash(item),
                     "updated_at": utc_iso(item.updated_at),
                 }
                 for item in generation_runs
@@ -1013,7 +1019,7 @@ class WorkflowExecutionPlanService:
                         "The selected generation run does not belong to this session.",
                         422,
                     )
-                if generation_run.status != "completed" and generation_run.audio_version_json is None:
+                if generation_run.status != "completed" and not run_has_audio_version(generation_run):
                     raise WorkflowPlanError(
                         "generation_run_not_ready",
                         "Only a completed generation run can be exported.",

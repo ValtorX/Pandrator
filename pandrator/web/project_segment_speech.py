@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -11,6 +12,7 @@ from .project_speech_references import (
     StoredProjectSpeechReference,
     list_project_speech_references,
     normalize_speech_reference_binding,
+    normalize_speech_reference_slot,
     speech_reference_selector,
 )
 
@@ -21,6 +23,7 @@ class SegmentSpeechReferenceIndex:
     def __init__(self, session: Session) -> None:
         self.session = session
         self._revisions: dict[tuple[str, str], dict[str, StoredProjectSpeechReference]] = {}
+        self._slots: dict[str, dict[str, StoredProjectSpeechReference | None]] = {}
 
     def for_revision(self, session_id: str, revision_id: str) -> dict[str, StoredProjectSpeechReference]:
         key = (session_id, revision_id)
@@ -32,8 +35,53 @@ class SegmentSpeechReferenceIndex:
                 self.session, session_id, segment_revision_id=revision_id,
                 authorization_guard=guard,
             )
-            self._revisions[key] = {row.slot_key: row for row in rows}
+            by_slot = {row.slot_key: row for row in rows}
+            self._revisions[key] = by_slot
+            self._slots.setdefault(session_id, {}).update(by_slot)
         return self._revisions[key]
+
+    def for_segments(
+        self, session_id: str, segment_ids: Collection[str]
+    ) -> dict[str, StoredProjectSpeechReference]:
+        """Fetch saved speech references only for canonical ``segment:<uuid>`` PKs."""
+        if isinstance(segment_ids, (str, bytes)):
+            raise TypeError(
+                "segment_ids must be a collection of segment IDs, not a string."
+            )
+        canonical_slots: list[str] = []
+        seen: set[str] = set()
+        for segment_id in segment_ids:
+            if not isinstance(segment_id, str) or not segment_id:
+                continue
+            try:
+                slot = normalize_speech_reference_slot(f"segment:{segment_id}")
+            except ValueError:
+                continue
+            if slot not in seen:
+                seen.add(slot)
+                canonical_slots.append(slot)
+        if not canonical_slots:
+            return {}
+        cache = self._slots.setdefault(session_id, {})
+        missing = [slot for slot in canonical_slots if slot not in cache]
+        if missing:
+            def guard(current: Session) -> None:
+                require_current_session_access(current, session_id)
+
+            rows = list_project_speech_references(
+                self.session,
+                session_id,
+                slot_keys=missing,
+                authorization_guard=guard,
+            )
+            found = {row.slot_key: row for row in rows}
+            for slot in missing:
+                cache[slot] = found.get(slot)
+        return {
+            slot: stored
+            for slot in canonical_slots
+            if (stored := cache.get(slot)) is not None
+        }
 
 
 def has_selected_voice_override(snapshot: dict[str, Any]) -> bool:

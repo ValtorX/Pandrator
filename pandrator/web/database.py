@@ -27,11 +27,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from pandrator.runtime import startup_status
 
+from . import (
+    generation_run_summary as _generation_run_summary,  # noqa: F401  (keeps GenerationRun promoted columns synced)
+)
 from .maintenance_threads import MaintenanceThread
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_HEAD = "0095_foreign_key_indexes"
+SCHEMA_HEAD = "0096_generation_read_summary_columns"
 _WriteResult = TypeVar("_WriteResult")
 BACKGROUND_CHECKPOINT_SECONDS = 1.0
 # With background checkpoints a commit still checkpoints inline once the WAL

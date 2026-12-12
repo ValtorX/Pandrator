@@ -17,6 +17,7 @@ from .speech_plan_context import (
 
 if TYPE_CHECKING:
     from .generation_rendering import ParsedMarkupMemo
+    from .project_segment_speech import SegmentSpeechReferenceIndex
 
 
 def performance_runtime_settings(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -94,6 +95,7 @@ def freeze_generation_performance_snapshot(
     session, revision_id: str, snapshot: dict[str, Any], _service_config_cache=None,
     *, _settings_copy=None, cast_segment_ids: Collection[str] | None = None,
     _voice_reference_index: dict[str, list[dict[str, Any]]] | None = None,
+    _segment_reference_index: SegmentSpeechReferenceIndex | None = None,
     _missing_selection: MissingSpeechSelection | None = None,
     _root_binding: RootSpeechBinding | None = None,
     _carried_snapshot: dict[str, Any] | None = None,
@@ -180,6 +182,11 @@ def freeze_generation_performance_snapshot(
     )
 
     segment_references = None
+    ref_scope = (
+        _freeze_segment_ids
+        if _freeze_segment_ids is not None
+        else _cast_freeze_segment_ids
+    )
     if uses_segment_speech_references(settings):
         session_id = session.scalar(
             select(m.GenerationPlan.session_id)
@@ -188,7 +195,28 @@ def freeze_generation_performance_snapshot(
         )
         if session_id is None:
             raise ValueError("The speech plan is unavailable.")
-        segment_references = SegmentSpeechReferenceIndex(session).for_revision(session_id, revision_id)
+        ref_index = (
+            _segment_reference_index
+            if _segment_reference_index is not None
+            else SegmentSpeechReferenceIndex(session)
+        )
+        if ref_scope is not None:
+            scope_ids = list(ref_scope)
+            active_scope_ids: list[str] = []
+            for offset in range(0, len(scope_ids), 500):
+                chunk = scope_ids[offset : offset + 500]
+                active_scope_ids.extend(
+                    session.scalars(
+                        select(m.generation_revision_blocks_table.c.block_id).where(
+                            m.generation_revision_blocks_table.c.revision_id == revision_id,
+                            m.generation_revision_blocks_table.c.removed.is_(False),
+                            m.generation_revision_blocks_table.c.block_id.in_(chunk),
+                        )
+                    ).all()
+                )
+            segment_references = ref_index.for_segments(session_id, active_scope_ids)
+        else:
+            segment_references = ref_index.for_revision(session_id, revision_id)
         has_block_voice = has_block_voice or bool(segment_references)
     if (settings.get("performance_enabled") or settings.get("casting_enabled") or has_block_voice
             or has_selected_voice_override(snapshot) or _carried_snapshot is not None):

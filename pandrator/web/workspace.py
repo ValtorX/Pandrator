@@ -9,7 +9,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy import delete, func, insert, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from pandrator.logic.dubbing.repair_markers import EARLY_REPAIR_MARKER_KEY, REGROUP_MARKER_KEY
 from pandrator.logic.scene_breaks import SCENE_MARK_KEYS
@@ -25,6 +25,7 @@ from .access.voice_policy import require_current_voice_library_read
 from .database import Database
 from .frozen_scope import RUN_REQUEST_KEYS
 from .generation_history_reads import GenerationHistoryReader
+from .generation_run_summary import run_has_audio_version
 from .generation_scheduling import (
     canonical_regeneration_root,
     enqueue_generation_resume,
@@ -2548,7 +2549,7 @@ class GenerationService(GenerationHistoryReader):
                 if operation == "regenerate"
                 and requested_segment_ids
                 and source_run is not None
-                and source_run.audio_version_json is None
+                and not run_has_audio_version(source_run)
                 else None
             ),
             sequence_number=sequence_number,
@@ -2638,7 +2639,7 @@ class GenerationService(GenerationHistoryReader):
             plan is None or source is None or source.workflow_kind != "voiceover"
             or run.status != "completed"
             or plan.active_revision_id != run.plan_revision_id
-            or run.audio_version_json is not None
+            or run_has_audio_version(run)
         ):
             raise ValueError(
                 "Timing repair requires a completed voiceover on its active speech plan."
@@ -2821,6 +2822,10 @@ class GenerationService(GenerationHistoryReader):
         same repair payload so a pause or cancel can stop the optional pass
         without touching another session or an unrelated root.
         """
+        if run.status != "completed" and (
+            run.job_id is None or run.source_generation_run_id is None
+        ):
+            return None
         snapshot = (
             run.settings_snapshot_json
             if isinstance(run.settings_snapshot_json, dict)
@@ -2883,7 +2888,14 @@ class GenerationService(GenerationHistoryReader):
             require_generation_resource_access(
                 session, "run", run_id, ProjectAction.CANCEL_ANY
             )
-            run = session.get(GenerationRun, run_id)
+            run = session.get(
+                GenerationRun,
+                run_id,
+                options=[
+                    defer(GenerationRun.settings_snapshot_json),
+                    defer(GenerationRun.audio_version_json),
+                ],
+            )
             if run is None:
                 raise KeyError(run_id)
             repair = self._active_timing_repair(session, run)
@@ -2916,7 +2928,14 @@ class GenerationService(GenerationHistoryReader):
     def resume(self, run_id: str) -> dict[str, Any]:
         with self.database.immediate_session() as session:
             require_generation_resource_access(session, "run", run_id, ProjectAction.RUN)
-            run = session.get(GenerationRun, run_id)
+            run = session.get(
+                GenerationRun,
+                run_id,
+                options=[
+                    defer(GenerationRun.settings_snapshot_json),
+                    defer(GenerationRun.audio_version_json),
+                ],
+            )
             if run is None:
                 raise KeyError(run_id)
             if run.status != "paused":
@@ -2933,7 +2952,14 @@ class GenerationService(GenerationHistoryReader):
         require_generation_resource_access(
             session, "run", run_id, ProjectAction.CANCEL_ANY
         )
-        run = session.get(GenerationRun, run_id)
+        run = session.get(
+            GenerationRun,
+            run_id,
+            options=[
+                defer(GenerationRun.settings_snapshot_json),
+                defer(GenerationRun.audio_version_json),
+            ],
+        )
         if run is None:
             raise KeyError(run_id)
         repair = self._active_timing_repair(session, run)

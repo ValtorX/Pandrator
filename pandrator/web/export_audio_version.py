@@ -18,6 +18,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .generation_run_summary import run_has_audio_version
 from .models import (
     Artifact,
     GenerationPlan,
@@ -61,7 +62,7 @@ def run_can_be_exported(run: GenerationRun) -> bool:
     completed run, or one that holds a recast audio version, can be exported.
     """
 
-    return run.status == "completed" or run.audio_version_json is not None
+    return run.status == "completed" or run_has_audio_version(run)
 
 
 def describe_export_audio(db_session: Session, session_id: str) -> dict[str, Any]:
