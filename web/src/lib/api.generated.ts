@@ -946,7 +946,7 @@ export interface paths {
         put?: never;
         /**
          * Queue a timing preview or a timing repair for a completed voiceover
-         * @description With {"preview": true} queue one CPU-only generation.repair-preview job whose result lists the candidate blocks, the thresholds in force and the estimated synthesis calls without staging or synthesising anything. Otherwise queue one durable generation.repair-existing job for a completed voiceover on its active speech plan, using the repair thresholds resolved at request time. The frozen automatic-pass setting is not required; audio-version and second-pass child runs are refused. A new job returns 202, while an eligible existing job returns 200 with reused_job=true. Reusing the same Idempotency-Key replays the retained receipt.
+         * @description With {"preview": true} queue one CPU-only generation.repair-preview job whose result lists the candidate blocks, the thresholds in force and the estimated synthesis calls without staging or synthesising anything. Otherwise queue one durable generation.repair-existing job for a completed voiceover on its active speech plan, using the repair thresholds resolved at request time. The frozen automatic-pass setting is not required; audio-version and second-pass child runs are refused, except that a pass which accepted a repair and then stopped is continued: from the block after the last one it attempted, with the thresholds it began with, whether the request names its root or the child it accepted. A paused or still running voiceover refuses the continuation. A new job returns 202, while an eligible existing job returns 200 with reused_job=true. Reusing the same Idempotency-Key replays the retained receipt.
          */
         post: operations["repairGenerationTiming"];
         delete?: never;
@@ -5964,7 +5964,7 @@ export interface components {
             api_version?: string;
             /**
              * Application Version
-             * @default 0.18.3
+             * @default 0.19.1
              */
             application_version?: string;
             /** Canonical Origin */
@@ -7922,7 +7922,7 @@ export interface components {
             total: number;
         };
         GenerationTimingRepairReceipt: {
-            /** @description Completed source generation run the repair was requested for. */
+            /** @description Run the repair was requested for. A continuation may be requested on the pass's root or on the child it accepted; its job names the root either way. */
             generation_run_id: string;
             /** @description Durable generation.repair-existing job identifier. */
             job_id: string;
@@ -12118,7 +12118,7 @@ export interface components {
             /** Reason */
             reason: string;
             /** Routes */
-            routes: ("whisper" | "moss" | "azure_mai_transcribe_1_5" | "azure_mai_transcribe_2" | "parakeet" | "qwen3" | "audio_llm")[];
+            routes: ("whisper" | "moss" | "azure_mai_transcribe_1_5" | "azure_mai_transcribe_2" | "azure_mai_transcribe_2_5" | "parakeet" | "qwen3" | "audio_llm")[];
             /** Source Artifact Id */
             source_artifact_id: string;
         };
@@ -25639,7 +25639,7 @@ export interface operations {
                         /** @enum {string} */
                         qwen_asr_model?: "qwen3_asr_0_6b" | "qwen3_asr_1_7b";
                         /** @enum {string} */
-                        stt_engine?: "auto" | "whisper" | "parakeet" | "moss" | "qwen3" | "azure_mai_transcribe_1_5" | "azure_mai_transcribe_2";
+                        stt_engine?: "auto" | "whisper" | "parakeet" | "moss" | "qwen3" | "azure_mai_transcribe_1_5" | "azure_mai_transcribe_2" | "azure_mai_transcribe_2_5";
                         stt_language?: string;
                         /** @enum {string} */
                         stt_lid_backend?: "auto" | "whisper" | "ecapa" | "off" | "none" | "disabled";

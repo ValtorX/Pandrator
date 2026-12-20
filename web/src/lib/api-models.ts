@@ -763,6 +763,7 @@ export type SubtitleEvidenceRoute =
   | 'qwen3'
   | 'azure_mai_transcribe_1_5'
   | 'azure_mai_transcribe_2'
+  | 'azure_mai_transcribe_2_5'
   | 'audio_llm';
 
 export type SubtitleEvidenceRouteOption = {
@@ -1765,6 +1766,8 @@ export type GenerationRun = {
     candidate_count?: number | null;
     attempted_count?: number | null;
     pass_completed?: boolean | null;
+    /** A pass that accepted a repair and stopped can be continued. */
+    continuable?: boolean | null;
     no_effect?: boolean | null;
     usage?: UsageSummary;
     status:

@@ -29,21 +29,22 @@ opens Pandrator in your browser. Older workspace data can still be imported.
 For the retired Qt desktop interface, use an
 [older release](https://github.com/lukaszliniewicz/Pandrator/releases).
 
-[![Download for Windows (.exe)](https://img.shields.io/badge/Download_for_Windows-.exe-2563eb?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.18.3/PandratorManager-0.9.34-windows-x86_64.exe)
-[![Download for Linux (.AppImage)](https://img.shields.io/badge/Download_for_Linux-.AppImage-168572?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.18.3/PandratorManager-0.9.34-x86_64.AppImage)
+[![Download for Windows (.exe)](https://img.shields.io/badge/Download_for_Windows-.exe-2563eb?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.19.1/PandratorManager-0.9.34-windows-x86_64.exe)
+[![Download for Linux (.AppImage)](https://img.shields.io/badge/Download_for_Linux-.AppImage-168572?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.19.1/PandratorManager-0.9.34-x86_64.AppImage)
 
-Windows 10/11 and Linux desktop · x86-64 · Pandrator 0.18.3 / Manager 0.9.34
+Windows 10/11 and Linux desktop · x86-64 · Pandrator 0.19.1 / Manager 0.9.34
 
 [All downloads & release notes](https://github.com/lukaszliniewicz/Pandrator/releases/latest)
 · [Installation help](docs/getting-started/installation.md)
 · [User guides](docs/README.md)
 
-## New in 0.18.3
+## New in 0.19.1
 
-- **In collaboration mode, connection settings need a workspace manager.** Only a manager holding `app.credentials.write` can set connections, endpoints and credential references, in a project's settings or with a run; members still select existing ones. On a single-owner installation nothing changes.
-- **Coming from 0.18.1 or earlier?** Since 0.18.2 only a sign-in or token with `app.credentials.write` can set where Pandrator connects, which credential it reads, or which programs and files it runs; see the [0.18.2 release notes](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.18.2). **Coming from 0.17?** 0.18 upgrades the library's database on the first start, after a backup; see the [0.18.0 release notes](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.18.0).
+- **A timing repair that stopped part way can be continued** from where it stopped, with the thresholds it began with; the split / repair history offers **Continue timing repair**.
+- **Smaller fixes.** A copied take keeps its sound events protected from breath removal, a refused connection save leaves the keyring as it was, an Output page export refuses a replaced assembly, and older audiobook and dubbing outputs keep their remove button.
+- **No database changes.** 0.19.0 can open the library again if you go back.
 
-See the [0.18.3 release notes](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.18.3) and [detailed changes](docs/release-changes-0.18.3.md).
+See the [0.19.1 release notes](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.19.1) and [detailed changes](docs/release-changes-0.19.1.md).
 
 ## Try your first workflow
 
@@ -276,7 +277,7 @@ XTTS training benefits strongly from an NVIDIA GPU.
 | **CrispASR (local)** | **Whisper large-v3** for multilingual transcription, **Parakeet TDT 0.6B v3** with native word timing, and **MOSS Transcribe-Diarize 0.9B** with speaker diarization. |
 | **Qwen3 ASR / ForcedAligner through audio.cpp (local)** | Multilingual transcription and alignment of accepted captions; selectable model packages and language controls. |
 | **Canary CTC (local)** | Forced alignment for existing captions and MOSS word timing; aligns text to audio. |
-| **Azure Speech (cloud)** | **MAI-Transcribe-2** and **MAI-Transcribe-1.5**, with word timing; these profiles do not provide diarization. |
+| **Azure Speech (cloud)** | **MAI-Transcribe-2.5**, **MAI-Transcribe-2** and **MAI-Transcribe-1.5**, with word timing; these profiles do not provide diarization. |
 
 ### Cloud speech and external servers
 

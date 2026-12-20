@@ -84,6 +84,7 @@ def _directed_segments(
     selected: list[tuple[GenerationSegment, AudioTake, Artifact]],
 ) -> set[str]:
     """Preserve authored vocal events, which can be absent from the spoken text."""
+    from .recorded_speech_contracts import PROVENANCE_KEY
     from .speech_annotation_records import record_markup
 
     protected: set[str] = set()
@@ -109,14 +110,22 @@ def _directed_segments(
             or metadata.get("generation_run_id")
         )
 
+    copies: list[tuple[str, AudioTake, Artifact]] = []
+
+    def remember_take(take: AudioTake, artifact: Artifact | None, target: str) -> None:
+        metadata = artifact.metadata_json if artifact is not None else None
+        remember(executor(take, metadata), take.generation_segment_id, target)
+        if (
+            take.generation_run_id is None and artifact is not None
+            and isinstance(metadata, dict) and PROVENANCE_KEY in metadata
+        ):
+            copies.append((target, take, artifact))
+
     pending: list[tuple[AudioTake, str]] = []
     for segment, take, artifact in selected:
         if selected_run is not None:
             remember(selected_run.id, segment.id, segment.id)
-        remember(
-            executor(take, artifact.metadata_json),
-            take.generation_segment_id, segment.id,
-        )
+        remember_take(take, artifact, segment.id)
         if take.parent_take_id:
             pending.append((take, segment.id))
 
@@ -129,9 +138,9 @@ def _directed_segments(
             select(AudioTake).where(AudioTake.id.in_(ids))
         )}
         parent_artifacts = {parent.artifact_id for parent in parents.values() if parent.artifact_id}
-        metadata = dict(session.execute(
-            select(Artifact.id, Artifact.metadata_json).where(Artifact.id.in_(parent_artifacts))
-        ).tuples().all()) if parent_artifacts else {}
+        artifacts = {item.id: item for item in session.scalars(
+            select(Artifact).where(Artifact.id.in_(parent_artifacts))
+        )} if parent_artifacts else {}
         current, pending = pending, []
         for child, target in current:
             parent = parents.get(child.parent_take_id or "")
@@ -142,10 +151,7 @@ def _directed_segments(
             ):
                 continue
             seen.add((parent.id, target))
-            remember(
-                executor(parent, metadata.get(parent.artifact_id or "")),
-                parent.generation_segment_id, target,
-            )
+            remember_take(parent, artifacts.get(parent.artifact_id or ""), target)
             if parent.parent_take_id:
                 pending.append((parent, target))
 
@@ -155,6 +161,10 @@ def _directed_segments(
             record = (annotations.get(source) or {}).get("annotation") or {}
             if record.get("events") or "<event" in (record_markup(record) or ""):
                 protected.update(destinations)
+
+    def inspect_copied(entry: dict[str, Any], destinations: set[str]) -> None:
+        if "<event" in str(entry.get("speech_xml") or ""):
+            protected.update(destinations)
 
     if selected_run is not None:
         inspect(selected_run.settings_snapshot_json, targets.pop(selected_run.id, {}))
@@ -169,6 +179,21 @@ def _directed_segments(
         for sources in targets.values():
             for destinations in sources.values():
                 protected.update(destinations)
+
+    # A copied take has no run left to name its executor. Its provenance keeps
+    # the authored markup, validated exactly as recast impact reads it.
+    from .generation_recast import copied_evidence_context, copied_recording_entry
+    if copies:
+        owner, segments = copied_evidence_context(
+            session, session_id, [take for _, take, _ in copies]
+        )
+        wrappers: dict[str, dict[str, Any] | None] = {}
+        for target, take, artifact in copies:
+            copied = copied_recording_entry(
+                take, artifact, owner, segments.get(take.generation_segment_id), wrappers
+            )
+            if copied is not None:
+                inspect_copied(copied[1], {target})
     return protected
 
 
@@ -909,7 +934,7 @@ def assemble_generation_output(
             planned_chapters: list[tuple[int, str]] = []
             for index, (
                 segment,
-                _take,
+                take,
                 _artifact,
                 source_path,
                 duration_ms,
@@ -930,7 +955,7 @@ def assemble_generation_output(
                         silence_after_ms=silence_after_ms,
                         fade_in_ms=fade_in_ms,
                         fade_out_ms=fade_out_ms,
-                        label=segment.id,
+                        label=f"{segment.id} (take {take.id})",
                         internal_silences=pauses,
                         remove_breath=inspect_tail,
                     )
