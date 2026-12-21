@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import json
-import sys
-import threading
 import uuid
 from collections.abc import Callable
-from contextlib import redirect_stdout
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, TypeAdapter, ValidationError
@@ -98,6 +95,7 @@ from .schemas.delegation import (
     native_execution_policy_json_schema,
 )
 from .schemas.e2e import AudioCppCatalogueInput, TtsCatalogRefreshInput
+from .schemas.inventory import MAX_ARTIFACT_LIST_OFFSET
 from .schemas.subtitle_evidence import EvidenceRoute, GetSubtitleEvidenceRoutesInput
 from .schemas.voice_lifecycle import VoiceCatalogField
 from .schemas.workflow_inputs import (
@@ -105,6 +103,7 @@ from .schemas.workflow_inputs import (
     GetWorkflowInputsInput,
     SelectWorkflowInputInput,
 )
+from .stdout_redirect import stdout_to_stderr
 from .tools import (
     adopt_subtitle_source,
     browse_local_sources,
@@ -156,8 +155,6 @@ from .tools.workflow_inputs import (
 )
 from .waits import WAIT_DESCRIPTION
 
-_STDOUT_GUARD = threading.Lock()
-
 
 def _tool_failure(error: PandratorMcpError, request_id: str) -> Exception:
     failure = ToolFailure(
@@ -183,9 +180,10 @@ def _guarded_call(function, *args) -> tuple[str, Any]:
         # Some optional ML and Manager dependencies still print diagnostics.
         # Keep those writes on stderr so they can never become protocol frames,
         # including on Windows where descriptor rebinding is not sufficient for
-        # every Python stream wrapper. MCP runs synchronous tools in worker
-        # threads, so serialize the process-global stream swap as well.
-        with _STDOUT_GUARD, redirect_stdout(sys.stderr):
+        # every Python stream wrapper. MCP runs synchronous tools on worker
+        # threads; the redirect is shared, so calls from several clients of
+        # one server run side by side instead of one at a time.
+        with stdout_to_stderr():
             result = function(*args)
     except PandratorMcpError as error:
         raise _tool_failure(error, request_id) from error
@@ -1368,8 +1366,16 @@ def build_server(runtime: McpRuntime):
         kind: NativeNullableString = None,
         role: NativeNullableString = None,
         limit: Annotated[int, Field(ge=1, le=100)] = 50,
+        offset: Annotated[int, Field(ge=0, le=MAX_ARTIFACT_LIST_OFFSET)] = 0,
     ) -> dict[str, Any]:
-        """List bounded artifact metadata without paths or content."""
+        """List bounded artifact metadata without paths or content.
+
+        Newest first. For the next page pass the returned ``next_offset``
+        (null on the last page). Each page reads the list as it stands, so an
+        artifact made or removed between pages shifts the rest by one: one
+        row may repeat or be missed. Narrow by ``session_id``, ``role`` or
+        ``kind`` rather than treating a walk as a complete inventory.
+        """
 
         return _call_with_input_factory(
             list_artifacts,
@@ -1379,6 +1385,7 @@ def build_server(runtime: McpRuntime):
                 kind=kind,
                 role=role,
                 limit=limit,
+                offset=offset,
             ),
         )
 
