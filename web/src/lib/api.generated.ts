@@ -5964,7 +5964,7 @@ export interface components {
             api_version?: string;
             /**
              * Application Version
-             * @default 0.19.1
+             * @default 0.20.0
              */
             application_version?: string;
             /** Canonical Origin */
@@ -16159,6 +16159,8 @@ export interface operations {
                 session_id?: string;
                 kind?: string;
                 limit?: number;
+                /** @description Compact keeps job status and errors; full includes job inputs and results. */
+                view?: "full" | "compact";
             };
             header?: never;
             path?: never;
@@ -16168,6 +16170,13 @@ export interface operations {
         responses: {
             /** @description Jobs */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown view */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
