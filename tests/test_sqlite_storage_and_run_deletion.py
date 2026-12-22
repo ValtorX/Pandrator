@@ -72,6 +72,11 @@ ARTIFACT_LIST_INDEXES = {
     "idx_artifacts_session_created_roots",
     "idx_artifacts_kind_created_roots",
 }
+SPEECH_PLAN_STATUS_INDEXES = {
+    "generation_plan_revisions": "idx_generation_plan_revisions_history",
+    "jobs": "idx_jobs_session_status_id",
+    "generation_runs": "idx_generation_runs_session_status_id",
+}
 
 
 def _alembic_config(path: Path) -> Config:
@@ -363,6 +368,7 @@ def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
         ("0098_join_revision_attribution", "0096_link_submission_note"),
         ("0099_join_link_submission_note", "0097_translation_branch_holds"),
         ("0100_join_translation_branch_holds", "0098_artifact_list_indexes"),
+        ("0101_join_artifact_list_indexes", "0099_speech_plan_status_indexes"),
     ]
     for pair, (fork, upstream) in enumerate(pairs):
         for number, shipped in enumerate([(fork,), (upstream,), (fork, upstream)]):
@@ -498,9 +504,12 @@ def test_0095_downgrade_and_idempotent_reupgrade_preserve_rows_and_prior_indexes
     indexes_at_0095 = _all_explicit_indexes(db_path)
     command.downgrade(cfg, "0094_generation_run_takes")
     indexes_at_0094 = _all_explicit_indexes(db_path)
-    # Returning to the common ancestor also undoes upstream's 0098 indexes and 0097 table.
+    # Returning to the common ancestor also undoes upstream's 0099 and 0098 indexes and 0097 table.
     assert ARTIFACT_LIST_INDEXES <= indexes_at_0095["artifacts"]
     expected_new_by_table.setdefault("artifacts", set()).update(ARTIFACT_LIST_INDEXES)
+    for table_name, index_name in SPEECH_PLAN_STATUS_INDEXES.items():
+        assert index_name in indexes_at_0095[table_name]
+        expected_new_by_table.setdefault(table_name, set()).add(index_name)
     assert set(indexes_at_0095) - set(indexes_at_0094) == {"translation_branch_holds"}
     del indexes_at_0095["translation_branch_holds"]
     for table_name, names_0095 in indexes_at_0095.items():
