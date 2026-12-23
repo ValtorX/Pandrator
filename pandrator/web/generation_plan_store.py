@@ -25,6 +25,9 @@ from .models import (
     GenerationPlanRevision,
     GenerationSegment,
     GenerationSegmentRevision,
+    generation_block_parents_table,
+    generation_blocks_table,
+    generation_revision_blocks_table,
     utcnow,
 )
 from .plan_revision_operations import PREPARE_ACTION
@@ -428,7 +431,7 @@ def store_generation_plan(
         ]
 
 
-_HISTORY_CHUNK = 500
+_EDIT_READ_CHUNK = 500
 # Keys owned by pause overrides, scene marks or speech markup rather than a reviewed
 # spoken form.
 _SPOKEN_FORM_EXCLUDED_PLAN_KEYS = frozenset(
@@ -454,39 +457,57 @@ _SPOKEN_FORM_FIELDS = (
 )
 
 
-def _first_texts(session: Session, block_ids: list[str]) -> dict[str, str]:
-    """Each block's text before its first edit, for the blocks whose history has one.
+def _texts_before_edits(session: Session, texts: dict[str, str]) -> dict[str, str]:
+    """The text each hand-edited block was prepared with, by block ID.
 
-    A block's edits are kept as ``GenerationSegmentRevision`` rows, each the
-    block as it was before that edit; the lowest is the block as it was made.
-    A successor starts its own history at its first edit, so for it this is
-    the text it was succeeded with.
+    ``texts`` holds the current text of the blocks asked about; a block whose
+    text was not edited is not in the result. A block's history starts at its
+    first edit. A block written in the place of another one starts with that
+    block's text (and no history when a preparation wrote it), so its single
+    parent is asked in turn while the texts agree.
     """
 
-    texts: dict[str, str] = {}
     history = GenerationSegmentRevision
-    for start in range(0, len(block_ids), _HISTORY_CHUNK):
-        chunk = block_ids[start : start + _HISTORY_CHUNK]
-        lowest = (
-            select(
-                history.generation_segment_id.label("block_id"),
-                func.min(history.revision).label("revision"),
+    parents = generation_block_parents_table
+    blocks = generation_blocks_table
+    first = dict(texts)
+    # The block to ask next about each block still followed.
+    pending = {block_id: block_id for block_id in texts}
+    while pending:
+        asked = list(dict.fromkeys(pending.values()))
+        made_with: dict[str, str] = {}
+        parent_of: dict[str, tuple[str, str]] = {}
+        for start in range(0, len(asked), _EDIT_READ_CHUNK):
+            chunk = asked[start : start + _EDIT_READ_CHUNK]
+            lowest = (
+                select(func.min(history.id))
+                .where(history.generation_segment_id.in_(chunk))
+                .group_by(history.generation_segment_id)
             )
-            .where(history.generation_segment_id.in_(chunk))
-            .group_by(history.generation_segment_id)
-            .subquery()
-        )
-        for block_id, text in session.execute(
-            select(history.generation_segment_id, history.text)
-            .join(
-                lowest,
-                (history.generation_segment_id == lowest.c.block_id)
-                & (history.revision == lowest.c.revision),
-            )
-            .order_by(history.generation_segment_id, history.id)
-        ):
-            texts.setdefault(str(block_id), str(text))
-    return texts
+            for block_id, text in session.execute(
+                select(history.generation_segment_id, history.text).where(
+                    history.id.in_(lowest)
+                )
+            ):
+                made_with[block_id] = text
+            for block_id, count, parent_id, text in session.execute(
+                select(parents.c.block_id, func.count(), blocks.c.id, blocks.c.text)
+                .join(blocks, blocks.c.id == parents.c.parent_id)
+                .where(parents.c.block_id.in_(chunk))
+                .group_by(parents.c.block_id)
+            ):
+                if count == 1:
+                    parent_of[block_id] = (parent_id, text)
+        following: dict[str, str] = {}
+        for block_id, at in pending.items():
+            first[block_id] = made_with.get(at, first[block_id])
+            parent = parent_of.get(at)
+            if parent is not None and parent[1] == first[block_id]:
+                following[block_id] = parent[0]
+        pending = following
+    return {
+        block_id: text for block_id, text in first.items() if text != texts[block_id]
+    }
 
 
 def _carried_edits(
@@ -500,11 +521,10 @@ def _carried_edits(
     """The prepared ``row`` with the owner's edits of ``block`` carried onto it.
 
     ``block`` is the old block the row was matched to as the same text, and
-    ``first_text`` its text before its first edit when that differs from its
-    text now. Returns the row to compare with the old block and the row to
-    insert when it is not the old block; both are ``row`` itself when nothing
-    is carried. The row's own spoken form, markup and pause win over the
-    block's:
+    ``first_text`` the text it was prepared with when it was matched by that.
+    Returns the row to compare with the old block and the row to insert when it
+    is not the old block; both are ``row`` itself when nothing is carried. The
+    row's own spoken form, markup and pause win over the block's:
 
     - a hand-edited text, onto a row without its own spoken form or markup,
       which were made for the text before the edit;
@@ -605,8 +625,8 @@ def _kept_rows_and_lineage(
     """Which prepared rows are blocks of the previous revision, and the lineage.
 
     One read of the previous revision's blocks, removed ones included, in its
-    ordinal order. A hand-edited block is matched by its text before its first
-    edit, which is what the records still give. A row is the old block when
+    ordinal order. A hand-edited block whose text the records do not have is
+    matched by the text it was prepared with. A row is the old block when
     its text matches the block unchanged and its whole content, with the
     owner's edits of the block carried onto it (see ``_carried_edits``) and
     the root of its markup moved onto the old block's ID, its voice and its
@@ -624,7 +644,6 @@ def _kept_rows_and_lineage(
 
     from .block_content import block_content_hash
     from .generation_cast_runtime import moved_markup
-    from .models import generation_blocks_table, generation_revision_blocks_table
 
     listing = generation_revision_blocks_table
     blocks = generation_blocks_table
@@ -636,7 +655,6 @@ def _kept_rows_and_lineage(
             blocks.c.voice,
             blocks.c.voice_id,
             blocks.c.marked,
-            blocks.c.revision,
             blocks.c.optimized_text,
             blocks.c.optimization_status,
             blocks.c.optimization_source_hash,
@@ -657,20 +675,28 @@ def _kept_rows_and_lineage(
     if missing:
         for content in plan_blocks.content_rows(session, missing):
             hashes[content["id"]] = block_content_hash(content)
-    first_texts = _first_texts(session, [row.id for row in old if row.revision > 1])
-    edited_from = {
-        row.id: first_texts[row.id]
-        for row in old
-        if row.id in first_texts and first_texts[row.id] != row.text
-    }
     kept: dict[int, str] = {}
     lineage: dict[str, list[str]] = {row.id: [] for row in old}
-    matches = list(
-        match_blocks(
-            [edited_from[row.id] if row.id in edited_from else row.text for row in old],
-            [row["text"] for row in rows],
-        )
-    )
+    texts: dict[str, str] = {row.id: row.text for row in old}
+    new_texts = [row["text"] for row in rows]
+    edited_from: dict[str, str] = {}
+    matches = match_blocks(list(texts.values()), new_texts)
+    in_source = {old[match.parents[0]].id for match in matches if match.kind == SAME}
+    if len(in_source) < len(rows):
+        before = _texts_before_edits(session, texts)
+        edited_from = {
+            block_id: text for block_id, text in before.items() if block_id not in in_source
+        }
+        if edited_from:
+            matches = match_blocks(list((texts | edited_from).values()), new_texts)
+        if len(edited_from) < len(before):
+            # A block edited to read as the one after it can be found in that
+            # one's place. Its own text counts when more blocks stay that way.
+            by_first_text = match_blocks(list((texts | before).values()), new_texts)
+            if sum(match.kind == SAME for match in by_first_text) > sum(
+                match.kind == SAME for match in matches
+            ):
+                matches, edited_from = by_first_text, before
     # An old scene break stands before the opening the rule found after it in place. When
     # that opening is a heading, preparation no longer makes its row a heading and it opened
     # the scene right before the break block instead (on that block or the row before it),

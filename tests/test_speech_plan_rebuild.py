@@ -954,6 +954,59 @@ def test_a_source_changed_to_the_edited_text_keeps_the_block(case):
     assert _take(case, take) == (edited, "completed")
 
 
+def test_a_hand_edited_text_survives_every_later_preparation(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _hand_edit(case, ids)
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids == [edited, *ids[1:]]
+
+    # Two revisions list the block now, so a second edit writes a successor
+    # whose own history starts at the first edit.
+    again = _edit(case, edited, text="The request was refused at once.")
+    assert again != edited
+    take = _voiced(case, again)
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids[0] == again
+    assert _take(case, take) == (again, "completed")
+
+    # A new block made for another speaker has no history of its own at all.
+    other_speaker = [{"text": SENTENCES[0], "speaker": "B"}, *SENTENCES[1:]]
+    _, new_ids = _rebuild(case, other_speaker, force_new=True)
+    assert new_ids[0] != again
+    _, after = _rebuild(case, other_speaker, force_new=True)
+    assert after == new_ids
+    assert _block(case, after[0]).text == "The request was refused at once."
+
+
+def test_a_source_that_has_the_edited_text_elsewhere_keeps_the_block(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = _hand_edit(case, ids)
+    take = _voiced(case, edited)
+    # A sentence added before it, so the block is not the first one any more.
+    _, new_ids = _rebuild(case, ["A new opening.", EDITED_TEXT, *SENTENCES[1:]], force_new=True)
+    assert new_ids[1:] == [edited, *ids[1:]]
+    assert _take(case, take) == (edited, "completed")
+
+    # Also when the text before the edit takes the place of the next sentence:
+    # the edit is not written over that line of the source.
+    _rebuild(case, ["Something else entirely."], force_new=True)
+    _, ids = _rebuild(case, SENTENCES, force_new=True)
+    edited = _hand_edit(case, ids)
+    source = [EDITED_TEXT, SENTENCES[0], SENTENCES[2]]
+    _, new_ids = _rebuild(case, source, force_new=True)
+    assert (new_ids[0], new_ids[2]) == (edited, ids[2])
+    assert [_block(case, block_id).text for block_id in new_ids] == source
+
+
+def test_blocks_edited_to_read_as_the_next_one_keep_their_places(case):
+    _, ids = _rebuild(case, SENTENCES)
+    edited = [_edit(case, ids[at], text=SENTENCES[at + 1]) for at in (0, 1)]
+    takes = {block_id: _voiced(case, block_id) for block_id in (*edited, ids[2])}
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids == [*edited, ids[2]]
+    assert all(_take(case, take)[0] == block_id for block_id, take in takes.items())
+
+
 def test_a_stale_spoken_form_is_not_carried(case):
     _, ids = _rebuild(case, SENTENCES)
     prepared = _block(case, ids[0])
