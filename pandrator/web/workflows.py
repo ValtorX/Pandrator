@@ -504,14 +504,14 @@ class GenerationPreflightError(ValueError):
     """A generation request needs language or speech-plan preparation first."""
 
 
-# A job in one of these states has not ended: it still holds or awaits its run.
-ACTIVE_STAGE_JOB_STATUSES = ("queued", "running", "retrying", "cancel_requested")
-# Stages a second run of which is not refused. Exports of other formats or
-# versions, and the Output page's book previews, are queued side by side.
-UNGUARDED_STAGES = frozenset({"export"})
+# A job in one of these states still holds or awaits its run.
+_ACTIVE_JOB_STATUSES = ("queued", "running", "cancel_requested")
+# Generate audio is also running while audio is generated or repaired without
+# its continuation, for example from the review page or after a resume.
+_GENERATION_JOB_KINDS = ("generation.admit", "generation.run", "generation.repair-existing")
 
 
-class StageAlreadyRunning(Exception):
+class StageAlreadyRunning(ValueError):
     """A run of the stage is queued or running; a second one would repeat it."""
 
     code = "stage_already_running"
@@ -520,104 +520,66 @@ class StageAlreadyRunning(Exception):
         self.stage_key = stage_key
         self.job_id = job_id
         super().__init__(
-            f"{title} is already queued or running. Wait for it to finish, "
-            "or cancel it on its stage or in Activity & logs, then run it again."
+            f"{title} is already queued or running. Wait for it to finish, or "
+            "cancel it in Activity & logs, then run it again."
         )
 
 
-def _workflow_definitions(workflow_kind: str) -> tuple[StageDefinition, ...]:
-    if workflow_kind == "audiobook":
-        return AUDIOBOOK_STAGES
-    if workflow_kind == "subtitles":
-        return SUBTITLE_STAGES
-    if workflow_kind == "media_edit":
-        return MEDIA_EDIT_STAGES
-    return DUBBING_STAGES
-
-
-def _stage_title(workflow_kind: str, stage_key: str) -> str:
-    return next(
-        (
-            definition.title
-            for definition in _workflow_definitions(workflow_kind)
-            if definition.key == stage_key
-        ),
-        stage_key.replace("_", " ").capitalize(),
-    )
-
-
-def _covered_stage_keys(
-    workflow_kind: str,
-    job_kind: str,
-    payload: dict[str, Any] | None,
-    *,
-    stage_key: str | None = None,
+def _covered_stages(
+    stages: tuple[StageDefinition, ...], job_kind: str, payload: dict[str, Any] | None
 ) -> set[str]:
-    definitions = _workflow_definitions(workflow_kind)
-    if job_kind == "workflow.continue":
-        raw_target = (payload or {}).get("target_stage") or stage_key or "generate_audio"
-        target_stage = stage_key_from_input(str(raw_target))
-        if not target_stage:
-            return set()
-        covered: list[str] = []
-        for definition in definitions:
-            if definition.executable and definition.key not in UNGUARDED_STAGES:
-                covered.append(definition.key)
-            if definition.key == target_stage:
-                return set(covered)
-        return {target_stage} if target_stage not in UNGUARDED_STAGES else set()
-    matching = {
-        definition.key
-        for definition in definitions
-        if definition.executable
-        and definition.key not in UNGUARDED_STAGES
-        and definition.job_kind == job_kind
-    }
-    if matching:
-        return matching
-    return {stage_key} if stage_key and stage_key not in UNGUARDED_STAGES else set()
+    """The stages a job runs, exports left out: those are queued side by side.
 
-
-def active_stage_job_id(
-    session: Session, session_id: str, stage_key: str, resolved: ResolvedWorkflowStage
-) -> str | None:
-    """The session's queued or running job that overlaps the resolved stage, if any.
-
-    A direct stage job covers its own stage; a ``workflow.continue`` job covers
-    every executable guarded stage up to and including its ``target_stage``.
-    Any overlap in either direction is refused.
+    A workflow continuation may run every stage up to its target.
     """
-    if stage_key in UNGUARDED_STAGES and resolved.job_kind != "workflow.continue":
-        return None
-    requested = _covered_stage_keys(
-        resolved.workflow_kind, resolved.job_kind, resolved.payload, stage_key=stage_key
-    )
+    if job_kind in _GENERATION_JOB_KINDS:
+        return {"generate_audio"}
+    keys = [item.key for item in stages if item.executable]
+    if job_kind == "workflow.continue":
+        target = stage_key_from_input(
+            str((payload or {}).get("target_stage") or "generate_audio")
+        )
+        covered = set(keys[: keys.index(target) + 1]) if target in keys else {target}
+    else:
+        covered = {item.key for item in stages if item.executable and item.job_kind == job_kind}
+    return covered - {"export"}
+
+
+def _require_idle_stage(
+    session: Session, session_id: str, stage_key: str, resolved: ResolvedWorkflowStage
+) -> None:
+    """Refuse a run of a stage that has a queued or running job in the session.
+
+    Call it in the writer that enqueues, so two requests cannot both find the
+    stage idle. A continuation is refused while a stage it may run is active,
+    and such a stage while the continuation is.
+    """
+    stage_key = stage_key_from_input(stage_key)
+    stages = {
+        "audiobook": AUDIOBOOK_STAGES,
+        "subtitles": SUBTITLE_STAGES,
+        "media_edit": MEDIA_EDIT_STAGES,
+    }.get(resolved.workflow_kind, DUBBING_STAGES)
+    requested = _covered_stages(stages, resolved.job_kind, resolved.payload)
     if not requested:
-        return None
+        return
     kinds = {
-        definition.job_kind
-        for definition in _workflow_definitions(resolved.workflow_kind)
-        if definition.executable
-        and definition.key not in UNGUARDED_STAGES
-        and definition.job_kind
+        "workflow.continue",
+        *_GENERATION_JOB_KINDS,
+        *(item.job_kind for item in stages if item.key in requested and item.job_kind),
     }
-    kinds.add(resolved.job_kind)
-    kinds.add("workflow.continue")
     for job_id, kind, payload in session.execute(
         select(Job.id, Job.kind, Job.payload_json)
         .where(
             Job.session_id == session_id,
             Job.kind.in_(kinds),
-            Job.status.in_(ACTIVE_STAGE_JOB_STATUSES),
+            Job.status.in_(_ACTIVE_JOB_STATUSES),
         )
         .order_by(Job.created_at, Job.id)
     ):
-        active = _covered_stage_keys(resolved.workflow_kind, kind, payload)
-        if active & requested:
-            return str(job_id)
-        if not active and kind == resolved.job_kind and kind != "workflow.continue":
-            return str(job_id)
-    return None
+        if requested & _covered_stages(stages, kind, payload):
+            title = next((item.title for item in stages if item.key == stage_key), stage_key)
+            raise StageAlreadyRunning(stage_key, title, str(job_id))
 
 
 class WorkflowService:
@@ -998,12 +960,12 @@ class WorkflowService:
             stage_key,
             settings,
         )
-        return self.jobs.enqueue(
-            resolved.job_kind,
-            resolved.payload,
-            session_id=session_id,
-            resource_keys=list(resolved.resource_keys),
-        )
+        with self.database.immediate_session() as session:
+            _require_idle_stage(session, session_id, stage_key, resolved)
+            return self.jobs.enqueue_in_session(
+                session, resolved.job_kind, resolved.payload, session_id=session_id,
+                resource_keys=list(resolved.resource_keys),
+            )
 
     def run_stage_for_user(
         self, context: AccessContext, session_id: str, stage_key: str,
@@ -1017,13 +979,6 @@ class WorkflowService:
         )
         with self.database.immediate_session() as session:
             require_session_access(session, context, session_id, ProjectAction.RUN)
-            # Checked in the writer that enqueues, so two requests cannot both
-            # find the stage idle.
-            active_job_id = active_stage_job_id(session, session_id, stage_key, resolved)
-            if active_job_id is not None:
-                raise StageAlreadyRunning(
-                    stage_key, _stage_title(resolved.workflow_kind, stage_key), active_job_id
-                )
             with execution_actor_scope(context.actor):
                 if resolved.job_kind == "text.optimize_tts":
                     from .access.source_preparation_policy import require_speech_optimization_access
@@ -1034,6 +989,7 @@ class WorkflowService:
                         str(resolved.payload.get("source_artifact_id") or ""),
                         payload=resolved.payload,
                     )
+                _require_idle_stage(session, session_id, stage_key, resolved)
                 return self.jobs.enqueue_in_session(
                     session, resolved.job_kind, resolved.payload, session_id=session_id,
                     resource_keys=list(resolved.resource_keys),

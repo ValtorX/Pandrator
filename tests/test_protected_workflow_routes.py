@@ -296,73 +296,47 @@ def test_plans_require_actual_principal_actor(protected_case, malformed):
         assert _counts(case) == before
 
 
-# A run of a stage that is already queued or running is refused, with the job
-# named and the way on: wait for it or cancel it, then run again.
-
-
-def _run(case, stage, body=None):
-    return case.client.post(
-        f"/api/v1/sessions/{case.sid}/stages/{stage}/run",
-        json=EXPORT if body is None else body,
-        headers=_headers(case.principal),
-    )
-
-
-def _session_jobs(case):
-    with case.database.session() as db:
-        return list(db.scalars(select(m.Job.id).where(m.Job.session_id == case.sid)))
-
-
-def test_a_second_run_of_a_queued_stage_is_refused_with_its_remedy(protected_case):
+def test_a_stage_that_is_queued_or_running_is_not_run_again(protected_case):
     case = protected_case
-    first = _run(case, "translate", {})
+    headers = _headers(case.principal)
+
+    def run(stage, body):
+        return case.client.post(
+            f"/api/v1/sessions/{case.sid}/stages/{stage}/run", json=body, headers=headers
+        )
+
+    def job_count():
+        return _counts(case)[0][0]
+
+    first = run("translate", {})
     assert first.status_code == 202, first.get_json()
     job_id = first.get_json()["id"]
-    for status in ("queued", "running", "cancel_requested", "retrying"):
+    before = job_count()
+    for status in ("queued", "running", "cancel_requested"):
         with case.database.immediate_session() as db:
             db.get(m.Job, job_id).status = status
-        second = _run(case, "translate", {})
+        second = run("translate", {})
         assert second.status_code == 409, second.get_json()
         error = second.get_json()["error"]
         assert error["code"] == "stage_already_running"
         assert error["details"] == {"job_id": job_id, "stage_key": "translate"}
         assert error["message"] == (
-            "Translate is already queued or running. Wait for it to finish, "
-            "or cancel it on its stage or in Activity & logs, then run it again."
+            "Translate is already queued or running. Wait for it to finish, or "
+            "cancel it in Activity & logs, then run it again."
         )
-        assert _session_jobs(case) == [job_id]
+        assert job_count() == before
 
+    # Exports are queued behind it, side by side.
+    assert run("export", EXPORT).status_code == 202
+    assert run("export", EXPORT).status_code == 202
 
-def test_a_run_of_another_stage_is_queued_behind_it(protected_case):
-    case = protected_case
-    assert _run(case, "translate", {}).status_code == 202
-    other = _run(case, "export")
-    assert other.status_code == 202, other.get_json()
-    assert len(_session_jobs(case)) == 2
-
-
-def test_exports_are_queued_side_by_side(protected_case):
-    case = protected_case
-    # Exports of other formats or versions, and book previews, run beside each other.
-    for _ in range(2):
-        response = _run(case, "export")
-        assert response.status_code == 202, response.get_json()
-    assert len(_session_jobs(case)) == 2
-
-
-def test_the_stage_runs_again_once_its_job_is_cancelled(protected_case):
-    case = protected_case
-    job_id = _run(case, "translate", {}).get_json()["id"]
-    assert _run(case, "translate", {}).status_code == 409
-    cancelled = case.client.post(
-        f"/api/v1/jobs/{job_id}/cancel", headers=_headers(case.principal)
-    )
+    # Cancelling it, as the message says, lets the stage run again.
+    with case.database.immediate_session() as db:
+        db.get(m.Job, job_id).status = "queued"
+    cancelled = case.client.post(f"/api/v1/jobs/{job_id}/cancel", headers=headers)
     assert cancelled.status_code in {200, 202}, cancelled.get_json()
-    with case.database.session() as db:
-        assert db.get(m.Job, job_id).status == "canceled"
-    again = _run(case, "translate", {})
+    again = run("translate", {})
     assert again.status_code == 202, again.get_json()
-    assert len(_session_jobs(case)) == 2
 
 
 def test_a_continuation_refuses_overlapping_targets_and_aliases(protected_case):

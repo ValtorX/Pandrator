@@ -286,7 +286,7 @@ def _count_audio_impact(
                 # The matcher writes the owner's carried edits into the rows.
                 rows = deepcopy(prepared.rows)
                 if rows:
-                    matched, _lineage = _kept_rows_and_lineage(session, active_id, rows, cast)
+                    matched, *_ = _kept_rows_and_lineage(session, active_id, rows, cast)
                     kept = set(matched.values())
     except Exception as error:
         # A count that cannot be made must not stop the run it describes.

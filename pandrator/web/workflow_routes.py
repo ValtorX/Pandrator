@@ -261,10 +261,7 @@ def register_workflow_session_routes(
             return error_response(error.code, str(error), 409)
         except StageAlreadyRunning as error:
             return error_response(
-                error.code,
-                str(error),
-                409,
-                {"job_id": error.job_id, "stage_key": error.stage_key},
+                error.code, str(error), 409, {"job_id": error.job_id, "stage_key": error.stage_key},
             )
         except ValueError as error:
             return error_response("stage_unavailable", str(error), 409)
