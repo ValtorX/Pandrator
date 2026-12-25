@@ -107,12 +107,12 @@ assert.equal(
   env.changedSetting(
     {
       stage: 'prepare_text',
-      stored: { audiobook_chunk_budget: { target_chars: 250 } },
-      current: { audiobook_chunk_budget: { target_chars: 350 } }
+      stored: { max_segment_words: null },
+      current: { max_segment_words: 60 }
     },
-    'audiobook_chunk_budget'
+    'max_segment_words'
   ),
-  'Chunk budget changed'
+  'Maximum words in a block: default → 60'
 );
 
 const buttons = [...source.matchAll(/<button\b[\s\S]*?<\/button>/g)].map(
