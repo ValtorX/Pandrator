@@ -346,9 +346,12 @@ restarts, updates, handoffs and signals still leave services running.
 ## Current component coverage
 
 The Manager installs, updates, starts, stops, repairs, and removes the current
-component catalogue:
+component catalogue. A first installation finishes without an optional
+component that fails: the page names it and the reason, and it can be tried
+again later. Every other change is undone as a whole when a part of it fails.
 
 - Kokoro supports CPU, CUDA, ROCm on supported modern AMD hardware, and Metal.
+  On Windows its Japanese part comes ready-made, so no C++ compiler is needed.
 - VoxCPM currently requires CUDA.
 - CrispASR offers Whisper, Parakeet, and MOSS choices; MOSS diarization with Q8
   precision is the default.
