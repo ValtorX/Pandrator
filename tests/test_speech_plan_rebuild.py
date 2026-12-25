@@ -1330,7 +1330,7 @@ def test_a_record_that_gains_a_scene_mark_is_the_only_new_block(case):
 def test_segment_narration_records_carry_the_scene_marks(tmp_path):
     """Segment narration of an audiobook with the default settings marks the source's breaks."""
     from pandrator.logic import text_preprocessor
-    from pandrator.web.workflow_source import prepare_narration_records
+    from pandrator.web.workflow_source import segment_narration
 
     def split(text):
         return [part for part in text.replace(". ", ".\n").split("\n") if part]
@@ -1343,21 +1343,20 @@ def test_segment_narration_records_carry_the_scene_marks(tmp_path):
         patch.object(text_preprocessor.sentence_segmenter, "is_available", return_value=False),
         patch.object(text_preprocessor.sentence_segmenter, "split_text", side_effect=split),
     ):
-        records = prepare_narration_records(
-            "The door closed.\n\n***\n\nDawn — The Great Hall\n\nShe sat down.\n\n\n\nHe left.",
+        records = segment_narration(
+            text="The door closed.\n\n***\n\nDawn — The Great Hall\n\nShe sat down.\n\n\n\nHe left.",
             source_path=tmp_path / "book.txt",
             settings={},
-            captured_tts=None,
+            captured_tts={},
+            budget={"target_chars": 350},
             source_language="en",
             workflow_kind="audiobook",
             supplied_markup={},
+            characters=None,
             text_pipeline_cache_path=tmp_path / "cache" / "text-pipeline.sqlite3",
         )
 
-    assert records is not None
-    assert [
-        (record["original_sentence"], record.get("speech_plan")) for record in records.prepared
-    ] == [
+    assert [(record["original_sentence"], record.get("speech_plan")) for record in records] == [
         ("The door closed.", {"scene_break_after": True}),
         ("Dawn — The Great Hall.", {"scene_heading": True}),
         ("She sat down.", {"scene_break_after": True}),

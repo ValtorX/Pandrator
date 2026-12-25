@@ -326,8 +326,8 @@ def test_sqlite_wal_connection_pragmas_and_error_cleanup(tmp_path: Path, monkeyp
 def test_sqlite_non_wal_journal_mode_does_not_downgrade_synchronous(
     tmp_path: Path, monkeypatch
 ) -> None:
-    # In-memory SQLite returns journal_mode='memory' for PRAGMA journal_mode=WAL.
-    monkeypatch.setattr(database_module, "sqlite_url", lambda _path: "sqlite:///:memory:")
+    # A temporary database, which an empty name opens, cannot have a WAL.
+    monkeypatch.setattr(database_module, "sqlite_url", lambda _path: "sqlite:///file:?uri=true")
     engine = create_database_engine(tmp_path / "ignored.sqlite3")
     try:
         with engine.connect() as conn:

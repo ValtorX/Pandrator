@@ -602,7 +602,7 @@ export const sessionApi = {
       StageRerunImpact
     >('/api/v1/sessions/{sessionId}/stages/{stageKey}/impact', 'get', {
       path: { sessionId, stageKey },
-      query: options.audio ? { audio: '1' } : undefined
+      query: options.audio ? new URLSearchParams({ audio: '1' }) : undefined
     }),
   stageSettingsMismatches: (sessionId: string, stageKey: string) =>
     typedApiJson<

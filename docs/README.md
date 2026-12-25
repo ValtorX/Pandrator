@@ -51,6 +51,7 @@ covers assistant connections, access permissions, and workflow operations.
 - [Local models, transcription, and audio preprocessing](reference/local-audio-tools.md)
 - [Qwen forced alignment](guides/qwen-forced-alignment.md)
 - [Contextual performance planning](speech-performance.md)
+- [Running the tests](reference/running-the-tests.md), for changes to the code
 
 For comparison, tools panes and draft handling, see [Reviewing and previewing work](guides/review-and-preview.md).
 
@@ -58,9 +59,11 @@ For comparison, tools panes and draft handling, see [Reviewing and previewing wo
 
 [GitHub Releases](https://github.com/lukaszliniewicz/Pandrator/releases) has the
 latest downloads, checksums, and release notes. Read the
-[0.20.5 release notes](release-notes-0.20.5.md) and [detailed changes](release-changes-0.20.5.md) for the current release.
+[0.20.7 release notes](release-notes-0.20.7.md) and [detailed changes](release-changes-0.20.7.md) for the current release.
 The [next release notes](release-notes-next.md) track further development.
-Earlier changes are described in the [0.20.4 notes](release-notes-0.20.4.md)
+Earlier changes are described in the [0.20.6 notes](release-notes-0.20.6.md)
+and [detailed changes](release-changes-0.20.6.md), the [0.20.5 notes](release-notes-0.20.5.md)
+and [detailed changes](release-changes-0.20.5.md), the [0.20.4 notes](release-notes-0.20.4.md)
 and [detailed changes](release-changes-0.20.4.md), the [0.20.3 notes](release-notes-0.20.3.md)
 and [detailed changes](release-changes-0.20.3.md), the [0.20.2 notes](release-notes-0.20.2.md)
 and [detailed changes](release-changes-0.20.2.md), the [0.20.1 notes](release-notes-0.20.1.md)

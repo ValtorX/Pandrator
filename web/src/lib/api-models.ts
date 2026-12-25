@@ -1419,17 +1419,16 @@ export type ProviderModelRecord = {
   [key: string]: unknown;
 };
 
-/** The active plan's blocks a Segment narration run would leave without audio. */
-export type StageAudioImpact = {
-  available: boolean;
-  reason?: string;
-  blocks: number | null;
-  blocks_with_audio: number | null;
-  /** At most this many blocks with audio would be cut again and lose it. */
-  blocks_losing_audio: number | null;
-  /** Blocks the run would cut again; null when the text was not segmented. */
-  blocks_recut: number | null;
-};
+export type StageAudioImpact =
+  | {
+      available: true;
+      blocks_with_audio: number;
+      /** At most this many of them would be written again and need new audio. */
+      blocks_losing_audio: number;
+      /** This many of those keep their words and may keep their recording. */
+      blocks_same_words: number;
+    }
+  | { available: false; reason: string };
 
 export type StageRerunImpact = {
   audio_impact?: StageAudioImpact;

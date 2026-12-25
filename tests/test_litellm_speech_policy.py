@@ -359,8 +359,9 @@ print("WITNESS_JSON:" + json.dumps({"calls": calls, "outcome": outcome,
 """
 
 
-@pytest.mark.parametrize("mode", ("success", "timeout", "503", "401"))
-def test_pinned_openai_wire_has_one_attempt_and_300_second_timeout(mode: str) -> None:
+def run_isolated(script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+    """Run ``script`` with a home of its own and without this machine's settings."""
+
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="pandrator-sdk-wire-") as temporary:
         environment = {
@@ -380,8 +381,8 @@ def test_pinned_openai_wire_has_one_attempt_and_300_second_timeout(mode: str) ->
         for name in ("SystemRoot", "WINDIR", "COMSPEC"):
             if name in os.environ:
                 environment[name] = os.environ[name]
-        child = subprocess.run(
-            [sys.executable, "-c", WIRE_SCRIPT, mode],
+        return subprocess.run(
+            [sys.executable, "-c", script, *arguments],
             cwd=temporary,
             env=environment,
             text=True,
@@ -389,6 +390,22 @@ def test_pinned_openai_wire_has_one_attempt_and_300_second_timeout(mode: str) ->
             stderr=subprocess.PIPE,
             timeout=60,
         )
+
+
+@pytest.fixture(scope="module")
+def litellm_word_lists() -> None:
+    # LiteLLM's Windows package has its word lists with CRLF line ends, so its
+    # first import would download them. The wire script has no network.
+    repair = run_isolated(
+        "from pandrator.logic.litellm_word_lists import restore_litellm_word_lists as run; run()"
+    )
+    assert repair.returncode == 0, repair.stderr
+
+
+@pytest.mark.usefixtures("litellm_word_lists")
+@pytest.mark.parametrize("mode", ("success", "timeout", "503", "401"))
+def test_pinned_openai_wire_has_one_attempt_and_300_second_timeout(mode: str) -> None:
+    child = run_isolated(WIRE_SCRIPT, mode)
     assert child.returncode == 0, (
         f"Offline SDK child protocol failed:\n{child.stdout}\n{child.stderr}"
     )

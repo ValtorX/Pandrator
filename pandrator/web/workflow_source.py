@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import logging
 import shutil
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +39,9 @@ from .workflow_source_context import (
 from .workflow_source_context import SourceWorkflowContext as SourceWorkflowContext
 
 logger = logging.getLogger(__name__)
+
+# Where a prepared text records the settings that decided its blocks.
+PREPARATION_SETTINGS_KEY = "preparation_settings"
 
 
 def _check_source_ingress(
@@ -567,65 +569,33 @@ def prepare_source_cleaning_dispatch(
     )
 
 
-# The metadata key of a prepared text's preparation settings.
-PREPARATION_SETTINGS_KEY = "preparation_settings"
-# Preprocessor options a comparison leaves out: a constant, the source file's
-# path, and the lengths the chunk budget already states.
-_UNCOMPARED_PREPROCESS_OPTIONS = (
-    "tts_service",
-    "max_sentence_length",
-    "max_segment_words",
-    "max_segment_tokenizer_bytes",
-)
-# The budget's lengths, as the preprocessor is given them.
-_COMPARED_BUDGET_FIELDS = ("target_chars", "target_words", "target_tokenizer_bytes")
-
-
-def _segment_policy_version() -> int:
-    """The plan's segment policy version, which the workflow handlers own.
-
-    Imported by name at call time: the handlers module imports this one, and a
-    static import back would be an import cycle.
-    """
-    handlers = importlib.import_module("pandrator.web.workflow_handlers")
-    return int(handlers.GENERATION_SEGMENT_POLICY_VERSION)
-
-
-# The speech-block settings a plan's rows and content digest read.
-_SPEECH_BLOCK_SETTINGS = (
-    "speech_block_min_chars",
-    "speech_block_max_chars",
-    "speech_block_continuation_threshold_ms",
-    "speech_block_max_internal_gap_ms",
-)
-
-
-@dataclass(frozen=True, slots=True)
-class NarrationRecords:
-    """The records a Segment narration run stores, and what made them."""
-
-    prepared: list[dict[str, Any]]
-    budget: dict[str, Any]
-    # The settings the plan rows are built and the artifact is registered with.
-    artifact_settings: dict[str, Any]
-    preparation_settings: dict[str, Any]
-
-
-def narration_preprocess_options(
-    settings: Mapping[str, Any],
-    captured_tts: Mapping[str, Any] | None,
-    budget: Mapping[str, Any],
-    *,
-    source_language: str,
-    workflow_kind: str,
+def narration_speech_settings(
+    payload: Mapping[str, Any], settings: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """The options ``preprocess_text`` segments a narration text with."""
+    """The speech settings a Segment narration run takes its chunk budget from."""
+    captured = settings.get("_audiobook_tts_settings")
+    if isinstance(captured, dict):
+        return captured
+    snapshot = payload.get("resolved_settings_snapshot")
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("tts"), dict):
+        return snapshot["tts"]
+    return {"service": "XTTS"}
+
+
+def _narration_options(
+    settings: Mapping[str, Any],
+    captured_tts: Mapping[str, Any],
+    budget: Mapping[str, Any],
+    source_language: str,
+    workflow_kind: str | None,
+) -> dict[str, Any]:
+    """The options the preprocessor cuts a narration text with."""
     from pandrator.logic.narration_packing import short_paragraph_words
 
     from .settings_policy import BUILTIN_DEFAULTS
 
     text_defaults = BUILTIN_DEFAULTS["text"]
-    options: dict[str, Any] = {
+    options = {
         "language": source_language,
         # Segmentation is intentionally provider-independent.  This
         # selects the shared multilingual sentence tokenizer only.
@@ -642,7 +612,7 @@ def narration_preprocess_options(
             "audiobook_sentence_packing_threshold",
             text_defaults["audiobook_sentence_packing_threshold"],
         ),
-        "audiobook_dialogue_merge_allowed": not bool((captured_tts or {}).get("casting_enabled")),
+        "audiobook_dialogue_merge_allowed": not bool(captured_tts.get("casting_enabled")),
         # XTTS remains the tokenizer choice for language-aware
         # splitting; the captured provider budget controls only
         # the target length.
@@ -680,8 +650,8 @@ def narration_preprocess_options(
             settings.get("normalize_all_caps", text_defaults["normalize_all_caps"])
         ),
     }
-    # Left out when off, so a stored plan prepared without the setting reads
-    # the same as one prepared with it set to 0.
+    # Left out when off, so a text prepared without the setting reads the same
+    # as one prepared with it set to 0.
     short_words = short_paragraph_words(
         {
             "audiobook_short_paragraph_words": settings.get(
@@ -697,90 +667,53 @@ def narration_preprocess_options(
 
 def narration_preparation_settings(
     settings: Mapping[str, Any],
-    captured_tts: Mapping[str, Any] | None,
+    captured_tts: Mapping[str, Any],
     budget: Mapping[str, Any],
-    *,
     source_language: str,
-    workflow_kind: str,
-    policy_version: bool = True,
+    workflow_kind: str | None,
 ) -> dict[str, Any]:
-    """The settings that decide how Segment narration cuts a text into blocks.
+    """The settings that decide which blocks Segment narration makes of a text.
 
-    The preprocessor's options, the lengths of the chunk budget the
-    preprocessor is given, and the speech-block and pause settings the plan
-    rows are built with (the settings of the plan's content digest, read as
-    the row builder reads them), with the segment policy's version. Voice,
-    model and service choices are left out, as the digest leaves them out:
-    the budget's provider profile and reason are not compared. The value is
-    JSON-normal, so a stored copy compares equal to a fresh one.
-    ``policy_version`` false leaves the version out, for settings recovered
-    from a run that did not record it.
+    The preprocessor's options, and the settings the plan digest covers. Voice,
+    model and service are not among them: they count only through the lengths
+    they give a block. The value survives JSON, so a recorded one compares equal
+    to a fresh one.
     """
-    options = narration_preprocess_options(
-        settings,
-        captured_tts,
-        budget,
-        source_language=source_language,
-        workflow_kind=workflow_kind,
-    )
-    for key in _UNCOMPARED_PREPROCESS_OPTIONS:
-        options.pop(key, None)
-    comparable = {
-        **options,
-        "audiobook_chunking": settings.get("audiobook_chunking"),
-        "max_sentence_length": settings.get("max_sentence_length"),
-        "audiobook_chunk_budget": {key: budget.get(key) for key in _COMPARED_BUDGET_FIELDS},
-        **{key: settings.get(key) for key in _SPEECH_BLOCK_SETTINGS},
-        "speech_block_merge_threshold": settings.get(
-            "speech_block_merge_threshold", settings.get("subtitle_merge_threshold")
-        ),
-        "paragraph_silence_ms": settings.get(
-            "paragraph_silence_ms", settings.get("silence_for_paragraphs", 700)
-        ),
-        "sentence_silence_ms": settings.get(
-            "sentence_silence_ms", settings.get("silence_between_sentences", 250)
-        ),
+    # The handlers import this module, so a static import would be a cycle.
+    handlers = import_module("pandrator.web.workflow_handlers")
+    compared = {
+        **handlers._generation_segmentation_settings(dict(settings)),
         "clause_silence_ms": settings.get("clause_silence_ms"),
+        **_narration_options(settings, captured_tts, budget, source_language, workflow_kind),
     }
-    if policy_version:
-        comparable["segment_policy_version"] = _segment_policy_version()
-    return json.loads(json.dumps(comparable, ensure_ascii=False, sort_keys=True, default=str))
+    # The options carry the budget's lengths; the rest of it explains them. The
+    # service is always the same one.
+    del compared["audiobook_chunk_budget"], compared["tts_service"]
+    return json.loads(json.dumps(compared, default=str))
 
 
-def prepare_narration_records(
-    text: str,
+def segment_narration(
     *,
+    text: str,
     source_path: Path,
-    settings: dict[str, Any],
-    captured_tts: Mapping[str, Any] | None,
+    settings: Mapping[str, Any],
+    captured_tts: Mapping[str, Any],
+    budget: Mapping[str, Any],
     source_language: str,
-    workflow_kind: str,
+    workflow_kind: str | None,
     supplied_markup: Mapping[str, Any],
+    characters: Any,
     text_pipeline_cache_path: Path,
-    segmenting: Callable[[], bool] = lambda: True,
-    markup_characters: Callable[[], Any] = lambda: None,
-    preprocess_progress: Callable[[], Progress | None] = lambda: None,
-) -> NarrationRecords | None:
-    """Cut a narration text into the records Segment narration stores.
+    progress_callback: Progress | None = None,
+) -> list[dict[str, Any]]:
+    """Cut a cleaned text into the records Segment narration stores.
 
-    The one segmentation path of the job and of the count of the blocks a
-    re-run would lose. ``segmenting`` is called once the budget is known and
-    before the text is segmented; ``None`` is returned when it says to stop.
-    ``markup_characters`` gives the cast for supplied speech markup, and
-    ``preprocess_progress`` the progress callback of the preprocessor.
+    The job and the count of the blocks a run would leave without audio both
+    cut the text here. ``characters`` is the cast supplied markup is read with.
     """
-    from pandrator.logic import text_pipeline_cache
-    from pandrator.logic.audiobook_chunking import audiobook_chunk_budget
-    from pandrator.logic.text_preprocessor import preprocess_text
-
-    budget = audiobook_chunk_budget(settings, captured_tts, source_language)
-    if not segmenting():
-        return None
-
     if supplied_markup:
         from pandrator.logic.speech_markup import parse_speech_markup
 
-        characters = markup_characters()
         structures = [
             parse_speech_markup(xml, expected_segment_id=str(key), characters=characters)
             for key, xml in sorted(supplied_markup.items(), key=lambda item: int(item[0]))
@@ -789,7 +722,7 @@ def prepare_narration_records(
             " ".join(item.transcript for item in structures).split()
         ):
             raise ValueError("Annotated text changed. Reannotate it before preparing narration.")
-        prepared = [
+        return [
             {
                 "original_sentence": item.transcript,
                 "speech_plan": {"speech_xml": item.xml},
@@ -798,44 +731,30 @@ def prepare_narration_records(
             }
             for item in structures
         ]
-    else:
-        progress_callback = preprocess_progress()
-        options = narration_preprocess_options(
-            settings,
-            captured_tts,
-            budget,
-            source_language=source_language,
-            workflow_kind=workflow_kind,
-        )
-        text_cache = text_pipeline_cache.TextPipelineCache(text_pipeline_cache_path)
-        try:
-            with text_pipeline_cache.using(text_cache):
-                prepared = preprocess_text(
-                    text,
-                    {"source_file": str(source_path), **options},
-                    progress_callback=progress_callback,
-                )
-        finally:
-            text_cache.close()
-            logger.info(
-                "Text pipeline cache: %d answers reused, %d computed.",
-                text_cache.hits,
-                text_cache.misses,
+
+    from pandrator.logic import text_pipeline_cache
+    from pandrator.logic.text_preprocessor import preprocess_text
+
+    text_cache = text_pipeline_cache.TextPipelineCache(text_pipeline_cache_path)
+    try:
+        with text_pipeline_cache.using(text_cache):
+            return preprocess_text(
+                text,
+                {
+                    "source_file": str(source_path),
+                    **_narration_options(
+                        settings, captured_tts, budget, source_language, workflow_kind
+                    ),
+                },
+                progress_callback=progress_callback,
             )
-    artifact_settings = dict(settings)
-    artifact_settings["_audiobook_chunk_budget"] = deepcopy(budget)
-    return NarrationRecords(
-        prepared=prepared,
-        budget=budget,
-        artifact_settings=artifact_settings,
-        preparation_settings=narration_preparation_settings(
-            settings,
-            captured_tts,
-            budget,
-            source_language=source_language,
-            workflow_kind=workflow_kind,
-        ),
-    )
+    finally:
+        text_cache.close()
+        logger.info(
+            "Text pipeline cache: %d answers reused, %d computed.",
+            text_cache.hits,
+            text_cache.misses,
+        )
 
 
 def prepare_text(
@@ -878,6 +797,8 @@ def prepare_text(
         require_metadata=requires_source_metadata,
     )
 
+    from pandrator.logic.audiobook_chunking import audiobook_chunk_budget
+
     settings = dict(payload.get("settings") or {})
     if source_path.suffix.lower() not in {".txt", ".md"}:
         raise ValueError("Prepare narration requires a cleaned text artifact.")
@@ -897,28 +818,23 @@ def prepare_text(
     )
     record = context._session_record(session_id)
     source_language = str(record.source_language or "auto")
-    captured_tts = settings.get("_audiobook_tts_settings")
-    if not isinstance(captured_tts, dict):
-        snapshot = payload.get("resolved_settings_snapshot")
-        captured_tts = (
-            snapshot.get("tts")
-            if isinstance(snapshot, dict) and isinstance(snapshot.get("tts"), dict)
-            else {"service": "XTTS"}
-        )
+    captured_tts = narration_speech_settings(payload, settings)
+    budget = audiobook_chunk_budget(settings, captured_tts, source_language)
+    _forward_text_preparation_progress(
+        context,
+        session_id,
+        source_artifact_id,
+        progress,
+        0.1,
+        "Segmenting narration",
+        require_metadata=requires_source_metadata,
+    )
+    if cancel_event.is_set():
+        return {}
 
-    def segmenting() -> bool:
-        _forward_text_preparation_progress(
-            context,
-            session_id,
-            source_artifact_id,
-            progress,
-            0.1,
-            "Segmenting narration",
-            require_metadata=requires_source_metadata,
-        )
-        return not cancel_event.is_set()
-
-    def markup_characters() -> Any:
+    characters = None
+    scaled_progress = None
+    if supplied_markup:
         from .generation_controls import get_generation_controls
 
         with context.database.session() as db:
@@ -928,9 +844,8 @@ def prepare_text(
                 source_artifact_id,
                 require_metadata=requires_source_metadata,
             )
-            return get_generation_controls(db, session_id)["characters"]
-
-    def preprocess_progress() -> Progress:
+            characters = get_generation_controls(db, session_id)["characters"]
+    else:
         preprocessor_progress = _text_preparation_progress_callback(
             context,
             session_id,
@@ -957,25 +872,19 @@ def prepare_text(
                 source_artifact_id,
                 require_metadata=requires_source_metadata,
             )
-        return scaled_progress
-
-    narration = prepare_narration_records(
-        text,
+    prepared = segment_narration(
+        text=text,
         source_path=source_path,
         settings=settings,
         captured_tts=captured_tts,
+        budget=budget,
         source_language=source_language,
-        workflow_kind=str(record.workflow_kind or ""),
+        workflow_kind=record.workflow_kind,
         supplied_markup=supplied_markup,
+        characters=characters,
         text_pipeline_cache_path=context.paths.text_pipeline_cache,
-        segmenting=segmenting,
-        markup_characters=markup_characters,
-        preprocess_progress=preprocess_progress,
+        progress_callback=scaled_progress,
     )
-    if narration is None:
-        return {}
-    prepared = narration.prepared
-    budget = narration.budget
     if cancel_event.is_set():
         return {}
     segment_lengths = [
@@ -1013,7 +922,11 @@ def prepare_text(
             else "The resolved audiobook chunk policy was applied during preparation."
         ),
     }
-    artifact_settings = narration.artifact_settings
+    artifact_settings = dict(settings)
+    artifact_settings["_audiobook_chunk_budget"] = deepcopy(budget)
+    preparation_settings = narration_preparation_settings(
+        settings, captured_tts, budget, source_language, record.workflow_kind
+    )
     _forward_text_preparation_progress(
         context,
         session_id,
@@ -1091,9 +1004,7 @@ def prepare_text(
             metadata={
                 "segment_count": len(prepared),
                 "segmentation": segmentation,
-                # What the text was segmented with, so a later plan can tell
-                # whether Segment narration would cut it the same way.
-                PREPARATION_SETTINGS_KEY: narration.preparation_settings,
+                PREPARATION_SETTINGS_KEY: preparation_settings,
             },
             _prepared=prepared_registration,
         )

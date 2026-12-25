@@ -1287,7 +1287,7 @@ def build_openapi_document() -> dict:
                             "name": "audio",
                             "in": "query",
                             "required": False,
-                            "description": "1 also counts the active plan's blocks a Segment narration run would re-cut and leave without their audio (audio_impact). Only prepare_text has a count; it segments the text and writes nothing.",
+                            "description": "1 also counts the blocks a new prepare_text run would leave without their audio (audio_impact). It segments the text, stores nothing, and needs permission to run the project.",
                             "schema": {"type": "string", "enum": ["0", "1"]},
                         }
                     ],

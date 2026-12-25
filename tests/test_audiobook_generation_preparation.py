@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from pandrator.web import models as m
 from pandrator.web import plan_blocks
 from pandrator.web.access.contracts import AccessDenied
 from pandrator.web.accounts.execution_actor import UserActor, execution_actor_scope
 from pandrator.web.accounts.identity import initial_personal_workspace
+from pandrator.web.artifact_selection import choose_artifact
 from pandrator.web.artifacts import ArtifactService
 from pandrator.web.audiobook_generation_preparation import (
     GUARD_KEY,
@@ -23,17 +27,20 @@ from pandrator.web.audiobook_generation_preparation import (
 )
 from pandrator.web.audiobook_setup import preview_audiobook_segmentation
 from pandrator.web.auth import AuthService
+from pandrator.web.connection_fields import HostFieldRefused
 from pandrator.web.database import Database
 from pandrator.web.generation_audio_identity import IDENTITY_KEY, AudioIdentityContext
 from pandrator.web.jobs import JobQueue
 from pandrator.web.projects.artifact_identity import resolve_artifact_ownership
+from pandrator.web.rerun_audio_impact import stage_audio_impact
 from pandrator.web.sessions import SessionService
 from pandrator.web.settings_policy import RevisionConflict
 from pandrator.web.sound_project_models import ProjectSoundCue, ProjectSoundPlan
 from pandrator.web.speech_plan_context import plan_signature
-from pandrator.web.speech_plan_workspace import selected_text
+from pandrator.web.speech_plan_workspace import selected_text, speech_plan_status
 from pandrator.web.workflow_handlers import WorkflowHandlers
 from pandrator.web.workflows import WorkflowService
+from pandrator.web.workspace import GenerationService
 from pandrator.web.workspace_settings import WorkspaceSettingsService
 from tests.web_test_support import prepare_web_test_data_root
 
@@ -356,6 +363,217 @@ def test_preparing_narration_again_with_another_pause_keeps_the_audio(case):
             )
             assert len(takes) == 1
             assert takes[0].parent_take_id == take_ids[old_block.id]
+
+
+def test_the_count_before_a_rerun_covers_the_audio_the_run_loses(case):
+    def count():
+        with closing(sqlite3.connect(case.handlers.paths.database)) as connection:
+            before = list(connection.iterdump())
+            impact = stage_audio_impact(
+                case.services.workflows, case.handlers, case.record.id, "prepare_text"
+            )
+            assert list(connection.iterdump()) == before
+        return impact
+
+    def run():
+        payload = case.services.workflows.resolve_stage(case.record.id, "prepare_text").payload
+        return case.handlers.prepare_text(payload, lambda *_: None, threading.Event())
+
+    def active_blocks():
+        return _plan_blocks(case, state(case)["active"])
+
+    def counted(with_audio, losing, same_words):
+        return {
+            "available": True,
+            "blocks_with_audio": with_audio,
+            "blocks_losing_audio": losing,
+            "blocks_same_words": same_words,
+        }
+
+    current = case.settings.get(case.record.id, "text")
+    case.settings.patch(
+        case.record.id,
+        "text",
+        current["revision"],
+        {"audiobook_chunking": "manual", "max_sentence_length": 74},
+    )
+    lines = [
+        "The first passage describes the quiet river beside the old mill.",
+        "The second passage turns to the miller and his long working day.",
+        "The third passage goes back to the bridge that crosses the river.",
+        "The fourth passage closes with the village asleep under the stars.",
+    ]
+    case.source_path.write_text("\n\n".join(lines), encoding="utf-8")
+    run()
+    assert [block.text for block in active_blocks()] == lines
+    assert count() == counted(0, 0, 0)
+
+    # A reviewed spoken form and a manual pause stay with their blocks.
+    generation = GenerationService(case.database, case.jobs, case.settings)
+    spoken, paused, *_ = active_blocks()
+    generation.update_segment(
+        spoken.id, spoken.revision, {"optimized_text": "The first passage, spoken."}
+    )
+    generation.update_segment(paused.id, paused.revision, {"silence_after_ms": 2000})
+    # The last block has no audio to lose.
+    _stamp_blocks(case, active_blocks()[:3])
+    assert count() == counted(3, 0, 0)
+    # Another paragraph pause writes the blocks again with the words they had.
+    current = case.settings.get(case.record.id, "audio")
+    case.settings.patch(
+        case.record.id, "audio", current["revision"], {"paragraph_silence_ms": 800}
+    )
+    assert count() == counted(3, 2, 2)
+    # Voice-converted audio is lost as well, and is not taken over afterwards,
+    # also when it replaced a plain take that is still there.
+    with case.database.session() as unit:
+        unit.execute(update(m.AudioTake).values(is_active=False))
+        unit.commit()
+    assert count() == counted(0, 0, 0)
+    _stamp_blocks(case, active_blocks()[:3])
+    for kind, same_words in (("rvc", 0), ("tts_rvc", 0), ("tts", 2)):
+        with case.database.session() as unit:
+            unit.execute(update(m.AudioTake).where(m.AudioTake.is_active).values(kind=kind))
+            unit.commit()
+        assert count() == counted(3, 2, same_words)
+
+    lines[2] = "The third passage now follows a stranger across the bridge."
+    lines[3] = "The fourth passage closes with the village awake all night."
+    case.source_path.write_text("\n\n".join(lines), encoding="utf-8")
+    assert count() == counted(3, 2, 1)
+    run()
+    assert [block.status for block in active_blocks()] == [
+        "completed",
+        "completed",
+        "ready",
+        "ready",
+    ]
+
+    case.source_path.write_bytes(b"\xff\xfe\x00\x80")
+    assert count() == {
+        "available": False,
+        "reason": "The cleaned text file could not be read.",
+    }
+
+
+def test_overlapping_audio_counts_cut_the_text_once(case, monkeypatch):
+    joined = threading.Event()
+    cuts = []
+
+    class WatchedFuture(Future):
+        def result(self, timeout=None):
+            if not self.done():
+                joined.set()
+            return super().result(timeout)
+
+    def split(text):
+        # The first count goes on once the second one waits for it.
+        cuts.append(joined.wait(30))
+        return re.split(r"(?<=[.!?])\s+", text)
+
+    monkeypatch.setattr("pandrator.web.rerun_audio_impact.Future", WatchedFuture)
+    _stamp_blocks(case, _plan_blocks(case, case.revision_id))
+    # A changed text, so that no cached answer replaces the cut.
+    case.source_path.write_text("Another narrator describes the village. " * 3, encoding="utf-8")
+    monkeypatch.setattr("pandrator.logic.sentence_segmenter.split_text", split)
+
+    def count():
+        return stage_audio_impact(
+            case.services.workflows, case.handlers, case.record.id, "prepare_text"
+        )
+
+    with ThreadPoolExecutor(2) as pool:
+        first, second = [task.result(60) for task in (pool.submit(count), pool.submit(count))]
+    assert first == second
+    assert first["available"] is True
+    assert first["blocks_losing_audio"] == first["blocks_with_audio"] > 0
+    assert cuts == [True]
+
+
+def test_a_prepared_text_is_compared_by_the_settings_it_was_cut_with(case, monkeypatch):
+    def freshness():
+        entries = case.handlers.prerequisite_freshness(case.record.id, "generate_audio")
+        entry = next(item for item in entries if item["stage"] == "prepare_text")
+        return entry["reasons"], entry["stored"], entry["current"]
+
+    def patch(section, **values):
+        current = case.settings.get(case.record.id, section)
+        case.settings.patch(case.record.id, section, current["revision"], values)
+
+    def rewrite(**fields):
+        with case.database.immediate_session() as unit:
+            artifact = unit.get(m.Artifact, case.initial_result["artifact_id"])
+            for name, value in fields.items():
+                setattr(artifact, name, value)
+
+    def check():
+        assert freshness()[0] == []
+        # Another voice does not change the blocks; another model's limit does.
+        patch("tts", speed=1.1)
+        assert freshness()[0] == []
+        switch(case, BREEZE)
+        assert freshness() == (
+            ["settings_changed"],
+            {"max_sentence_length": 350},
+            {"max_sentence_length": 450},
+        )
+        switch(case, QWEN)
+        patch("text", remove_diacritics=True)
+        assert freshness() == (
+            ["settings_changed"],
+            {"remove_diacritics": False},
+            {"remove_diacritics": True},
+        )
+        patch("text", remove_diacritics=False)
+        assert freshness()[0] == []
+
+    check()
+    # A text prepared before the settings were recorded: its plan has them.
+    rewrite(metadata_json={"segment_count": 1})
+    check()
+    # Settings this user may not run with leave the answer open, not an error.
+    resolve = case.settings.__class__.resolve
+
+    def refuse_speech(service, session_id, sections=None, *args, **kwargs):
+        if sections == ["tts"]:
+            raise HostFieldRefused(("audio_cpp_executable",), where="tts")
+        return resolve(service, session_id, sections, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(case.settings.__class__, "resolve", refuse_speech)
+        assert freshness()[0] == ["settings_unverifiable"]
+    # A plan that was not made with the text's own settings proves nothing.
+    rewrite(settings_hash="another run")
+    assert freshness()[0] == ["settings_unverifiable"]
+
+
+def test_an_identical_copy_of_the_prepared_text_keeps_the_plan(case):
+    def choose(artifact_id):
+        with case.database.immediate_session() as unit:
+            choose_artifact(unit, case.record.id, "prepare_text", artifact_id)
+        return case.handlers.refresh_generation_plan(case.record.id, {})
+
+    def run():
+        payload = case.services.workflows.resolve_stage(case.record.id, "prepare_text").payload
+        return case.handlers.prepare_text(payload, lambda *_: None, threading.Event())
+
+    first = case.initial_result["artifact_id"]
+    second = run()["artifact_id"]
+    assert first != second
+    choose(first)
+    status = speech_plan_status(case.services, case.record.id, summary=True)
+    assert status["items"][0]["compatible"] is True
+    # Another block length still cuts the text again before generating.
+    case.revision_id = state(case)["active"]
+    switch(case, BREEZE)
+    queued = prepare(case)
+    assert (queued["status"], queued["target_chars"]) == ("queued", 450)
+    assert execute(case, queued)["generation_plan_revision_id"] != case.revision_id
+
+    case.source_path.write_text("Another narrator describes the village.", encoding="utf-8")
+    run()
+    with pytest.raises(RevisionConflict, match="differs from the speech plan"):
+        choose(first)
 
 
 def test_the_first_preparation_has_no_audio_reuse_key(case):

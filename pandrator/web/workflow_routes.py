@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from .access.contracts import AccessContext, ProjectAction
 from .access.session_policy import require_session_access
+from .accounts.execution_actor import execution_actor_scope
 from .database import Database
 from .domain_blueprints import DomainBlueprints
 from .models import Job
@@ -71,8 +72,7 @@ class WorkflowRouteContext:
     stage_history: StageHistoryReader
     trash_stage_artifact: Callable[[Session, str, str, str], dict[str, Any]]
     rerun_impact: Callable[[Session, str, str], dict[str, Any]]
-    # The blocks a run of the stage would leave without audio: read-only, and
-    # slow (it segments the text), so it is asked for apart from the impact.
+    # Segments the text, so it takes longer and is asked for on its own.
     audio_impact: Callable[[str, str], dict[str, Any] | None]
     choose_artifact: Callable[[Session, str, str, str], dict[str, Any]]
     clear_selection: Callable[[Session, str, str], dict[str, Any]]
@@ -157,21 +157,21 @@ def register_workflow_session_routes(
     @require_auth
     def workflow_stage_impact(session_id: str, stage_key: str):
         stage_key = stage_key_from_input(stage_key)
-        include_audio = context.request().args.get("audio") == "1"
-        action = ProjectAction.RUN if include_audio else ProjectAction.READ
+        count_audio = context.request().args.get("audio") == "1"
+        # The count does a run's work on the text, so it asks for a run's access.
+        action = ProjectAction.RUN if count_audio else ProjectAction.READ
         try:
             with database.snapshot_session() as db_session:
-                require_session_access(
-                    db_session, context.access_context(), session_id, action
-                )
+                require_session_access(db_session, context.access_context(), session_id, action)
                 impact = context.rerun_impact(db_session, session_id, stage_key)
         except KeyError:
             return error_response("not_found", "Session not found.", 404)
         except ValueError as error:
             return error_response("stage_unavailable", str(error), 409)
-        if include_audio:
-            # Counted after the snapshot ends: segmenting a book takes a while.
-            audio_impact = context.audio_impact(session_id, stage_key)
+        if count_audio:
+            # Outside the snapshot, which would stay open while a book is cut.
+            with execution_actor_scope(context.access_context().actor):
+                audio_impact = context.audio_impact(session_id, stage_key)
             if audio_impact is not None:
                 impact = {**impact, "audio_impact": audio_impact}
         return context.jsonify(impact)

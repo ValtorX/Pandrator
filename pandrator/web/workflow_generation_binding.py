@@ -658,15 +658,12 @@ def refresh_generation_plan(
                 if active_revision_id:
                     active = session.get(GenerationPlanRevision, active_revision_id)
                     settings = (active.settings_json if active is not None else {}) or {}
-                    bound_source_id = str(settings.get("_source_artifact_id") or "")
                     from .speech_plan_source import revision_source_compatibility
 
                     if (
-                        not bound_source_id
-                        or revision_source_compatibility(
-                            session, settings, source_artifact
-                        )
-                        == "incompatible"
+                        not settings.get("_source_artifact_id")
+                        or revision_source_compatibility(session, settings, source_artifact)
+                        != "exact"
                     ):
                         raise RevisionConflict(
                             "The selected audiobook text differs from the speech plan. "

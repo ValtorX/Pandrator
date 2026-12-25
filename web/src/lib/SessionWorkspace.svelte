@@ -27,7 +27,6 @@
     OutcomePlan,
     SessionRecord,
     SettingsPayload,
-    StageAudioImpact,
     StageRerunImpact,
     StageSettingsMismatch,
     WorkflowStage
@@ -402,11 +401,30 @@
     return '';
   }
 
+  /** Add the blocks a run would leave without audio to the open confirmation. */
+  async function countAudioImpact(stage: Stage) {
+    const confirmation = pendingRun;
+    let audioImpact: StageRerunImpact['audio_impact'];
+    try {
+      audioImpact = (
+        await sessionApi.stageImpact(session.id, stage.key, { audio: true })
+      ).audio_impact;
+    } catch (caught) {
+      audioImpact = { available: false, reason: errorMessage(caught) };
+    }
+    // Closed, or opened again since, for this stage or another.
+    if (!pendingRun || pendingRun !== confirmation) return;
+    pendingRun = {
+      stage,
+      impact: { ...pendingRun.impact, audio_impact: audioImpact },
+      countingAudio: false
+    };
+  }
+
   async function run(
     stage: Stage,
     confirmed = false,
-    reuseStages: string[] | null = null,
-    savedSettings = false
+    reuseStages: string[] | null = null
   ) {
     if (stage.key === 'edit_media') {
       location.href = `/sessions/${session.id}/edit`;
@@ -431,55 +449,16 @@
     }
     runPending = true;
     try {
-      await sendRun(stage, confirmed, reuseStages, savedSettings);
+      await sendRun(stage, confirmed, reuseStages);
     } finally {
       runPending = false;
     }
   }
 
-  // Which confirmation an audio count belongs to; a later one supersedes it.
-  let audioCountRequest = 0;
-
-  /** Fill the open confirmation in with the blocks a re-run would leave without audio. */
-  async function countAudioImpact(stage: Stage) {
-    const request = ++audioCountRequest;
-    let audioImpact: StageAudioImpact | null;
-    try {
-      audioImpact =
-        (await sessionApi.stageImpact(session.id, stage.key, { audio: true }))
-          .audio_impact ?? null;
-    } catch (caught) {
-      audioImpact = {
-        available: false,
-        reason: errorMessage(caught),
-        blocks: null,
-        blocks_with_audio: null,
-        blocks_losing_audio: null,
-        blocks_recut: null
-      };
-    }
-    // The dialog may have been closed, or opened again for another run.
-    if (
-      disposed ||
-      !pendingRun ||
-      pendingRun.stage.key !== stage.key ||
-      request !== audioCountRequest
-    )
-      return;
-    pendingRun = {
-      ...pendingRun,
-      impact: audioImpact
-        ? { ...pendingRun.impact, audio_impact: audioImpact }
-        : pendingRun.impact,
-      countingAudio: false
-    };
-  }
-
   async function sendRun(
     stage: Stage,
     confirmed: boolean,
-    reuseStages: string[] | null,
-    savedSettings: boolean
+    reuseStages: string[] | null
   ) {
     if (stage.key === 'generate_audio') {
       const serviceProblem = await generationServiceProblem();
@@ -492,7 +471,6 @@
       try {
         const impact = await sessionApi.stageImpact(session.id, stage.key);
         const countingAudio = stage.key === 'prepare_text';
-        if (!countingAudio) ++audioCountRequest;
         pendingRun = { stage, impact, countingAudio };
         if (countingAudio) void countAudioImpact(stage);
       } catch (caught) {
@@ -516,8 +494,6 @@
     }
     error = '';
     try {
-      // A counted re-run sends no settings: it resolves the saved settings
-      // the count was made with.
       const body =
         stage.key === 'generate_audio'
           ? {
@@ -525,8 +501,9 @@
               stage_settings: stageSettings,
               ...(reuseStages?.length ? { reuse_stages: reuseStages } : {})
             }
-          : savedSettings
-            ? {}
+          : confirmed && stage.key === 'prepare_text'
+            ? // The saved settings, which the audio count was made with.
+              {}
             : (stageSettings[stage.key] ?? {});
       await sessionApi.runStage(session.id, stage.key, body);
       await load();
@@ -1004,7 +981,6 @@
 
   onDestroy(() => {
     disposed = true;
-    ++audioCountRequest;
   });
 </script>
 
@@ -1375,18 +1351,12 @@
   {runPending}
   pendingMismatch={pendingSettingsMismatch}
   onclose={() => {
-    ++audioCountRequest;
     pendingRun = null;
     pendingSettingsMismatch = null;
   }}
   onrerun={async (stage) => {
-    // A Segment narration confirmation asks for the count of the blocks
-    // losing audio; its run uses the saved settings the count resolved, not
-    // the stage dialog's client copy.
-    const counted = stage.key === 'prepare_text';
-    ++audioCountRequest;
     pendingRun = null;
-    await run(stage, true, null, counted);
+    await run(stage, true);
   }}
   onreuse={async (pending) => {
     try {

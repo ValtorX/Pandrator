@@ -290,6 +290,36 @@ class _FakeManagerClient:
         return _FakePlan()
 
 
+class ManagerCliOpenTests(unittest.TestCase):
+    def _opened(self, state: str) -> str:
+        client = mock.Mock()
+        client.services.return_value = [
+            {
+                "id": "pandrator.api",
+                "endpoint": "http://127.0.0.1:8097",
+                "health": {"state": state},
+            }
+        ]
+        client.recovery_url.return_value = "http://127.0.0.1:8098/recovery"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch(
+                "pandrator_manager.cli.ManagerClient.ensure_running",
+                return_value=client,
+            ),
+            mock.patch(
+                "pandrator_manager.cli.open_desktop_url", return_value=True
+            ) as opened,
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(0, manager_cli_main(["--workspace", directory, "open"]))
+        return opened.call_args.args[0]
+
+    def test_open_goes_to_a_slow_application(self):
+        self.assertEqual("http://127.0.0.1:8097", self._opened("degraded"))
+        self.assertEqual("http://127.0.0.1:8098/recovery", self._opened("unhealthy"))
+
+
 class ManagerCliStoredSettingsTests(unittest.TestCase):
     def _run(self, *arguments: str) -> tuple[_FakeManagerClient, dict]:
         with tempfile.TemporaryDirectory() as directory:
@@ -1602,14 +1632,14 @@ class LegacyImporterTests(unittest.TestCase):
 
 class CoreAdapterTests(unittest.TestCase):
     def test_rvc_runtime_uses_platform_script_and_passes_shared_pixi_path(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="with space ") as directory:
             layout = WorkspaceLayout.from_value(directory)
             layout.ensure_base_directories()
             versions = layout.services / "rvc" / "versions"
             slot = versions / "fixture"
             slot.mkdir(parents=True)
             script = slot / ("run.bat" if os.name == "nt" else "run.sh")
-            script.write_text("", encoding="utf-8")
+            script.write_text("echo started", encoding="utf-8")
             (layout.services / "rvc" / "current.json").write_text(
                 json.dumps({"path": str(slot)}),
                 encoding="utf-8",
@@ -1624,7 +1654,15 @@ class CoreAdapterTests(unittest.TestCase):
             )
             self.assertIsNotNone(spec)
             assert spec is not None
-            self.assertIn(str(script), spec.arguments)
+            started = subprocess.run(
+                [spec.executable, *spec.arguments],
+                cwd=spec.cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertIn("started", started.stdout)
             self.assertIn("--pixi-path", spec.arguments)
             self.assertIn(
                 str(layout.bin / ("pixi.exe" if os.name == "nt" else "pixi")),

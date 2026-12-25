@@ -29,22 +29,22 @@ opens Pandrator in your browser. Older workspace data can still be imported.
 For the retired Qt desktop interface, use an
 [older release](https://github.com/lukaszliniewicz/Pandrator/releases).
 
-[![Download for Windows (.exe)](https://img.shields.io/badge/Download_for_Windows-.exe-2563eb?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.20.5/PandratorManager-0.9.34-windows-x86_64.exe)
-[![Download for Linux (.AppImage)](https://img.shields.io/badge/Download_for_Linux-.AppImage-168572?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.20.5/PandratorManager-0.9.34-x86_64.AppImage)
+[![Download for Windows (.exe)](https://img.shields.io/badge/Download_for_Windows-.exe-2563eb?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.20.7/PandratorManager-0.9.36-windows-x86_64.exe)
+[![Download for Linux (.AppImage)](https://img.shields.io/badge/Download_for_Linux-.AppImage-168572?style=for-the-badge)](https://github.com/lukaszliniewicz/Pandrator/releases/download/v.0.20.7/PandratorManager-0.9.36-x86_64.AppImage)
 
-Windows 10/11 and Linux desktop · x86-64 · Pandrator 0.20.5 / Manager 0.9.34
+Windows 10/11 and Linux desktop · x86-64 · Pandrator 0.20.7 / Manager 0.9.36
 
 [All downloads & release notes](https://github.com/lukaszliniewicz/Pandrator/releases/latest)
 · [Installation help](docs/getting-started/installation.md)
 · [User guides](docs/README.md)
 
-## New in 0.20.5
+## New in 0.20.7
 
-- **Preparing narration again keeps your corrections.** Blocks you edited by hand and spoken forms you reviewed stay, with their audio, where the source text has not changed and brings no spoken form or speech markup of its own.
-- **A stage that is already queued or running is not started twice**, for example from a second browser tab.
-- **Captions without text are left out of SRT files**, and the rest are numbered without gaps.
+- **Corrections by an assistant come back right.** Spaces before words like `’t` stay, a caption split for its length keeps its speaker, and text that does not fit is refused at once with the captions named.
+- **Listening to a caption again starts in seconds**, even near the end of a long video.
+- **On Windows**, language models start without an internet connection. **Download Manager 0.9.36** from the links above: it leaves no folder of its own behind when you uninstall, and starts RVC from a path with a space in it.
 
-See the [0.20.5 release notes](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.5) and [detailed changes](docs/release-changes-0.20.5.md). [0.20.4](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.4) marks voices that still need a reviewed transcript before you start a run. [0.20.3](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.3) warns about speech models a provider shuts down: **OpenAI's stop on 6 January 2027**, and [this page](docs/reference/provider-lifecycle.md) lists what to use instead. [0.20.2](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.2) made the speech plan load faster and upgrades the database on its first start.
+See the [0.20.7 release notes](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.7) and [detailed changes](docs/release-changes-0.20.7.md). [0.20.6](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.6) keeps working when the disk is busy. [0.20.5](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.5) keeps your corrections when narration is prepared again. [0.20.4](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.4) marks voices that still need a reviewed transcript before you start a run. [0.20.3](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.3) warns about speech models a provider shuts down: **OpenAI's stop on 6 January 2027**, and [this page](docs/reference/provider-lifecycle.md) lists what to use instead. [0.20.2](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.20.2) made the speech plan load faster and upgrades the database on its first start.
 
 ## Try your first workflow
 

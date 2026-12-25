@@ -289,7 +289,7 @@
             "type": "string"
           },
           "application_version": {
-            "default": "0.20.5",
+            "default": "0.20.7",
             "title": "Application Version",
             "type": "string"
           },
@@ -3183,6 +3183,17 @@
             "maxItems": 500,
             "minItems": 1,
             "title": "Cue Ids",
+            "type": "array"
+          },
+          "new_turn_boundary_ids": {
+            "description": "Those of split_boundary_ids after which another person speaks. A split alone keeps one turn.",
+            "items": {
+              "maxLength": 120,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 499,
+            "title": "New Turn Boundary Ids",
             "type": "array"
           },
           "speakers": {
@@ -36209,7 +36220,7 @@
         "operationId": "getStageRerunImpact",
         "parameters": [
           {
-            "description": "1 also counts the active plan's blocks a Segment narration run would re-cut and leave without their audio (audio_impact). Only prepare_text has a count; it segments the text and writes nothing.",
+            "description": "1 also counts the blocks a new prepare_text run would leave without their audio (audio_impact). It segments the text, stores nothing, and needs permission to run the project.",
             "in": "query",
             "name": "audio",
             "required": false,

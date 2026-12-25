@@ -5964,7 +5964,7 @@ export interface components {
             api_version?: string;
             /**
              * Application Version
-             * @default 0.20.5
+             * @default 0.20.7
              */
             application_version?: string;
             /** Canonical Origin */
@@ -7059,6 +7059,11 @@ export interface components {
             action: "edit" | "delete" | "merge" | "split";
             /** Cue Ids */
             cue_ids: number[];
+            /**
+             * New Turn Boundary Ids
+             * @description Those of split_boundary_ids after which another person speaks. A split alone keeps one turn.
+             */
+            new_turn_boundary_ids?: string[];
             /** Speakers */
             speakers?: string[];
             /** Split Boundary Ids */
@@ -25220,7 +25225,7 @@ export interface operations {
     getStageRerunImpact: {
         parameters: {
             query?: {
-                /** @description 1 also counts the active plan's blocks a Segment narration run would re-cut and leave without their audio (audio_impact). Only prepare_text has a count; it segments the text and writes nothing. */
+                /** @description 1 also counts the blocks a new prepare_text run would leave without their audio (audio_impact). It segments the text, stores nothing, and needs permission to run the project. */
                 audio?: "0" | "1";
             };
             header?: never;

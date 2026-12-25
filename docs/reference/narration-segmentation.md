@@ -48,6 +48,17 @@ brings its own pause, or the same scene now opens at another block.
 A copied project does not have the edit history, so text edited before the copy
 goes back to the source text when the copy is prepared again.
 
+Before **Segment narration** runs again, the confirmation counts the blocks that
+would be written again and need new audio. The count cuts the text as the run
+will, so it takes about as long on a long book; the run can be started without
+waiting for it. It is the most a run can lose: a block written again with the
+same words keeps its audio if the recording still fits.
+
+**Generate audio** runs **Segment narration** first only when it has to. Each
+prepared text records the settings that decided its blocks, and is reused while
+those settings and its source are unchanged. Another voice, or another speech
+service with the same block length, does not count as a change.
+
 Custom limits can exceed automatic targets. Actual model input and output limits
 still apply. Irodori requests that cannot be shown to fit its text window fail
 locally. Changing an output-token limit is not the same as changing a text limit.

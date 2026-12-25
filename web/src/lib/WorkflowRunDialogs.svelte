@@ -12,8 +12,8 @@
   type PendingRun = {
     stage: WorkflowStage;
     impact: StageRerunImpact;
-    // The blocks a re-run would leave without audio are still being counted.
-    countingAudio?: boolean;
+    // The blocks a run would leave without audio are still being counted.
+    countingAudio: boolean;
   };
 
   type PendingMismatch = {
@@ -59,7 +59,8 @@
         audiobook_sentence_packing_threshold: 'Whole-sentence threshold',
         audiobook_chunking: 'Chunking mode',
         max_sentence_length: 'Maximum sentence length',
-        audiobook_chunk_budget: 'Chunk budget',
+        max_segment_words: 'Maximum words in a block',
+        max_segment_tokenizer_bytes: 'Maximum tokenizer bytes in a block',
         audiobook_dialogue_flow: 'Dialogue flow',
         audiobook_dialogue_merge_allowed: 'Dialogue turn merging',
         audiobook_preparation: 'Audiobook preparation',
@@ -110,23 +111,21 @@
     `${count} ${word}${count === 1 ? '' : 's'}`;
 
   function audioImpactText(impact: StageAudioImpact) {
-    if (!impact.available) {
-      const reason = impact.reason?.trim();
-      return `The blocks that would lose their audio could not be counted${
-        reason ? `: ${/[.!?]$/.test(reason) ? reason : `${reason}.`}` : '.'
-      } You can still run it.`;
-    }
-    const withAudio = impact.blocks_with_audio ?? 0;
-    const losing = impact.blocks_losing_audio ?? 0;
+    if (!impact.available)
+      return `The blocks that would lose their audio could not be counted: ${impact.reason.replace(/[.!?]?$/, '.')} You can still run it.`;
+    const withAudio = impact.blocks_with_audio;
+    const losing = impact.blocks_losing_audio;
+    const sameWords = impact.blocks_same_words;
     if (!withAudio) return 'No block has audio yet, so none would lose it.';
-    if (!losing)
-      return `No block with audio would be cut again: all ${plural(
-        withAudio,
-        'block'
-      )} with audio keep it.`;
-    return `Up to ${plural(losing, 'block')} of the ${withAudio} with audio would be cut again and lose ${
-      losing === 1 ? 'its' : 'their'
-    } audio. They need to be generated again.`;
+    if (!losing) return `Every block with audio (${withAudio}) would keep it.`;
+    const written = `of the ${plural(withAudio, 'block')} with audio would be written again`;
+    if (sameWords === losing)
+      return `${losing} ${written} with the same words. The audio is kept where it still fits.`;
+    return `Up to ${losing} ${written} and ${losing === 1 ? 'needs' : 'need'} new audio.${
+      sameWords
+        ? ` ${sameWords} of them will have the same words, and the audio is kept where it still fits.`
+        : ''
+    }`;
   }
 
   function changedSetting(
@@ -229,24 +228,15 @@
           remain available on the earlier path.
         </p>
       {/if}
-      {#if pendingRun.countingAudio}
+      {#if pendingRun.countingAudio || pendingRun.impact.audio_impact}
         <p
           class="muted mt-4 text-sm"
           data-testid="rerun-audio-impact"
           aria-live="polite"
         >
-          Counting the blocks that would lose their audio…
-        </p>
-      {:else if pendingRun.impact.audio_impact}
-        <p
-          class="mt-4 text-sm {pendingRun.impact.audio_impact
-            .blocks_losing_audio
-            ? 'rounded-xl border border-amber-400/40 bg-amber-500/10 p-4'
-            : 'muted'}"
-          data-testid="rerun-audio-impact"
-          aria-live="polite"
-        >
-          {audioImpactText(pendingRun.impact.audio_impact)}
+          {pendingRun.impact.audio_impact
+            ? audioImpactText(pendingRun.impact.audio_impact)
+            : 'Counting the blocks that would lose their audio…'}
         </p>
       {/if}
       <div class="mt-6 flex justify-end gap-2">
