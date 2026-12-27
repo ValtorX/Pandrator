@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import {
     FileInput,
@@ -26,6 +26,10 @@
     type SessionSourceItem,
     type SourceChangeImpact
   } from './session-flow';
+  import {
+    sourceChangeAppliedMessage,
+    sourceChangeDialogCopy
+  } from './source-change-copy';
 
   let {
     sessionId,
@@ -56,6 +60,41 @@
   let alignmentOpen = $state(false);
   let method = $state<'ctc' | 'ctc_asr_fallback'>('ctc');
   let loadId = 0;
+  let proposeId = 0;
+  let pickerToken = $state(0);
+
+  function openPicker(role: 'primary' | 'media') {
+    if (busy) return;
+    ++pickerToken;
+    picker = role;
+  }
+
+  function closePicker(token?: number) {
+    if (picker !== null && (token === undefined || token === pickerToken)) {
+      ++pickerToken;
+      ++proposeId;
+      picker = null;
+      busy = false;
+    }
+  }
+
+  async function pickFromDialog(
+    token: number,
+    role: 'primary' | 'media',
+    sourceId: string
+  ) {
+    if (picker !== role || token !== pickerToken) return;
+    await propose(role, sourceId);
+  }
+
+  function bodyPortal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return {
+      destroy() {
+        node.remove();
+      }
+    };
+  }
 
   async function load() {
     const id = ++loadId;
@@ -80,17 +119,33 @@
     })
   );
 
+  onDestroy(() => {
+    ++pickerToken;
+    ++proposeId;
+  });
+
   async function propose(role: 'primary' | 'media', sourceId: string | null) {
+    if (busy) return;
+    const id = ++proposeId;
+    busy = true;
     error = '';
-    const impact = await sessionFlowAction<SourceChangeImpact>(
-      sessionId,
-      'sources/change-preview',
-      { role, new_source_asset_id: sourceId },
-      false
-    );
-    if (impact.blocked_reason) throw new Error(impact.blocked_reason);
-    pending = { role, sourceId, impact };
-    picker = null;
+    try {
+      const impact = await sessionFlowAction<SourceChangeImpact>(
+        sessionId,
+        'sources/change-preview',
+        { role, new_source_asset_id: sourceId },
+        false
+      );
+      if (id !== proposeId) return;
+      if (impact.blocked_reason) throw new Error(impact.blocked_reason);
+      pending = { role, sourceId, impact };
+      picker = null;
+    } catch (caught) {
+      if (id !== proposeId) return;
+      throw caught;
+    } finally {
+      if (id === proposeId) busy = false;
+    }
   }
   async function proposeRemoval(role: 'primary' | 'media') {
     try {
@@ -105,19 +160,22 @@
     error = '';
     try {
       const change = pending;
-      await sessionFlowAction(sessionId, 'sources/change', {
+      const result = await sessionFlowAction<{
+        unchanged?: boolean;
+        text_unchanged?: boolean;
+      }>(sessionId, 'sources/change', {
         role: change.role,
         new_source_asset_id: change.sourceId,
         expected_revision: change.impact.session_revision,
         impact_token: change.impact.impact_token
       });
       pending = null;
-      message =
-        change.role === 'primary'
-          ? change.sourceId
-            ? 'Source replaced. The previous derived workflow has been reset.'
-            : 'Source removed and derived workflow reset.'
-          : 'Associated recording updated. Text and reusable speech are preserved; recording-dependent results require regeneration.';
+      message = sourceChangeAppliedMessage(
+        change.role,
+        change.sourceId,
+        result,
+        change.impact.destructive
+      );
       await load();
       await onchanged(message);
     } catch (caught) {
@@ -266,7 +324,7 @@
           <button
             class="btn btn-sm"
             disabled={busy || Boolean(sourceInfo.blocked_reason)}
-            onclick={() => (picker = 'primary')}
+            onclick={() => openPicker('primary')}
             ><Replace size={14} /> Replace source…</button
           >
           {#if !simpleMode}<button
@@ -303,7 +361,7 @@
           <button
             class="btn btn-sm"
             disabled={busy || Boolean(sourceInfo.blocked_reason)}
-            onclick={() => (picker = 'media')}
+            onclick={() => openPicker('media')}
             ><Link2 size={14} />
             {sourceInfo.media
               ? 'Replace recording…'
@@ -386,13 +444,6 @@
   </div>
 </section>
 
-{#if picker}<AddSourceDialog
-    {sessionId}
-    sourceRole={picker}
-    onpick={(sourceId) => propose(picker ?? 'primary', sourceId)}
-    onclose={() => (picker = null)}
-    onadded={() => {}}
-  />{/if}
 {#if preview}<ArtifactPreview
     artifact={{
       id: preview.artifact_id,
@@ -403,74 +454,81 @@
     }}
     onclose={() => (preview = null)}
   />{/if}
-{#if pending}
-  <div class="fixed inset-0 z-[85] grid place-items-center bg-black/45 p-4">
-    <div
-      use:modalFocus={{
-        onclose: () => {
-          if (!busy) pending = null;
-        }
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="source-reset-heading"
-      class="surface max-h-[90vh] w-full max-w-xl overflow-auto rounded-3xl p-6"
-    >
-      <h2 id="source-reset-heading" class="text-xl font-semibold">
-        {pending.role === 'primary'
-          ? pending.sourceId
-            ? 'Replace source and reset this project?'
-            : 'Remove source and reset this project?'
-          : pending.sourceId
-            ? 'Use this associated recording?'
-            : 'Remove the associated recording?'}
-      </h2>
-      <p class="mt-4 text-sm leading-6">
-        {pending.role === 'primary'
-          ? 'The current source’s derived text versions, speech plans, generated takes, assemblies and exports will be removed from this project. This cannot be undone.'
-          : 'Subtitle text, corrections, translations, speech plans and reusable raw takes will be kept. Results tied to the old recording’s timing or soundtrack will need regeneration.'}
-      </p>
-      {#if pending.role === 'primary'}
-        <p class="mt-3 rounded-xl bg-[var(--accent-soft)] p-3 text-sm">
-          {pending.impact.counts.documents ?? 0} text documents · {pending
-            .impact.counts.generation_plans ?? 0} speech-plan histories · {pending
-            .impact.counts.generation_runs ?? 0} audio runs · {pending.impact
-            .derived_files} derived files
-        </p>
-        <p class="muted mt-3 text-sm">
-          Source-library originals, files shared with other projects, settings,
-          voices and usage records are retained.
-        </p>
-      {/if}
-      {#if error}<p role="alert" class="mt-3 text-sm text-red-600">
-          {error}
-        </p>{/if}
-      <div class="mt-5 flex flex-wrap justify-end gap-2">
-        <button class="btn" disabled={busy} onclick={() => (pending = null)}
-          >Cancel</button
+{#if picker || pending}
+  <div use:bodyPortal>
+    {#if picker}
+      {@const activeRole = picker}
+      {@const activeToken = pickerToken}
+      <AddSourceDialog
+        {sessionId}
+        sourceRole={activeRole}
+        onpick={(sourceId) => pickFromDialog(activeToken, activeRole, sourceId)}
+        onclose={() => closePicker(activeToken)}
+        onadded={() => {}}
+      />
+    {/if}
+    {#if pending}
+      {@const dialogCopy = sourceChangeDialogCopy(
+        pending.role,
+        pending.sourceId,
+        pending.impact.destructive,
+        Boolean(pending.impact.text_unchanged)
+      )}
+      <div class="fixed inset-0 z-[85] grid place-items-center bg-black/45 p-4">
+        <div
+          use:modalFocus={{
+            onclose: () => {
+              if (!busy) pending = null;
+            }
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="source-reset-heading"
+          class="surface max-h-[90vh] w-full max-w-xl overflow-auto rounded-3xl p-6"
         >
-        {#if pending.role === 'primary' && !appState.projectLink}<button
-            class="btn"
-            disabled={busy}
-            onclick={() => void startNewSession()}
-            >Use a new project instead</button
-          >{/if}
-        <button
-          class="btn btn-primary"
-          disabled={busy}
-          onclick={() => void apply()}
-          >{#if busy}<LoaderCircle
-              class="animate-spin"
-              size={16}
-            />{/if}{pending.role === 'primary'
-            ? pending.sourceId
-              ? 'Replace source and reset'
-              : 'Remove source and reset'
-            : pending.sourceId
-              ? 'Use recording'
-              : 'Remove recording'}</button
-        >
+          <h2 id="source-reset-heading" class="text-xl font-semibold">
+            {dialogCopy.heading}
+          </h2>
+          <p class="mt-4 text-sm leading-6">
+            {dialogCopy.body}
+          </p>
+          {#if dialogCopy.showResetCounts}
+            <p class="mt-3 rounded-xl bg-[var(--accent-soft)] p-3 text-sm">
+              {pending.impact.counts.documents ?? 0} text documents · {pending
+                .impact.counts.generation_plans ?? 0} speech-plan histories · {pending
+                .impact.counts.generation_runs ?? 0} audio runs · {pending
+                .impact.derived_files} derived files
+            </p>
+            <p class="muted mt-3 text-sm">
+              Source-library originals, files shared with other projects,
+              settings, voices and usage records are retained.
+            </p>
+          {/if}
+          {#if error}<p role="alert" class="mt-3 text-sm text-red-600">
+              {error}
+            </p>{/if}
+          <div class="mt-5 flex flex-wrap justify-end gap-2">
+            <button class="btn" disabled={busy} onclick={() => (pending = null)}
+              >Cancel</button
+            >
+            {#if pending.role === 'primary' && !appState.projectLink}<button
+                class="btn"
+                disabled={busy}
+                onclick={() => void startNewSession()}
+                >Use a new project instead</button
+              >{/if}
+            <button
+              class="btn btn-primary"
+              disabled={busy}
+              onclick={() => void apply()}
+              >{#if busy}<LoaderCircle
+                  class="animate-spin"
+                  size={16}
+                />{/if}{dialogCopy.confirmLabel}</button
+            >
+          </div>
+        </div>
       </div>
-    </div>
+    {/if}
   </div>
 {/if}

@@ -23,6 +23,7 @@ from .source_management import (
     change_source_in_session,
     cleanup_reset_files,
     confirm_recording_timing,
+    precompute_source_change_text_match,
     preview_source_change,
     source_status,
     start_new_source_session_in_session,
@@ -249,10 +250,26 @@ def register_session_flow_routes(app: DomainBlueprints, context: RouteContext) -
     @require_auth
     @require_session_action(context, ProjectAction.EDIT)
     def session_source_change_preview(session_id):
-        payload = SourceChangePreviewRequest.model_validate(request.get_json(silent=True) or {})
+        payload = SourceChangePreviewRequest.model_validate(
+            request.get_json(silent=True) or {}
+        ).model_dump()
+        precomputed = precompute_source_change_text_match(
+            services,
+            session_id,
+            role=payload["role"],
+            new_source_asset_id=payload.get("new_source_asset_id"),
+        )
         try:
             with services.database.session() as session:
-                return jsonify(preview_source_change(session, session_id, **payload.model_dump()))
+                return jsonify(
+                    preview_source_change(
+                        session,
+                        session_id,
+                        **payload,
+                        paths=services.paths,
+                        _precomputed_text_match=precomputed,
+                    )
+                )
         except (KeyError, ValueError) as error:
             return failure(error)
 
@@ -263,11 +280,23 @@ def register_session_flow_routes(app: DomainBlueprints, context: RouteContext) -
         payload = SourceChangeRequest.model_validate(
             request.get_json(silent=True) or {}
         ).model_dump()
+        precomputed = precompute_source_change_text_match(
+            services,
+            session_id,
+            role=payload["role"],
+            new_source_asset_id=payload.get("new_source_asset_id"),
+        )
         response = mutate(
             session_id,
             "changeSessionSource",
             payload,
-            lambda session: change_source_in_session(services, session, session_id, **payload),
+            lambda session: change_source_in_session(
+                services,
+                session,
+                session_id,
+                **payload,
+                _precomputed_text_match=precomputed,
+            ),
         )
         if getattr(response, "status_code", 500) == 200:
             cleanup_reset_files(services, session_id)
@@ -280,12 +309,23 @@ def register_session_flow_routes(app: DomainBlueprints, context: RouteContext) -
         payload = SourceChangeRequest.model_validate(
             request.get_json(silent=True) or {}
         ).model_dump()
+        precomputed = precompute_source_change_text_match(
+            services,
+            session_id,
+            role=payload["role"],
+            new_source_asset_id=payload.get("new_source_asset_id"),
+            require_session_creation=True,
+        )
         return mutate(
             session_id,
             "startNewSourceSession",
             payload,
             lambda session: start_new_source_session_in_session(
-                services, session, session_id, **payload
+                services,
+                session,
+                session_id,
+                **payload,
+                _precomputed_text_match=precomputed,
             ),
         )
 
