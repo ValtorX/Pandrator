@@ -42,6 +42,7 @@
   let characters = $state<number | undefined>();
   let sentencePacking = $state<'auto' | 'sentences' | 'clauses'>('auto');
   let sentencePackingThreshold = $state<number | undefined>(300);
+  let shortParagraphWords = $state<number | undefined>(0);
   let dialogueFlow = $state('auto');
   const initialDialogueFlow = $derived(
     String(settings?.effective.audiobook_dialogue_flow ?? 'auto')
@@ -112,6 +113,9 @@
   const initialPackingThreshold = $derived(
     Number(settings?.effective.audiobook_sentence_packing_threshold ?? 300)
   );
+  const initialShortParagraphWords = $derived(
+    Number(settings?.effective.audiobook_short_paragraph_words ?? 0)
+  );
   const dirty = $derived(
     Boolean(
       budget &&
@@ -119,6 +123,7 @@
         (policy === 'manual' && characters !== initialCharacters) ||
         sentencePacking !== initialPacking ||
         sentencePackingThreshold !== initialPackingThreshold ||
+        shortParagraphWords !== initialShortParagraphWords ||
         dialogueFlow !== initialDialogueFlow)
     )
   );
@@ -129,13 +134,17 @@
         Number(characters) <= 8192)) &&
       Number.isInteger(sentencePackingThreshold) &&
       Number(sentencePackingThreshold) >= 1 &&
-      Number(sentencePackingThreshold) <= 8192
+      Number(sentencePackingThreshold) <= 8192 &&
+      Number.isInteger(shortParagraphWords) &&
+      Number(shortParagraphWords) >= 0 &&
+      Number(shortParagraphWords) <= 10
   );
   function reset() {
     if (budget) policy = budget.mode;
     characters = initialCharacters;
     sentencePacking = initialPacking;
     sentencePackingThreshold = initialPackingThreshold;
+    shortParagraphWords = initialShortParagraphWords;
     dialogueFlow = initialDialogueFlow;
   }
   beforeNavigate((navigation) => {
@@ -171,6 +180,7 @@
       characters = initialCharacters;
       sentencePacking = initialPacking;
       sentencePackingThreshold = initialPackingThreshold;
+      shortParagraphWords = initialShortParagraphWords;
       dialogueFlow = initialDialogueFlow;
       error = '';
     } catch (caught) {
@@ -182,7 +192,7 @@
   export function validate() {
     if (dirty && !valid)
       throw new Error(
-        'Enter a valid narration length and whole-sentence threshold before saving.'
+        'Enter a valid narration length, whole-sentence threshold and short-paragraph join before saving.'
       );
   }
   export async function persist() {
@@ -198,6 +208,7 @@
         audiobook_chunking: policy,
         audiobook_sentence_packing: sentencePacking,
         audiobook_sentence_packing_threshold: sentencePackingThreshold,
+        audiobook_short_paragraph_words: shortParagraphWords,
         audiobook_dialogue_flow: dialogueFlow,
         ...(policy === 'manual' ? { max_sentence_length: characters } : {})
       });
@@ -294,6 +305,7 @@
   <NarrationPackingSettings
     bind:policy={sentencePacking}
     bind:threshold={sentencePackingThreshold}
+    bind:shortParagraphWords
   />
   <label class="block text-sm">
     <ParameterLabel

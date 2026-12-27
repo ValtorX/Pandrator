@@ -11,7 +11,7 @@ from sentence_splitter import SentenceSplitter
 from unidecode import unidecode
 
 from . import nemo_normalizer, sentence_segmenter
-from .dialogue_flow import classify_dialogue_paragraphs
+from .dialogue_flow import classify_dialogue_paragraphs, has_dialogue_punctuation
 from .dubbing.languages import normalize_language_code
 from .dubbing.natural_boundaries import natural_split_candidates
 from .dubbing.text_units import (
@@ -21,8 +21,9 @@ from .dubbing.text_units import (
     join_wrapped_lines,
     strip_latin_diacritics,
 )
-from .narration_packing import preserve_sentence_boundaries
+from .narration_packing import preserve_sentence_boundaries, short_paragraph_words
 from .preparation_control import report_share
+from .scene_breaks import is_scene_heading_line, word_count
 
 CHUNK_SIZE = 20000
 CHAPTER_MARKER = "[[Chapter]]"
@@ -534,15 +535,17 @@ def preprocess_text(text: str, settings: dict, progress_callback=None) -> list[d
     if progress_callback:
         progress_callback(0.2, "Splitting narration into processing chunks")
 
-    preserve_dialogue_context = (
-        settings.get("audiobook_preparation") is True
-        and settings.get("audiobook_dialogue_flow") == "auto"
+    # Dialogue turns and a short paragraph with the next one are read across
+    # paragraph borders, so a chunk border must not separate them.
+    single_pass = settings.get("audiobook_preparation") is True and (
+        settings.get("audiobook_dialogue_flow") == "auto"
+        or short_paragraph_words(settings) > 0
     )
     # The availability check loads the model, so it is asked last: a book
     # whose paragraphs the cache holds then never loads it.
     if (
         len(text) > CHUNK_SIZE
-        and not preserve_dialogue_context
+        and not single_pass
         and not sentence_segmenter.is_available()
     ):
         processed_sentences = _parallel_preprocess_text(
@@ -725,6 +728,64 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
     return split_sentences
 
 
+# Private row key: the paragraph this row ends is short and is read in one
+# take with the next paragraph. It never leaves the audiobook packing step.
+_JOIN_NEXT_PARAGRAPH_KEY = "_join_next_paragraph"
+
+
+def _paragraph_word_count(text: str) -> int:
+    """Words in a paragraph.
+
+    Each Han, Hiragana or Katakana character and each letter cluster of Thai, Lao,
+    Khmer, Burmese, Tibetan, Yi, Tai Tham, New Tai Lue, Javanese or Balinese counts
+    as one word, as these scripts are written without spaces. A cluster is shorter than a dictionary word, so the count runs high and
+    a long paragraph is never taken for a short one. Any other run of letters or
+    digits between spaces counts as one, Hangul included, since Korean separates
+    its words.
+    """
+    return word_count(text)
+
+
+def _drop_join_flag(rows: list[dict]) -> None:
+    """A paragraph that yields no rows leaves nothing for the short one before it to join."""
+    if rows:
+        rows[-1].pop(_JOIN_NEXT_PARAGRAPH_KEY, None)
+
+
+def _joins_next_paragraph(
+    body_text: str,
+    paragraph_texts: list[str],
+    paragraph_index: int,
+    scene_gap_marker: str,
+    short_words: int,
+    language: str,
+) -> bool:
+    """Whether a short narration paragraph is read in one take with the next one."""
+    if (
+        short_words <= 0
+        or not any(character.isalpha() for character in body_text)
+        or _paragraph_word_count(body_text) > short_words
+        or paragraph_index + 1 >= len(paragraph_texts)
+    ):
+        return False
+    following = paragraph_texts[paragraph_index + 1]
+    if (
+        not following.strip()
+        or following.strip() == scene_gap_marker
+        or not any(character.isalpha() for character in following)
+    ):
+        return False
+    # A heading-style line stays its own block, with nothing joined to it.
+    if is_scene_heading_line(paragraph_texts[paragraph_index]) or is_scene_heading_line(
+        following
+    ):
+        return False
+    return not (
+        has_dialogue_punctuation(paragraph_texts[paragraph_index], language)
+        or has_dialogue_punctuation(following, language)
+    )
+
+
 def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     """
     Processes a single chunk of text. This is the core logic.
@@ -740,8 +801,7 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     remove_quotation_marks = settings.get('remove_quotation_marks', False)
     normalize_all_caps = settings.get('normalize_all_caps', False)
     tts_service = settings.get('tts_service', 'XTTS')
-
-
+    short_words = short_paragraph_words(settings)
 
     chunk = re.sub(r'\r\n?', '\n', chunk)
     chunk, scene_gap_marker = _mark_scene_gaps(chunk)
@@ -832,6 +892,7 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
 
             body_text = _ensure_line_terminal_punctuation(paragraph_text.strip(), language)
             if not body_text:
+                _drop_join_flag(processed_sentences)
                 continue
 
             sentences = [
@@ -841,8 +902,19 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
             ]
             if preserve_sentences:
                 sentences = _coalesce_nonterminal_sentence_splits(sentences, language)
+            if not sentences:
+                _drop_join_flag(processed_sentences)
+                continue
 
             dialogue_annotation = dialogue_annotations[paragraph_index]
+            join_next = _joins_next_paragraph(
+                body_text,
+                paragraph_texts,
+                paragraph_index,
+                scene_gap_marker,
+                short_words,
+                language,
+            )
             for sentence_index, sentence in enumerate(sentences):
                 sentence_dict = {
                     "original_sentence": sentence,
@@ -863,6 +935,8 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
                     sentence_dict["speech_boundary_after"] = dialogue_annotation[
                         "speech_boundary_after"
                     ]
+                if join_next and sentence_index == len(sentences) - 1:
+                    sentence_dict[_JOIN_NEXT_PARAGRAPH_KEY] = True
                 processed_sentences.append(sentence_dict)
 
     # Split only oversized source sentences, and do so before greedy packing.
@@ -913,6 +987,8 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
             preserve_sentence_boundaries=preserve_sentences,
             audiobook_preparation=True,
         )
+    for row in split_sentences:
+        row.pop(_JOIN_NEXT_PARAGRAPH_KEY, None)
     return split_sentences
 
 
@@ -1523,29 +1599,55 @@ def _append_audiobook_sentences(
     if current_paragraph:
         groups.append(("paragraph", current_paragraph))
 
-    packed_groups = []
-    for group_type, group in groups:
-        if group_type == "chapter":
-            packed_groups.append((group_type, [group]))
-            continue
-
-        packed_groups.append((
-            group_type,
-            _pack_audiobook_paragraph(
-                group,
-                max_sentence_length,
-                max_segment_words=max_segment_words,
-                max_segment_tokenizer_bytes=max_segment_tokenizer_bytes,
-                preserve_sentence_boundaries=preserve_sentence_boundaries,
-            ),
-        ))
+    def pack(rows):
+        return _pack_audiobook_paragraph(
+            rows,
+            max_sentence_length,
+            max_segment_words=max_segment_words,
+            max_segment_tokenizer_bytes=max_segment_tokenizer_bytes,
+            preserve_sentence_boundaries=preserve_sentence_boundaries,
+        )
 
     result = []
     previous_group_type = None
-    for group_type, packed in packed_groups:
+    # A short paragraph packed to one row, waiting to join the next paragraph.
+    carry = None
+    for group_type, group in groups:
         if group_type == "chapter":
-            result.extend(packed)
+            if carry is not None:
+                result.append(carry)
+                carry = None
+            result.append(group)
             previous_group_type = "chapter"
+            continue
+
+        packed = pack(group)
+        single_row_group = len(packed) == 1
+        if carry is not None:
+            first = packed[0]
+            if group[0].get("split_part") is not None:
+                packed = [carry, *packed]
+            else:
+                joined = _join_narration_fragments(
+                    (carry["original_sentence"], first["original_sentence"])
+                )
+                if first.get("split_part") is None and _audiobook_candidate_fits(
+                    joined,
+                    max_sentence_length,
+                    max_segment_words,
+                    max_segment_tokenizer_bytes,
+                ):
+                    packed[0] = {**first, "original_sentence": joined}
+                else:
+                    # The short row goes first in the next paragraph's packing; it
+                    # stays alone only when nothing fits next to it.
+                    packed = pack([carry, *group])
+            carry = None
+        if group[-1].get(_JOIN_NEXT_PARAGRAPH_KEY) and single_row_group:
+            carry = packed.pop()
+            if packed:
+                result.extend(packed)
+            previous_group_type = "paragraph"
             continue
 
         if (
@@ -1589,6 +1691,8 @@ def _append_audiobook_sentences(
             result.extend(packed)
         previous_group_type = "paragraph"
 
+    if carry is not None:
+        result.append(carry)
     return result
 
 

@@ -49,7 +49,8 @@
       max_segments_per_batch: 'segments per batch',
       llm_concurrent_calls: 'parallel requests',
       web_research: 'web research',
-      glossary: 'glossary'
+      glossary: 'glossary',
+      audiobook_short_paragraph_words: 'Join short paragraphs (words)'
     })[field] ?? field.replaceAll('_', ' ');
 
   const mismatchStageLabel = (key: string) =>
@@ -109,15 +110,18 @@
     if (typeof before === 'object' || typeof after === 'object')
       return `${label} changed`;
     const display = (value: unknown) =>
-      value === undefined
-        ? 'not recorded'
-        : value === ''
-          ? 'default'
-          : typeof value === 'boolean'
-            ? value
-              ? 'on'
-              : 'off'
-            : String(value);
+      // Recorded only when it is on.
+      field === 'audiobook_short_paragraph_words' && value === undefined
+        ? '0'
+        : value === undefined
+          ? 'not recorded'
+          : value === ''
+            ? 'default'
+            : typeof value === 'boolean'
+              ? value
+                ? 'on'
+                : 'off'
+              : String(value);
     return `${label}: ${display(before)} → ${display(after)}`;
   }
 </script>

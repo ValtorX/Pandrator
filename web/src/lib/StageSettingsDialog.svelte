@@ -105,7 +105,10 @@
   const narrationPackingValid = $derived(
     Number.isInteger(draft.audiobookSentencePackingThreshold) &&
       Number(draft.audiobookSentencePackingThreshold) >= 1 &&
-      Number(draft.audiobookSentencePackingThreshold) <= 8192
+      Number(draft.audiobookSentencePackingThreshold) <= 8192 &&
+      Number.isInteger(draft.audiobookShortParagraphWords) &&
+      Number(draft.audiobookShortParagraphWords) >= 0 &&
+      Number(draft.audiobookShortParagraphWords) <= 10
   );
 
   $effect(() => {
@@ -658,6 +661,9 @@
         : 'auto';
     draft.audiobookSentencePackingThreshold = Number(
       saved.audiobook_sentence_packing_threshold ?? 300
+    );
+    draft.audiobookShortParagraphWords = Number(
+      saved.audiobook_short_paragraph_words ?? 0
     );
     draft.nemoNormalization = Boolean(saved.enable_nemo_normalization ?? true);
     draft.normalizeAllCaps = Boolean(saved.normalize_all_caps ?? true);
@@ -1808,6 +1814,7 @@
         audiobook_sentence_packing: draft.audiobookSentencePacking,
         audiobook_sentence_packing_threshold:
           draft.audiobookSentencePackingThreshold,
+        audiobook_short_paragraph_words: draft.audiobookShortParagraphWords,
         enable_nemo_normalization: draft.nemoNormalization,
         normalize_all_caps: draft.normalizeAllCaps,
         remove_diacritics: draft.removeDiacritics,
@@ -1904,8 +1911,13 @@
     const stage = settingsStage;
     const key = settingsStage.key;
     if (key === 'prepare_text' && !narrationPackingValid) {
-      error =
-        'Enter a whole-sentence threshold between 1 and 8,192 characters.';
+      const thresholdValid =
+        Number.isInteger(draft.audiobookSentencePackingThreshold) &&
+        Number(draft.audiobookSentencePackingThreshold) >= 1 &&
+        Number(draft.audiobookSentencePackingThreshold) <= 8192;
+      error = thresholdValid
+        ? 'Enter a whole number from 0 to 10 for the short-paragraph join.'
+        : 'Enter a whole-sentence threshold between 1 and 8,192 characters.';
       return;
     }
     if (
@@ -2723,6 +2735,7 @@
             <NarrationPackingSettings
               bind:policy={draft.audiobookSentencePacking}
               bind:threshold={draft.audiobookSentencePackingThreshold}
+              bind:shortParagraphWords={draft.audiobookShortParagraphWords}
             />
             <details class="rounded-xl border border-[var(--line)] p-4">
               <summary class="cursor-pointer text-sm font-semibold"

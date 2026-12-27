@@ -9,6 +9,7 @@ from pandrator.logic.narration_packing import (
     DEFAULT_SENTENCE_PACKING,
     DEFAULT_SENTENCE_PACKING_THRESHOLD,
     preserve_sentence_boundaries,
+    short_paragraph_words,
 )
 
 
@@ -308,4 +309,31 @@ def test_sentence_packing_settings_default_and_validate_strictly():
         ):
             validate_audiobook_chunking_settings(
                 {"audiobook_sentence_packing_threshold": value}
+            )
+
+
+def test_short_paragraph_words_reader_clamps_to_the_validated_range():
+    for value, expected in ((None, 0), (-3, 0), (2, 2), (10, 10), (11, 10), (500, 10), ("99", 10)):
+        assert short_paragraph_words({"audiobook_short_paragraph_words": value}) == expected
+
+
+def test_short_paragraph_words_validate_a_whole_number_from_zero_to_ten():
+    validate_audiobook_chunking_settings({})
+    for value in (0, 1, 2, 10, "3", " 4 ", "+2"):
+        validate_audiobook_chunking_settings({"audiobook_short_paragraph_words": value})
+        # What validates is what is read: a string reads as its number.
+        assert short_paragraph_words({"audiobook_short_paragraph_words": value}) == int(
+            str(value).strip()
+        )
+
+    for value in (None, True, False, -1, 11, 1.5, 2.0, "x", "1.5", "", [2]):
+        with pytest.raises(
+            ValueError,
+            match=(
+                "^audiobook_short_paragraph_words must be an integer between 0 and 10; "
+                r"enter a whole number from 0 to 10 \(0 turns it off\).$"
+            ),
+        ):
+            validate_audiobook_chunking_settings(
+                {"audiobook_short_paragraph_words": value}
             )
