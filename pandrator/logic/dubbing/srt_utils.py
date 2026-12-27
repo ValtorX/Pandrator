@@ -29,6 +29,7 @@ _SPEAKER_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
+_EMPTY_LINE_RUN = re.compile(r"\n(?:[ \t]*\n)+")
 _SENTENCE_ENDERS = {
     ".",
     "!",
@@ -122,11 +123,17 @@ def format_vtt_timestamp(milliseconds: int) -> str:
     return format_srt_timestamp(milliseconds).replace(",", ".")
 
 
-def parse_srt(srt_content: str, *, infer_speakers: bool = True) -> list[SubtitleSegment]:
+def parse_srt(srt_content: str, *, infer_speakers: bool = False) -> list[SubtitleSegment]:
     """Parse SRT content into subtitle segments.
 
     Invalid blocks are skipped, which mirrors the forgiving behavior Pandrator
     needs for user-supplied subtitle files.
+
+    ``infer_speakers`` is off by default: Pandrator's own files never carry
+    ``Name:`` labels, so guessing on them only takes ordinary words such as
+    "Chapter One:" out of a caption. A subtitle file from outside is read once
+    with inference, when it is adopted (see ``subtitle_sources``), and only a
+    label that occurs at least twice in the file counts as a speaker.
     """
     normalized = str(srt_content or "").replace("\ufeff", "")
     normalized = normalized.replace("\r\n", "\n").replace("\r", "\n").strip(" \t\r\n")
@@ -184,10 +191,12 @@ def parse_srt(srt_content: str, *, infer_speakers: bool = True) -> list[Subtitle
     segments: list[SubtitleSegment] = []
     for index, start_ms, end_ms, speaker, text in parsed_segments:
         normalized_speaker, normalized_text = speaker, text
-        if speaker is None and infer_speakers:
-            normalized_speaker, normalized_text = normalize_speaker_label(
-                text, repeated_speakers
-            )
+        if speaker is None and infer_speakers and repeated_speakers:
+            candidate = speaker_label_candidate(text)
+            if candidate is not None and candidate[0].casefold() in repeated_speakers:
+                normalized_speaker, normalized_text = normalize_speaker_label(
+                    text, repeated_speakers
+                )
         segments.append(
             SubtitleSegment(
                 index=index,
@@ -205,6 +214,7 @@ def compose_srt(segments: list[SubtitleSegment]) -> str:
     blocks: list[str] = []
     for segment in segments:
         _speaker, plain_text = split_speaker_label(str(segment.text or ""))
+        plain_text = close_empty_lines(plain_text)
         if not plain_text:
             continue
         blocks.append(
@@ -219,19 +229,59 @@ def compose_srt(segments: list[SubtitleSegment]) -> str:
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
+def compose_exact_srt(segments: list[SubtitleSegment]) -> str:
+    """Compose approved captions, keeping each one's text as it stands."""
+
+    blocks = [
+        f"{format_srt_timestamp(segment.start_ms)} --> "
+        f"{format_srt_timestamp(segment.end_ms)}\n{close_empty_lines(segment.text)}"
+        for segment in segments
+        if close_empty_lines(segment.text).strip()
+    ]
+    numbered = [f"{number}\n{block}" for number, block in enumerate(blocks, start=1)]
+    return "\n\n".join(numbered) + ("\n" if numbered else "")
+
+
+def parse_exact_srt(srt_content: str) -> list[SubtitleSegment]:
+    """Read captions written by :func:`compose_exact_srt` without cleaning them."""
+
+    normalized = str(srt_content or "").replace("\ufeff", "")
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    segments: list[SubtitleSegment] = []
+    for block in re.split(r"\n[ \t]*\n+", normalized) if normalized else []:
+        lines = block.strip("\n").split("\n")
+        timing = next((index for index, line in enumerate(lines) if "-->" in line), None)
+        if timing is None:
+            raise ValueError("The approved subtitle file has a caption without a timing line.")
+        start_text, end_text = lines[timing].split("-->", 1)
+        number = lines[timing - 1].strip() if timing else ""
+        segments.append(
+            SubtitleSegment(
+                index=int(number) if number.isdigit() else len(segments) + 1,
+                start_ms=parse_srt_timestamp(start_text),
+                end_ms=parse_srt_timestamp(end_text),
+                text="\n".join(lines[timing + 1 :]),
+            )
+        )
+    return segments
+
+
 def compose_vtt(segments: list[SubtitleSegment]) -> str:
     """Compose subtitle segments as browser-compatible WebVTT."""
 
-    blocks = [
-        "\n".join(
-            [
-                f"{format_vtt_timestamp(segment.start_ms)} --> {format_vtt_timestamp(segment.end_ms)}",
-                split_speaker_label(str(segment.text or ""))[1],
-            ]
+    blocks = []
+    for segment in segments:
+        text = close_empty_lines(split_speaker_label(str(segment.text or ""))[1])
+        if not text:
+            continue
+        blocks.append(
+            "\n".join(
+                [
+                    f"{format_vtt_timestamp(segment.start_ms)} --> {format_vtt_timestamp(segment.end_ms)}",
+                    text,
+                ]
+            )
         )
-        for segment in segments
-        if split_speaker_label(str(segment.text or ""))[1]
-    ]
     return "WEBVTT\n\n" + "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
@@ -253,6 +303,17 @@ def renumber_subtitles(srt_content: str) -> str:
     return compose_srt(parse_srt(srt_content, infer_speakers=False))
 
 
+def cut_speaker_label(text: str) -> tuple[str | None, str]:
+    """Take off a bracketed speaker prefix and leave the rest as it stands."""
+
+    stripped = text.lstrip(" \t\r\n")
+    match = _SPEAKER_RE.match(stripped)
+    if not match:
+        return None, text
+    lead = text[: len(text) - len(stripped)]
+    return match.group("speaker").strip(), lead + stripped[match.start("text") :]
+
+
 def split_speaker_label(text: str) -> tuple[str | None, str]:
     """Extract a legacy bracketed speaker prefix from otherwise plain cue text.
 
@@ -265,6 +326,17 @@ def split_speaker_label(text: str) -> tuple[str | None, str]:
     if not match:
         return None, str(text or "").strip(" \t\r\n")
     return match.group("speaker").strip(), match.group("text").strip(" \t\r\n")
+
+
+def close_empty_lines(text: str) -> str:
+    """Keep a caption's words and line breaks, with no empty line inside it.
+
+    An empty line ends an SRT block, so everything after it disappears on the
+    next read. An editor's second Enter would silently lose the rest of the
+    caption from every export and from the speech.
+    """
+
+    return _EMPTY_LINE_RUN.sub("\n", str(text or ""))
 
 
 def _speaker_and_text(text: str) -> tuple[str | None, str]:

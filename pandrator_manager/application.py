@@ -13,11 +13,12 @@ from packaging.version import Version
 from ._version import __version__
 from .components import ComponentRegistry, builtin_registry
 from .components.host import compute_choices, detect_compute
+from .computer import ComputerProbe
 from .context import ManagerContext, WorkspaceLayout
 from .doctor import ManagerDoctor
 from .errors import ConflictError, ManagerError
 from .legacy import LegacyImporter
-from .lifecycle import LifecyclePlanner
+from .lifecycle import LifecyclePlanner, unused_export_destination
 from .models import (
     ComponentInspection,
     DesiredComponentState,
@@ -33,6 +34,7 @@ from .planning import Planner
 from .releases import ReleaseAuthority, ReleasePlanner, TrustStore
 from .releases.discovery import fetch_manager_manifest, manager_manifest_url
 from .state import ManagerStore, StoreEventSink
+from .updates import UpdateCheck, newest_tag
 
 
 class OperationQueue(Protocol):
@@ -75,6 +77,16 @@ class ManagerApplication:
         # share this process-local lock.  It is intentionally owned by the
         # application so every composition path can use the same instance.
         self.lifecycle_lock = threading.RLock()
+        self.computer = ComputerProbe()
+        self.updates = UpdateCheck(
+            self.context,
+            components=self.list_components,
+            manager_release=lambda: str(self.manager_update()["version"]),
+            pandrator_release=lambda: newest_tag(
+                self.context,
+                str(self.registry.definition("pandrator").repo_url),
+            ),
+        )
         self._doctor_lock = threading.Lock()
         self._doctor_run: _DoctorRun | None = None
 
@@ -448,6 +460,46 @@ class ManagerApplication:
                 },
             )
         return plan
+
+    def retry_plan(self, operation_id: str) -> OperationPlan:
+        """Plan a failed operation's intent again, for review. Starts nothing."""
+
+        operation = self.store.get_operation(operation_id)
+        if operation.state not in {
+            OperationState.FAILED,
+            OperationState.CANCELLED,
+        } and not operation.recovery.get("left_out"):
+            raise ConflictError(
+                "Only an operation that failed or was cancelled can be tried again.",
+                {"operation_id": operation_id, "state": operation.state.value},
+            )
+        previous = self.store.get_plan(operation.plan_id)
+        if previous.desired:
+            return self.plan(kind=previous.kind, desired=dict(previous.desired))
+        tasks = {task.kind: task for task in previous.tasks}
+        verify = tasks.get("verify_release")
+        if verify is not None:
+            activate = tasks.get("activate_application_release")
+            return self.release_plan(
+                verify.inputs["manifest"],
+                offline=bool(verify.inputs.get("offline")),
+                start_after_activation=(
+                    activate is None
+                    or bool(activate.inputs.get("start_after_activation", True))
+                ),
+            )
+        uninstall = previous.impacts.get("uninstall")
+        if isinstance(uninstall, dict):
+            # A removal that failed keeps its export, and none is overwritten.
+            export = uninstall.get("export_data")
+            return self.uninstall_plan(
+                purge_data=bool(uninstall.get("purge_data")),
+                export_data=unused_export_destination(export) if export else None,
+            )
+        raise ConflictError(
+            "This operation cannot be planned again. Start it from the Manager instead.",
+            {"operation_id": operation_id},
+        )
 
     def submit_operation(
         self,

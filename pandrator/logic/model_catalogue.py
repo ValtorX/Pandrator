@@ -14,6 +14,7 @@ from typing import Any
 
 from .audio_cpp_catalogue import inventory as audio_cpp_inventory
 from .audio_cpp_catalogue import package_metadata
+from .model_measurements import measured
 from .speech_capabilities import capabilities_for_endpoint_model, capabilities_for_model
 from .tts_language_support import tts_language_support
 
@@ -577,6 +578,8 @@ def _catalogue_rows() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         if raw.get("entry_role") == "component":
             continue
         metadata = copy.deepcopy(raw)
+        if figures := measured(model_id):
+            metadata["measured"] = figures
         control_profile = capabilities_for_model(model_id, backend="audio_cpp",
             family=str(metadata.get("family") or ""),
             voice_mode=str(metadata.get("voice_mode") or ""),
@@ -669,7 +672,7 @@ def _catalogue_rows() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
                 if "lite" in model_id:
                     metadata.setdefault("recommended_for", "Lower-cost, high-volume narration")
             elif provider_id == "gemini" and model_id in _KNOWN_GEMINI_MODELS:
-                metadata.setdefault("description", "Legacy TTS model; Google lists 17 November 2026 as its earliest possible shutdown date. Choose a 3.8 model for new work.")
+                metadata.setdefault("description", "Legacy TTS model. Choose a 3.8 model for new work.")
                 metadata["upstream_status"] = "deprecated"
             if provider_id == "openai" and model_id in {"gpt-4o-mini-tts", "gpt-4o-mini-tts-2025-12-15", "gpt-4o-mini-tts-2025-03-20", "tts-1", "tts-1-hd"}:
                 metadata["upstream_status"] = "deprecated"

@@ -16,12 +16,16 @@ The workspace contains application and component runtimes, caches, Manager
 state, and the configured Pandrator data location. Data and replaceable
 runtimes have different ownership and uninstall behavior.
 
-## Review updates
+## Updating
 
-Manager can check Pandrator and installed local components. Use **Review
-updates** to construct one plan or inspect an individual component action.
-Before execution, the plan reports affected components, downloads, disk and
-path checks, runtime impact, and required confirmation.
+The **Maintenance** page of the Manager says which version of Pandrator and of
+the Manager is installed and whether there is a newer one. **Review update**
+shows what an update would change, download and stop before anything happens.
+Each speech engine has its own **Update**; in Pandrator, **Providers → Local**
+offers one plan for all that have something newer.
+
+The Manager can also be updated by downloading the newer one and starting it:
+it takes over from the one that runs.
 
 Components are downloaded to staging, checked, and activated side by side. A
 failed activation should leave the previous working slot available. Do not
@@ -75,6 +79,11 @@ to stop an operation that supports it.
 
 Repair is appropriate when a managed runtime is incomplete, its environment is
 damaged, a service fails readiness checks, or an activation was interrupted.
+
+Installing and updating take the newest released version. Repair fetches the
+version that is installed, also when it came from a commit between two releases,
+so your projects never meet an older version than the one that last opened them.
+
 Review the repair plan: it should replace owned runtime material while
 preserving user data. If repair repeatedly fails, download diagnostics before
 removing anything.
@@ -105,22 +114,44 @@ selected installation. If the reported workspace or data root is not the one
 you expect, stop rather than “trying it to see what happens”—a philosophical
 method best reserved for soup, not storage.
 
+Close Explorer windows and other programs that have the folder open first. On
+Windows a folder in use cannot be moved; the Manager waits up to twenty seconds
+for it, then puts everything back and starts again.
+
+If you ended the Manager in Task Manager, its engines still run, as
+`python.exe`, `pixi.exe` or `audiocpp_server.exe` from inside the installation
+folder, and hold that folder. Start the Manager again and uninstall from there.
+
+Uninstalling keeps your data, which includes downloaded voice models under
+`Pandrator/data/models`, unless you also choose to delete it. An installation
+from the old desktop version also keeps its recorded voices, its settings and
+the XTTS models you trained; they are copied into the data folder before the
+old files are removed. The stock XTTS model is not copied, as it is downloaded
+again when needed. These places in
+your user profile are shared with other programs and are not removed:
+
+| Folder on Windows | What | Used by |
+| --- | --- | --- |
+| `%LOCALAPPDATA%\rattler\cache` | Pandrator's packages, about 1.7 GB | Pandrator installed with 0.20.8 or older, other Pixi projects |
+| `%USERPROFILE%\.cache\huggingface` | The sentence model, about 0.6 GB | Pandrator 0.20.8 and older, other Hugging Face programs |
+
+From 0.21.0 a new installation keeps both inside its own folder, and so does an
+older one on another drive than your profile. An older installation on the same
+drive keeps its packages where they are, so that they are not downloaded again.
+
 ### Source installer CLI
 
 Use Manager for component updates. The source installer provides installation
 and signed-wheel lifecycle commands.
 
-For the source installer CLI (`python -m pandrator_installer.lifecycle`),
-`uninstall --yes` preserves data by default. `--purge-data` removes application
-and user files, retaining the installation folder and two empty coordination
-files: `.lifecycle-operation.guard` and `.runtime-metadata.guard`. These files
-keep concurrent launch and removal operations coordinated. Uninstall refuses
-while an owned runtime or a backend service holds the installation; stop it
-before retrying. Source installation also requires the app and backend services
-to be stopped, including when adding components to an existing installation.
-If runtime metadata cannot establish that they have stopped, installation refuses
-until that uncertainty is resolved. These CLI rules are separate from Manager
-removal plans.
+The source installer CLI (`python -m pandrator_installer.lifecycle`) has no
+uninstall command: remove an installation from the Manager. The Manager removes
+what it installed. It leaves a source checkout it does not own, such as a
+`Pandrator` folder from before the Manager, so stop that Pandrator, copy what you
+want to keep, and delete the folder yourself. Source installation
+requires the app and backend services to be stopped, including when adding
+components to an existing installation. If runtime metadata cannot establish
+that they have stopped, installation refuses until that uncertainty is resolved.
 
 Signed-wheel updates require a Python environment inside the selected installation.
 A missing or escaped environment must be repaired before updating. The update

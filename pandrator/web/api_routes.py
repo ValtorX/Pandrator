@@ -83,7 +83,7 @@ from .evidence_access import (
 )
 from .generation_routes import register_generation_routes
 from .google_voice_design_routes import register_google_voice_design_routes
-from .http_idempotency import MutationIdempotency
+from .http_idempotency import MutationIdempotency, register_request_lookup_routes
 from .http_serialization import job_payload as _job_payload
 from .http_serialization import job_projects
 from .http_serialization import model_payload as _model_dict
@@ -361,6 +361,7 @@ def register_routes(flask_app: Flask, context: RouteContext) -> None:
     from .generation_control_routes import register_generation_control_routes
 
     register_generation_control_routes(app, context)
+    register_request_lookup_routes(app, context)
     from .generation_recast_routes import register_generation_recast_routes
 
     register_generation_recast_routes(app, context)
@@ -864,7 +865,9 @@ def register_routes(flask_app: Flask, context: RouteContext) -> None:
 
     from .subtitle_source_routes import register_subtitle_source_routes
 
-    register_subtitle_source_routes(app, services, require_auth, error_response)
+    register_subtitle_source_routes(
+        app, services, require_auth, context.guards.require_scope, error_response
+    )
     from .source_passage_routes import register_source_passage_routes
 
     register_source_passage_routes(app, context)

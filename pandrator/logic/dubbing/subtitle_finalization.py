@@ -23,7 +23,7 @@ from .cjk_words import layout_units as cjk_layout_units
 from .cjk_words import word_boundaries as cjk_word_boundaries
 from .languages import normalize_language_code
 from .models import SubtitleSegment
-from .srt_utils import compose_srt, parse_srt
+from .srt_utils import compose_exact_srt, compose_srt, parse_exact_srt, parse_srt
 from .subtitle_integrity import describe_text_difference, subtitle_text_integrity
 from .text_units import (
     clean_text,
@@ -32,6 +32,7 @@ from .text_units import (
     infer_cjk_language,
     join_fragments,
     join_words,
+    split_words,
     subtitle_units,
     word_separator,
 )
@@ -280,7 +281,7 @@ def wrap_subtitle_text(text: str, config: SubtitleFinalizationConfig) -> str:
         return cleaned
     if contains_cjk(cleaned) or config.language.split("-")[0] in {"ja", "zh", "ko"}:
         return _wrap_cjk_text(cleaned, config)
-    words = cleaned.split()
+    words = split_words(cleaned)
     if config.max_lines == 2:
         candidates = [
             index for index in range(1, len(words))
@@ -326,7 +327,7 @@ def _split_words_to_capacity(
 ) -> list[str]:
     cleaned = _clean_text(text)
     cjk = contains_cjk(cleaned) or config.language.split("-")[0] in {"ja", "zh", "ko"}
-    words = _layout_units(cleaned, config) if cjk else cleaned.split()
+    words = _layout_units(cleaned, config) if cjk else split_words(cleaned)
     def join_words(parts: list[str]) -> str:
         return ("" if cjk else " ").join(parts).strip(" \t\r\n")
     if not words:
@@ -834,15 +835,24 @@ def clamp_overlaps_enabled(settings: dict[str, Any] | None) -> bool:
 
 
 def clamp_cue_overlaps(
-    content: str, settings: dict[str, Any] | None = None,
+    content: str, settings: dict[str, Any] | None = None, *, exact: bool = False,
 ) -> tuple[str, int, int]:
-    """Return overlap-clamped SRT content with the clamped and unresolved counts."""
+    """Return overlap-clamped SRT content with the clamped and unresolved counts.
 
-    segments = parse_srt(content, infer_speakers=False)
+    ``exact`` keeps the text of approved captions to the letter.
+    """
+
+    segments = (
+        parse_exact_srt(content) if exact else parse_srt(content, infer_speakers=False)
+    )
     config = SubtitleFinalizationConfig.from_settings(
         settings, text=join_fragments(cue.text for cue in segments)
     )
     clamped_segments, clamped, unresolved = _clamp_overlaps(segments, config)
+    if exact:
+        # Nothing to change: the file stays as it is.
+        clamped_content = compose_exact_srt(clamped_segments) if clamped else content
+        return clamped_content, clamped, unresolved
     return compose_srt(clamped_segments), clamped, unresolved
 
 
@@ -852,17 +862,29 @@ def finalize_srt_file(
     settings: dict[str, Any] | None = None,
     *, preserve_timing: bool = True,
     report: dict[str, int] | None = None,
+    keep_captions: bool = False,
 ) -> str:
+    """Lay out a subtitle file for delivery.
+
+    ``keep_captions`` writes an approved file as it is, without reflowing or
+    splitting; only overlap clamping, when asked for, still changes end times.
+    """
     source_path, destination_path = Path(source), Path(destination)
     content = source_path.read_text(encoding="utf-8-sig")
-    finalized = finalize_srt_content(content, settings, preserve_timing=preserve_timing)
+    finalized = (
+        content
+        if keep_captions
+        else finalize_srt_content(content, settings, preserve_timing=preserve_timing)
+    )
     if not subtitle_text_integrity(content, finalized)["matches"]:
         raise ValueError(
             "Subtitle finalization failed text preservation verification: "
             + describe_text_difference(content, finalized)
         )
     if clamp_overlaps_enabled(settings):
-        finalized, clamped, unresolved = clamp_cue_overlaps(finalized, settings)
+        finalized, clamped, unresolved = clamp_cue_overlaps(
+            finalized, settings, exact=keep_captions
+        )
         if not subtitle_text_integrity(content, finalized)["matches"]:
             raise ValueError(
                 "Subtitle overlap clamping failed text preservation verification: "

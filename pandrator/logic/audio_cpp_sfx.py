@@ -191,6 +191,25 @@ def require_backend(settings: dict, backend: str) -> None:
         )
 
 
+def require_request_backend(settings: dict, request: dict) -> str:
+    """Check a validated request's backend and return what the program is told.
+
+    A program built without CUDA is told to pick the best it has (``best``),
+    unless the model runs on CUDA only.
+    """
+    backend = request["backend"]
+    if backend == "cuda":
+        compiled = runtime_backends(settings)
+        if (
+            compiled
+            and "cuda" not in compiled
+            and generation_models.get_model(request["model_id"]).backends != ("cuda",)
+        ):
+            return "best"
+    require_backend(settings, backend)
+    return backend
+
+
 def sound_catalogue(settings: dict) -> dict[str, Any]:
     """Return a safe, read-only projection of local audio generation models."""
 
@@ -367,6 +386,14 @@ def request_runtime_identity(settings: dict, request: Mapping[str, Any]) -> dict
                 },
             ],
         }
+    # Up to 0.20.8 these families were sent "steps", which audio.cpp ignores, so
+    # a take that asks for another count than the default was made with the
+    # default. It must not be offered again as made with these settings.
+    model = generation_models.get_model(model_id)
+    if model.family in {"yue2", "minimax_h3"}:
+        default = dict(model.parameters)["num_inference_steps"]["default"]
+        if canonical.get("parameters", {}).get("num_inference_steps", default) != default:
+            identity = {**identity, "steps_option": "num_inference_steps"}
     return identity
 
 
@@ -455,7 +482,7 @@ def generate_sound(
         raise processing.AudioProcessingError("audio.cpp output parent must already exist.")
 
     processing.check_cancelled(cancel_event)
-    require_backend(settings, canonical_request["backend"])
+    backend = require_request_backend(settings, canonical_request)
     if model_id == MODEL_ID:
         runtime_identity(settings)
         if before_io is not None:
@@ -489,6 +516,8 @@ def generate_sound(
     command = generation_payload.build_argv(
         executable, canonical_request, model_path, target, **adapter_options
     )
+    if backend != canonical_request["backend"]:
+        command[command.index("--backend") + 1] = backend
     if progress is not None:
         progress("generate", 0, 1)
     if before_io is not None:
@@ -524,6 +553,7 @@ __all__ = [
     "request_runtime_identity",
     "runtime_backends",
     "require_backend",
+    "require_request_backend",
     "seed_maximum",
     "sound_catalogue",
     "validate_request",

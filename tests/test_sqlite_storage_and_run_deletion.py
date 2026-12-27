@@ -369,6 +369,7 @@ def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
         ("0099_join_link_submission_note", "0097_translation_branch_holds"),
         ("0100_join_translation_branch_holds", "0098_artifact_list_indexes"),
         ("0101_join_artifact_list_indexes", "0099_speech_plan_status_indexes"),
+        ("0102_join_speech_plan_status_indexes", "0100_job_quick"),
     ]
     for pair, (fork, upstream) in enumerate(pairs):
         for number, shipped in enumerate([(fork,), (upstream,), (fork, upstream)]):

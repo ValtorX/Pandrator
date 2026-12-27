@@ -20,7 +20,11 @@ from sqlalchemy import func, select
 
 from pandrator.logic.dubbing.correction_splits import split_boundaries
 from pandrator.logic.dubbing.models import SubtitleSegment
-from pandrator.logic.dubbing.srt_utils import compose_srt, split_speaker_label
+from pandrator.logic.dubbing.srt_utils import (
+    close_empty_lines,
+    compose_srt,
+    split_speaker_label,
+)
 from pandrator.logic.dubbing.subtitle_finalization import (
     SubtitleFinalizationConfig,
     finalize_segments,
@@ -54,7 +58,7 @@ from .models import (
     SubtitleEvidence,
 )
 from .settings_policy import adapt_runtime_settings
-from .source_resolution import PrimarySourceResolution
+from .source_resolution import PrimarySourceResolution, resolve_primary_source
 from .subtitle_attribution import reviewed_for, validate_attribution
 from .subtitle_media import resolve_subtitle_media
 from .temporal_overlap import overlap_indexes
@@ -74,6 +78,42 @@ def cleanup_review_publications(paths: Sequence[Path]) -> None:
             logger.warning(
                 "Could not remove subtitle publication %s", path, exc_info=True,
             )
+
+
+def stage_subtitle_file(destination: Path, content: str) -> Path:
+    """Write and flush a subtitle file beside its destination."""
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    staged = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        cleanup_review_publications([staged])
+        raise
+    return staged
+
+
+def publish_staged_subtitle(staged: Path, destination: Path) -> None:
+    """Move a staged subtitle file into place so that it survives a power loss."""
+
+    # Same-directory replacement also works on data roots without hard links.
+    os.replace(staged, destination)
+    # File fsync during preparation does not persist the renamed directory
+    # entry. Keep the previous publication's best-effort crash durability.
+    try:
+        directory_fd = os.open(destination.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        # Directory fsync is not supported on every platform/filesystem.
+        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -1660,7 +1700,7 @@ class SubtitleReviewService:
             start_ms = int(item.get("start_ms") or 0)
             end_ms = int(item.get("end_ms") or 0)
             legacy_speaker, text = split_speaker_label(
-                str(item.get("text") or "").strip()
+                close_empty_lines(str(item.get("text") or "")).strip()
             )
             if not text:
                 continue
@@ -2237,6 +2277,13 @@ class SubtitleReviewService:
                 "composition_settings": deepcopy(composition_settings)}
                if _prepared_canonical is not None else {}),
         }
+        if stage == "transcription":
+            # The recording these captions describe. A later plan compares it
+            # with the transcription stage's input, so captions written by
+            # hand or corrected here are not transcribed over again.
+            recording = resolve_primary_source(session, session_id).artifact
+            if recording is not None:
+                metadata["source_artifact_id"] = recording.id
         # Precompute the logical packet on transient records, including its
         # validation/hashes. Only self-source identity needs filling at publish.
         output_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -2257,15 +2304,8 @@ class SubtitleReviewService:
         directory = self.session_dir_resolver(session_id)
         directory.mkdir(parents=True, exist_ok=True)
         destination = directory / f"reviewed_{stage}_r{next_revision_number}_{uuid4().hex}.srt"
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.", suffix=".tmp", dir=directory
-        )
-        staged = Path(temporary_name)
+        staged = stage_subtitle_file(destination, content)
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
             registration = self.artifacts.prepare_registration(staged, settings=settings)
             registration = replace(
                 registration,
@@ -2426,20 +2466,8 @@ class SubtitleReviewService:
         document.active_revision_id = revision.id
         # This UUID destination belongs only to this attempt; the explicit
         # existence guard above prevents replacing an existing publication.
-        # Same-directory replacement also works on data roots without hard links.
-        os.replace(prepared.staged_path, prepared.destination)
+        publish_staged_subtitle(prepared.staged_path, prepared.destination)
         published_paths.append(prepared.destination)
-        # File fsync during preparation does not persist the renamed directory
-        # entry. Keep the previous publication's best-effort crash durability.
-        try:
-            directory_fd = os.open(prepared.destination.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        except OSError:
-            # Directory fsync is not supported on every platform/filesystem.
-            pass
         artifact = self.artifacts.register_in_session(
             session, prepared.destination, kind="srt",
             role="tts_optimized" if prepared.stage == "tts_optimization" else prepared.stage,

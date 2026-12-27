@@ -52,6 +52,10 @@ sampling or style controls. For a cloned voice, use a clean, single-speaker
 sample with an accurate transcript. Short tests reveal pronunciation,
 language, noise, and pacing problems much more cheaply than a full run.
 
+If you choose no model, a new project uses the audio.cpp speech model you
+installed. With several installed, it uses the one you narrated with last, and
+asks you to choose a voice first if there is none.
+
 The project card's TTS settings list pre-built voices for the selected model
 and language, including commercial providers. For compatible cloud providers,
 **Concurrent TTS requests** accepts 1–8 (default 1). Higher values submit small
@@ -179,7 +183,7 @@ version, then poll `pandrator_get_work`. The completed job's
 `result_summary.trailing_breath_removal` reports eligible takes, modified
 takes, total muted duration including ramps and up to ten affected ranges.
 Divide the start and end frames by the reported sample rate to locate them
-in the assembled audio. Use `pandrator_download_artifact` to inspect the result.
+in the assembled audio. Use `pandrator_download_artifact` to inspect the result; the file is there only when `state` is `completed`, so call again otherwise.
 
 For an offline acoustic check from a source checkout, run
 `python scripts/inspect_trailing_breaths.py take.wav` in the project environment.

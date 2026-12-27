@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.error import URLError
-from urllib.request import urlopen
 
+from ..audio_cpp_packages import unknown_models_message
 from ..context import ManagerContext
+from ..errors import ManagerError
+from ..local_http import local_urlopen
 from ..models import (
     ComponentDefinition,
     ComponentInspection,
@@ -25,24 +28,30 @@ from ..models import (
     TaskSpec,
 )
 from ..provider_policy import provider_metadata_for
+from ..release_tags import is_newer, newest_release, release_of_version
 from .audiocpp import (
     AUDIO_CPP_PORT,
     AUDIO_CPP_VERSION,
+    TOOLS_KIND,
     component_download_bytes,
     component_packages,
+    host_runs_tools,
     model_packages,
     resolve_assets,
     source_markers_for,
     supported_model_ids,
+    tools_missing,
 )
 from .audiocpp_kokoro import kokoro_japanese_download_bytes
 from .catalog import presentation_for
 from .crispasr import resolve_asset
 from .host import resolve_auto_compute, vulkan_requires_quantized_models
+from .kept_downloads import is_kept
 from .registry import ComponentRegistry
 from .slots import active_component_metadata, active_component_path
 
 _AUDIO_CPP_MODEL_RECEIPT_MAX_BYTES = 64 * 1024
+_COMMIT_ID = re.compile(r"[0-9a-f]{7,40}")
 
 
 class MarkerComponentDriver:
@@ -284,6 +293,17 @@ class MarkerComponentDriver:
                 desired,
                 inspection,
             )
+        return self._install_tasks(context, definition, desired, inspection, repair=False)
+
+    def _install_tasks(
+        self,
+        context: ManagerContext,
+        definition: ComponentDefinition,
+        desired: DesiredComponentState,
+        inspection: ComponentInspection,
+        *,
+        repair: bool,
+    ) -> tuple[TaskSpec, ...]:
         resolved = self.resolve(context, definition, desired)
         stage = self._task(
             definition,
@@ -294,6 +314,7 @@ class MarkerComponentDriver:
                 "repo_url": definition.repo_url,
                 "source_revision": definition.source_revision,
                 "resolved": resolved.model_dump(mode="json"),
+                **self._release_inputs(context, definition, inspection, repair=repair),
             },
             expected_outputs=definition.owned_paths,
         )
@@ -350,7 +371,81 @@ class MarkerComponentDriver:
             definition,
             desired,
             inspection,
+            repair=definition.id == "pandrator",
         )
+
+    @staticmethod
+    def _release_inputs(
+        context: ManagerContext,
+        definition: ComponentDefinition,
+        inspection: ComponentInspection,
+        *,
+        repair: bool,
+    ) -> dict[str, Any]:
+        """Name the release Pandrator is staged from, and the commit to keep.
+
+        Install and update take the newest release. Repair takes what is
+        installed: the release of that version, or the installed commit when it
+        is another one. So does an update that finds no newer release, because
+        an older version could meet a database a newer one has changed.
+        """
+
+        if definition.id != "pandrator" or not definition.repo_url:
+            return {}
+        repository = str(definition.repo_url)
+        # Imported here: the update check imports the component catalogue.
+        from ..updates import checked_out_commit, installed_pandrator
+
+        revision = str(
+            inspection.installed_revision or checked_out_commit(context) or ""
+        ).casefold()
+        kept = revision if _COMMIT_ID.fullmatch(revision) else None
+        try:
+            installed = inspection.installed_version or installed_pandrator(context)
+            release = None
+            restoring = repair and bool(installed or kept)
+            if not restoring:
+                release = newest_release(context, repository)
+                restoring = bool(
+                    release and installed and not is_newer(release.version, installed)
+                )
+            if restoring:
+                release = (
+                    release_of_version(context, repository, installed) if installed else None
+                )
+                if release is None and kept is None:
+                    raise ManagerError(
+                        "no_release_for_installed",
+                        f"Pandrator {installed} is not among the released versions in "
+                        f"{repository}, so its source cannot be fetched again. Nothing was "
+                        "changed. Update once a newer version is released.",
+                        {"installed_version": installed},
+                        409,
+                    )
+            else:
+                kept = None
+                if release is None:
+                    raise ManagerError(
+                        "no_release_found",
+                        f"No released version of Pandrator is tagged in {repository}.",
+                        {"repo_url": repository},
+                        503,
+                    )
+        except ManagerError:
+            raise
+        except Exception as error:
+            raise ManagerError(
+                "release_lookup_failed",
+                f"The released versions of Pandrator could not be read from {repository}.",
+                {"error_type": type(error).__name__},
+                503,
+            ) from error
+        return {
+            "release_tag": release.name if release else None,
+            "release_version": release.version if release else installed,
+            "release_object": release.object_id if release else None,
+            "keep_installed_revision": kept,
+        }
 
     def _plan_replacement(
         self,
@@ -358,8 +453,15 @@ class MarkerComponentDriver:
         definition: ComponentDefinition,
         desired: DesiredComponentState,
         inspection: ComponentInspection,
+        *,
+        repair: bool = False,
     ) -> tuple[TaskSpec, ...]:
-        install = self.plan_install(context, definition, desired, inspection)
+        # Only Pandrator repairs to another version than it installs.
+        install = (
+            self._install_tasks(context, definition, desired, inspection, repair=True)
+            if repair
+            else self.plan_install(context, definition, desired, inspection)
+        )
         if not definition.service_key:
             return install
         stop = self._task(
@@ -424,7 +526,7 @@ class MarkerComponentDriver:
                 message="Service has no assigned endpoint.",
             )
         try:
-            with urlopen(f"{service.endpoint.rstrip('/')}/health", timeout=2) as response:
+            with local_urlopen(f"{service.endpoint.rstrip('/')}/health", timeout=2) as response:
                 state = (
                     HealthState.HEALTHY
                     if 200 <= int(response.status) < 300
@@ -507,7 +609,19 @@ class AudioCppComponentDriver(MarkerComponentDriver):
         inspection = super().inspect(context, definition, desired)
         active = active_component_path(context.layout, definition.id)
         models = self.installed_model_ids(active) if active else None
-        return inspection.model_copy(update={"installed_model_ids": models})
+        update: dict = {"installed_model_ids": models}
+        if (
+            active is not None
+            and inspection.state == ComponentState.PRESENT
+            and tools_missing(context, active)
+        ):
+            # Not broken: speech works. An update adds the missing program.
+            update["problems"] = (
+                *inspection.problems,
+                "An update is needed for music, voice separation and word "
+                "timing. Review the update to add them.",
+            )
+        return inspection.model_copy(update=update)
 
     @staticmethod
     def installed_model_ids(active: Path) -> tuple[str, ...] | None:
@@ -608,10 +722,8 @@ class AudioCppComponentDriver(MarkerComponentDriver):
             if not isinstance(value, str) or value not in supported_ids
         ]
         if unsupported:
-            supported = ", ".join(supported_ids)
             raise ValueError(
-                "audio.cpp only supports these model package IDs: "
-                f"{supported}; unsupported selection: {unsupported!r}."
+                unknown_models_message(map(str, unsupported), supported_ids)
             )
         if len(selected) != len(set(selected)):
             raise ValueError("audio.cpp model package IDs must be unique.")
@@ -630,6 +742,13 @@ class AudioCppComponentDriver(MarkerComponentDriver):
     ) -> tuple[TaskSpec, ...]:
         resolved = self.resolve(context, definition, desired)
         assets, effective = resolve_assets(context, desired.compute, definition)
+        # A system too old for the tools archive still gets speech.
+        usable = tuple(
+            asset for asset in assets
+            if asset.kind != TOOLS_KIND or host_runs_tools(asset)
+        )
+        tools_skipped = len(usable) != len(assets)
+        assets = usable
         selected_models = list(resolved.options["models"])
         installed_models = set(inspection.installed_model_ids or ())
         has_verified_install = (
@@ -666,10 +785,12 @@ class AudioCppComponentDriver(MarkerComponentDriver):
                         "runtime_variant": asset.runtime_variant.value,
                         "kind": asset.kind,
                         "minimum_glibc": asset.minimum_glibc,
+                        "size_bytes": asset.size_bytes,
                     }
                     for asset in assets
                 ],
                 "version": assets[0].version,
+                "tools_skipped": tools_skipped,
                 "requested_compute": desired.compute.value,
                 "effective_compute": effective.value,
                 "models": selected_models,
@@ -691,23 +812,34 @@ class AudioCppComponentDriver(MarkerComponentDriver):
             for model in definition.models
         }
         models_to_download = list(dict.fromkeys([*added_models, *model_refreshes]))
-        model_download_bytes = sum(model_sizes[model_id] for model_id in models_to_download)
+        # A package kept from a failed attempt is on this disk already.
+        model_download_bytes = sum(
+            model_sizes[model_id]
+            for model_id in models_to_download
+            if not is_kept(context.layout, model_id)
+        )
         model_download_bytes += sum(
             component_download_bytes(component.id)
             for component in component_packages(models_to_download)
+            if not is_kept(context.layout, component.id)
         )
         previous_compute = (
             inspection.resolved.compute
             if has_verified_install and inspection.resolved is not None
             else None
         )
+        active = active_component_path(context.layout, definition.id)
         runtime_refresh = (
             not has_verified_install
             or previous_compute != resolved.compute
             or AUDIO_CPP_VERSION not in str(inspection.installed_revision or "")
+            or (active is not None and tools_missing(context, active))
         )
         runtime_allowance = 1024 * 1024 * 1024 if runtime_refresh else 0
         packages = model_packages()
+        tools = [asset for asset in assets if asset.kind == TOOLS_KIND] if runtime_refresh else []
+        tools_download = sum(asset.size_bytes for asset in tools)
+        tools_disk = sum(asset.size_bytes + asset.installed_bytes for asset in tools)
         kokoro_count = sum(
             packages[model_id].family == "kokoro_tts" for model_id in selected_models
         )
@@ -718,9 +850,10 @@ class AudioCppComponentDriver(MarkerComponentDriver):
         japanese_disk = (2 + kokoro_count) * 1024**3 if japanese else 0
         stage = stage.model_copy(
             update={
-                "estimated_download_bytes": model_download_bytes + runtime_allowance + japanese_download,
+                "estimated_download_bytes": model_download_bytes + runtime_allowance
+                + tools_download + japanese_download,
                 "estimated_disk_bytes": int(model_download_bytes * 1.25)
-                + runtime_allowance + japanese_disk,
+                + runtime_allowance + tools_disk + japanese_disk,
             }
         )
         verify = self._task(

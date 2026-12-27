@@ -10,9 +10,9 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from datetime import datetime, timezone
-from functools import wraps
+from functools import partial, wraps
 from io import BytesIO
 from pathlib import Path
 from typing import Callable
@@ -43,8 +43,10 @@ from ..auth import (
     RecoverySessionManager,
     derive_browser_session_keys,
 )
+from ..context import DirectStartSignal
 from ..diagnostics import build_diagnostic_bundle
-from ..errors import ManagerError, NotFoundError
+from ..errors import CancellationRequested, ManagerError, NotFoundError
+from ..measurements import header as measurements_header
 from ..model_maintenance import application_activity
 from ..models import API_VERSION, HealthState, ManagedProcessSpec, ManagedService
 from ..network import (
@@ -58,12 +60,14 @@ from ..processes import CommandRunner, CommandSpec
 from ..runtime_specs import (
     PANDRATOR_API_SERVICE,
     PANDRATOR_MCP_SERVICE,
+    PANDRATOR_SERVICE_START_ORDER,
     PANDRATOR_SERVICE_STOP_ORDER,
     PANDRATOR_WORKER_SERVICES,
+    application_pixi_environment,
     pandrator_runtime_specs,
 )
 from ..state.store import RESTART_MEMORY, SERVICE_RESTARTED
-from ..supervisor import ProcessSupervisor
+from ..supervisor import READ_WAIT_SECONDS, ProcessSupervisor
 from .openapi import build_openapi
 from .schemas import (
     ApplicationNetworkRequest,
@@ -212,7 +216,14 @@ def create_api(
         sessions = recovery_sessions
     recovery_static = Path(__file__).resolve().parent.parent / "recovery_ui" / "static"
     mutation_lock = threading.Lock()
+    # For requests that only ask something to end: they must not wait for what
+    # they are to end, and the first start of an engine lasts up to half an hour.
+    ending_lock = threading.Lock()
     api_shutdown = shutdown_event if shutdown_event is not None else threading.Event()
+    direct_starts: dict[str, DirectStartSignal] = {}
+    # Keys of requests to stop something that have no answer yet.
+    arrived: set[str] = set()
+    arrival_lock = threading.Lock()
     automation = ManagerAutomationService(
         application.store,
         manager_instance_id=str(application.instance_id or ""),
@@ -229,6 +240,8 @@ def create_api(
 
     automation_read_endpoints = {
         "status",
+        "computer",
+        "updates",
         "inventory",
         "capabilities",
         "components",
@@ -248,6 +261,7 @@ def create_api(
         "plans",
         "release_plans",
         "uninstall_plans",
+        "retry_operation",
     }
     automation_runtime_endpoints = {
         "application_start",
@@ -414,7 +428,53 @@ def create_api(
             )
         return response
 
-    def idempotent(handler):
+    def start_directly(
+        service_id: str, action: str = "start", *, stoppable: bool = True
+    ) -> ManagedService:
+        """Start a service for a request; stopping it or the Manager ends the start.
+
+        A start that is part of a larger change is not ``stoppable``: a stop
+        waits for the change, as it does for everything else.
+        """
+
+        signal = DirectStartSignal(api_shutdown)
+        if stoppable:
+            direct_starts[service_id] = signal
+        try:
+            return getattr(supervisor, action)(service_id, cancellation=signal)
+        except CancellationRequested as error:
+            raise RuntimeError(
+                "It was stopped before it had finished starting."
+            ) from error
+        finally:
+            direct_starts.pop(service_id, None)
+
+    def end_direct_starts(
+        running: Mapping[str, DirectStartSignal], selected: Collection[str]
+    ) -> None:
+        # A component's name means all of its services.
+        components = {
+            service.id: service.component_id
+            for service in application.store.list_services()
+        }
+        for service_id, signal in running.items():
+            if not selected or {service_id, components.get(service_id)} & set(selected):
+                signal.request()
+
+    def idempotent(
+        handler,
+        *,
+        lock: threading.Lock = mutation_lock,
+        before: Callable[[Mapping[str, DirectStartSignal]], None] | None = None,
+    ):
+        """Answer a repeated request with the first answer.
+
+        ``before`` runs ahead of the lock, once for each key: a repetition
+        that overtakes the answer must not act a second time. It gets the
+        direct starts that were running when the request arrived: a later one
+        is not this request's to end.
+        """
+
         @wraps(handler)
         def wrapped(*args, **kwargs):
             if request.method in {"GET", "HEAD", "OPTIONS"}:
@@ -453,25 +513,46 @@ def create_api(
                 "path": request.path,
                 "body": redact(request.get_json(silent=True)),
             }
-            with mutation_lock:
-                replay = application.store.api_idempotency_result(
-                    key,
-                    request_payload,
+
+            def answer():
+                with lock:
+                    replay = application.store.api_idempotency_result(
+                        key,
+                        request_payload,
+                    )
+                    if replay is not None:
+                        payload, status_code = replay
+                        return jsonify(payload), status_code
+                    result = make_response(handler(*args, **kwargs))
+                    if result.status_code < 400:
+                        payload = result.get_json(silent=True)
+                        if isinstance(payload, dict):
+                            application.store.record_api_idempotency(
+                                key,
+                                request_payload,
+                                payload,
+                                result.status_code,
+                            )
+                    return result
+
+            if before is None:
+                return answer()
+            with arrival_lock:
+                first = (
+                    application.store.api_idempotency_result(key, request_payload) is None
+                    and key not in arrived
                 )
-                if replay is not None:
-                    payload, status_code = replay
-                    return jsonify(payload), status_code
-                result = make_response(handler(*args, **kwargs))
-                if result.status_code < 400:
-                    payload = result.get_json(silent=True)
-                    if isinstance(payload, dict):
-                        application.store.record_api_idempotency(
-                            key,
-                            request_payload,
-                            payload,
-                            result.status_code,
-                        )
-                return result
+                if first:
+                    arrived.add(key)
+                running = dict(direct_starts)
+            if not first:
+                return answer()
+            try:
+                before(running)
+                return answer()
+            finally:
+                with arrival_lock:
+                    arrived.discard(key)
 
         return wrapped
 
@@ -972,6 +1053,17 @@ def create_api(
             )
         return entries
 
+    @api.get("/v1/computer")
+    def computer():
+        return jsonify(
+            computer=application.computer.describe(application.context.layout.root),
+            measurements=measurements_header(),
+        )
+
+    @api.get("/v1/updates")
+    def updates():
+        return jsonify(application.updates.read(refresh=request.args.get("refresh") == "1"))
+
     @api.get("/v1/inventory")
     def inventory():
         return jsonify(
@@ -984,7 +1076,7 @@ def create_api(
             },
             status=application.status().model_dump(mode="json"),
             components=application.list_components(),
-            services=service_entries(supervisor.snapshot()),
+            services=service_entries(supervisor.snapshot(wait_seconds=READ_WAIT_SECONDS)),
         )
 
     @api.get("/v1/capabilities")
@@ -1069,14 +1161,14 @@ def create_api(
 
     @api.get("/v1/services")
     def services():
-        return jsonify(items=service_entries(supervisor.snapshot()))
+        return jsonify(items=service_entries(supervisor.snapshot(wait_seconds=READ_WAIT_SECONDS)))
 
     @api.get("/v1/services/<service_id>")
     def service(service_id: str):
         item = next(
             (
                 value
-                for value in supervisor.snapshot()
+                for value in supervisor.snapshot(wait_seconds=READ_WAIT_SECONDS)
                 if value.id == service_id
             ),
             None,
@@ -1099,7 +1191,7 @@ def create_api(
         )
         services = {
             service.id: service
-            for service in supervisor.snapshot()
+            for service in supervisor.snapshot(wait_seconds=READ_WAIT_SECONDS)
             if service.id
             in {
                 PANDRATOR_API_SERVICE,
@@ -1328,11 +1420,11 @@ def create_api(
         for specification in specifications:
             supervisor.replace_spec(specification)
 
-    def start_mcp_if_available() -> str | None:
+    def start_mcp_if_available(*, stoppable: bool = True) -> str | None:
         if supervisor.spec(PANDRATOR_MCP_SERVICE) is None:
             return None
         try:
-            supervisor.start(PANDRATOR_MCP_SERVICE)
+            start_directly(PANDRATOR_MCP_SERVICE, stoppable=stoppable)
         except Exception as error:
             logging.exception("Pandrator MCP could not be started")
             emit_application_event(
@@ -1344,14 +1436,14 @@ def create_api(
         return None
 
     @lifecycle_guard("start")
-    def start_application() -> dict:
+    def start_application(*, stoppable: bool = True) -> dict:
         emit_application_event("application.action_requested", "start")
         try:
             ensure_application_installed()
             refresh_application_specs()
             for service_id in PANDRATOR_WORKER_SERVICES:
                 if supervisor.spec(service_id) is not None:
-                    supervisor.start(service_id)
+                    start_directly(service_id, stoppable=stoppable)
         except Exception as error:
             emit_application_event(
                 "application.action_failed",
@@ -1365,7 +1457,7 @@ def create_api(
                 str(error) or "Pandrator could not be started.",
                 http_status=409,
             ) from error
-        mcp_error = start_mcp_if_available()
+        mcp_error = start_mcp_if_available(stoppable=stoppable)
         emit_application_event("application.started", "start", error=mcp_error)
         if application_environment is not None:
             application_environment.pop("PANDRATOR_OWNER_PASSWORD", None)
@@ -1471,7 +1563,7 @@ def create_api(
         return jsonify(start_application())
 
     @api.post("/v1/application/stop")
-    @idempotent
+    @partial(idempotent, before=lambda running: end_direct_starts(running, PANDRATOR_SERVICE_STOP_ORDER))
     def application_stop():
         return jsonify(stop_application())
 
@@ -1494,7 +1586,7 @@ def create_api(
             refresh_application_specs()
             for service_id in PANDRATOR_WORKER_SERVICES:
                 if supervisor.spec(service_id) is not None:
-                    supervisor.start(service_id)
+                    start_directly(service_id)
         except Exception as error:
             emit_application_event(
                 "application.action_failed",
@@ -1609,7 +1701,10 @@ def create_api(
                 CommandSpec(
                     argv=(api_spec.executable, *arguments),
                     cwd=Path(api_spec.cwd) if api_spec.cwd else None,
-                    env={"PANDRATOR_OWNER_PASSWORD": password},
+                    env={
+                        **application_pixi_environment(application.context.layout),
+                        "PANDRATOR_OWNER_PASSWORD": password,
+                    },
                     timeout_seconds=5 * 60,
                     label="initialize Pandrator owner authentication",
                 )
@@ -1620,6 +1715,45 @@ def create_api(
                 "Pandrator owner authentication could not be initialized.",
                 http_status=409,
             ) from error
+
+    def running_application_services() -> list[str]:
+        """The Pandrator services running now, API and workers and MCP, in start order."""
+
+        running = {
+            service.id
+            for service in supervisor.snapshot()
+            if service.process is not None
+        }
+        return [
+            service_id
+            for service_id in PANDRATOR_SERVICE_START_ORDER
+            if service_id in running
+        ]
+
+    def start_again(service_ids: list[str]) -> None:
+        """Start again the services a network change stopped, or say which failed.
+
+        A service brings along what it needs, as with every other start. MCP
+        is optional when Pandrator starts, but not here: it was running.
+        """
+
+        for service_id in service_ids:
+            try:
+                if service_id == PANDRATOR_MCP_SERVICE:
+                    problem = start_mcp_if_available(stoppable=False)
+                    if problem:
+                        raise RuntimeError(problem)
+                else:
+                    start_directly(service_id, stoppable=False)
+            except Exception as error:
+                raise ManagerError(
+                    "application_start_failed",
+                    str(error) or "Pandrator could not be started.",
+                    {"service_id": service_id},
+                    409,
+                ) from error
+        if application_environment is not None:
+            application_environment.pop("PANDRATOR_OWNER_PASSWORD", None)
 
     @api.get("/v1/network")
     def network_status():
@@ -1669,7 +1803,12 @@ def create_api(
                 "be sent over plain remote HTTP.",
                 http_status=409,
             )
-        was_running = bool(application_snapshot()["running"])
+        if exposure == application_exposure_state["value"] and not password:
+            return jsonify(network_snapshot())
+        # Any running service, not only a complete API with its workers: the
+        # API alone still listens on the old address.
+        running_before = running_application_services()
+        was_running = bool(running_before)
         if was_running and not payload.restart_if_running:
             raise ManagerError(
                 "application_stop_required",
@@ -1695,9 +1834,30 @@ def create_api(
             )
             if application_installed:
                 refresh_application_specs()
-                if was_running:
-                    start_application()
+            if was_running:
+                # The owner's password may have changed by now.
+                start_again(running_before)
         except Exception:
+            if was_running:
+                # Whatever the failed start left running goes first: specs are
+                # only recomposed while nothing is running.
+                try:
+                    stop_application()
+                except Exception as error:
+                    logging.exception(
+                        "Could not stop Pandrator after a failed network change"
+                    )
+                    if PANDRATOR_API_SERVICE in running_application_services():
+                        # It listens on the new address. Settings that said
+                        # otherwise would hide who can reach it.
+                        raise ManagerError(
+                            "network_change_incomplete",
+                            "Pandrator did not start completely with the new network "
+                            "access, and could not be stopped. It still uses the new "
+                            "access. Stop it, then choose the access you want.",
+                            {"mode": exposure.mode.value},
+                            409,
+                        ) from error
             application_exposure_state["value"] = previous
             try:
                 save_network_configuration(
@@ -1711,12 +1871,27 @@ def create_api(
                 logging.exception(
                     "Could not restore the previous network configuration"
                 )
+            specs_restored = True
             if application_installed:
                 try:
-                    refresh_application_specs()
+                    # A worker that did not end keeps its own. It listens
+                    # nowhere, and must not leave the API on the new address.
+                    still_running = running_application_services()
+                    for specification in application_runtime_specs():
+                        if specification.service_id not in still_running:
+                            supervisor.replace_spec(specification)
                 except Exception:
+                    specs_restored = False
                     logging.exception(
                         "Could not restore the previous Pandrator network spec"
+                    )
+            if was_running and specs_restored:
+                # Start what was running again, on the access it had before.
+                try:
+                    start_again(running_before)
+                except Exception:
+                    logging.exception(
+                        "Could not start Pandrator again after a failed network change"
                     )
             raise
         application.context.event_sink.emit(
@@ -1860,8 +2035,19 @@ def create_api(
             ]
         )
 
-    @api.post("/v1/operations/<operation_id>/cancel")
+    @api.post("/v1/operations/<operation_id>/retry")
     @idempotent
+    def retry_operation(operation_id: str):
+        try:
+            plan = application.retry_plan(operation_id)
+        except PlannerValidationError as error:
+            raise ManagerError(
+                "validation_error", str(error)[:2_000], http_status=400
+            ) from error
+        return jsonify(plan.model_dump(mode="json")), 201
+
+    @api.post("/v1/operations/<operation_id>/cancel")
+    @partial(idempotent, lock=ending_lock)
     def cancel_operation(operation_id: str):
         application.store.request_cancellation(operation_id)
         application.context.event_sink.emit(
@@ -1937,7 +2123,7 @@ def create_api(
     @api.get("/v1/logs")
     def logs():
         service_id = request.args.get("service_id", "")
-        known = {service.id for service in supervisor.snapshot()}
+        known = {service.id for service in supervisor.snapshot(wait_seconds=READ_WAIT_SECONDS)}
         if service_id not in known:
             raise NotFoundError(
                 "Managed service was not found.",
@@ -1964,23 +2150,31 @@ def create_api(
         )
         snapshot = supervisor.snapshot()
         known_service_ids = {service.id for service in snapshot}
-        selected = payload.service_ids or tuple(
-            service.id for service in snapshot
-        )
-        unknown_service_ids = tuple(
-            service_id
-            for service_id in payload.service_ids
-            if service_id not in known_service_ids
-        )
+        # A component's name means all of its services.
+        services_of: dict[str, list[str]] = {}
+        for service in snapshot:
+            services_of.setdefault(service.component_id, []).append(service.id)
+        requested: list[str] = []
+        unknown_service_ids: list[str] = []
+        for name in payload.service_ids:
+            if name in known_service_ids:
+                requested.append(name)
+            elif name in services_of:
+                requested.extend(services_of[name])
+            else:
+                unknown_service_ids.append(name)
         if unknown_service_ids:
             raise NotFoundError(
-                "Unknown managed service IDs. Use IDs returned by "
-                "GET /v1/services.",
+                "Unknown service or component name: "
+                f"{', '.join(unknown_service_ids)}.",
                 {
-                    "unknown_service_ids": list(unknown_service_ids),
+                    "unknown_service_ids": unknown_service_ids,
                     "known_service_ids": sorted(known_service_ids),
+                    "known_component_ids": sorted(services_of),
                 },
             )
+        requested = list(dict.fromkeys(requested))
+        selected = tuple(requested) or tuple(service.id for service in snapshot)
         stopped: list[str] = []
         if (
             action in {"start", "restart"}
@@ -2032,14 +2226,17 @@ def create_api(
             ),
         ]
         for service_id, service_action in planned:
-            method = getattr(supervisor, service_action)
             application.context.event_sink.emit(
                 "runtime.action_requested",
                 {"action": service_action, "service_id": service_id},
                 service_id=service_id,
             )
             try:
-                service = method(service_id)
+                service = (
+                    supervisor.stop(service_id)
+                    if service_action == "stop"
+                    else start_directly(service_id, service_action)
+                )
             except KeyError:
                 application.context.event_sink.emit(
                     "runtime.action_failed",
@@ -2103,8 +2300,22 @@ def create_api(
     def runtime_start():
         return runtime_action("start")
 
+    def end_requested_starts(running: Mapping[str, DirectStartSignal]) -> None:
+        selected = RuntimeRequest.model_validate(
+            request.get_json(silent=True) or {}
+        ).service_ids
+        services = application.store.list_services()
+        known = {
+            *running,
+            *(service.id for service in services),
+            *(service.component_id for service in services),
+        }
+        # One unknown name refuses the whole request, so it must end nothing.
+        if set(selected) <= known:
+            end_direct_starts(running, selected)
+
     @api.post("/v1/runtime/stop")
-    @idempotent
+    @partial(idempotent, before=end_requested_starts)
     def runtime_stop():
         return runtime_action("stop")
 
@@ -2114,7 +2325,7 @@ def create_api(
         return runtime_action("restart")
 
     @api.post("/v1/runtime/stop-manager")
-    @idempotent
+    @partial(idempotent, lock=ending_lock)
     def stop_manager():
         if shutdown_callback is None:
             return jsonify(error={"code": "unsupported"}), 501

@@ -13,6 +13,8 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
 
+from pandrator.logic.speaker_labels import strip_matching_speaker_label
+
 from .models import SpeechBlock, SubtitleSegment
 from .natural_boundaries import (
     CONJUNCTIONS,
@@ -265,6 +267,14 @@ def _subtitle_to_part(
         or optimized_inline_speaker
         or ""
     ).strip()
+    if speaker:
+        # A stored speaker is metadata; a matching label in the file text is
+        # not spoken again (files made by versions up to 0.21.0 carry one).
+        # Anything else stays a word of the caption.
+        display_text = strip_matching_speaker_label(display_text, speaker)
+        optimized_text = strip_matching_speaker_label(optimized_text, speaker)
+        if not display_text or not optimized_text:
+            return None
     return _SpeechPart(
         text=display_text,
         optimized_text=optimized_text,
@@ -310,7 +320,8 @@ def _should_merge_parts(
     if previous.turn_id != current.turn_id:
         return False
     if not (
-        _sentence_is_complete(previous.text) and _sentence_is_complete(current.text)
+        _sentence_is_complete(previous.text, current.start_ms - previous.end_ms)
+        and _sentence_is_complete(current.text)
     ):
         return False
     # A rescued phrase already spans a notable source hesitation. Do not then
@@ -343,8 +354,20 @@ def _should_merge_parts(
     )
 
 
-def _sentence_is_complete(text: str) -> bool:
-    return classify_boundary(str(text or ""), "") == 0
+# A Japanese quotation may end a sentence without 。 when a pause follows it.
+_QUOTATION_ENDS = ("」", "』")
+QUOTATION_PAUSE_MS = 400
+
+
+def _sentence_is_complete(text: str, pause_after_ms: int | None = None) -> bool:
+    value = str(text or "")
+    if classify_boundary(value, "") == 0:
+        return True
+    return (
+        pause_after_ms is not None
+        and pause_after_ms >= QUOTATION_PAUSE_MS
+        and value.rstrip().endswith(_QUOTATION_ENDS)
+    )
 
 
 def _repair_diarization_flicker(
@@ -368,9 +391,9 @@ def _repair_diarization_flicker(
         while end < len(repaired):
             previous = repaired[end - 1]
             current = repaired[end]
-            if _sentence_is_complete(previous.text):
-                break
             gap_ms = current.start_ms - previous.end_ms
+            if _sentence_is_complete(previous.text, gap_ms):
+                break
             if (
                 gap_ms < -SAME_SPEAKER_OVERLAP_TOLERANCE_MS
                 or gap_ms > continuation_threshold_ms
@@ -1195,9 +1218,9 @@ def create_speech_blocks(
         ),
     )
     language_code = resolve_speech_language(target_language)
-    subtitles = parse_srt(srt_content, infer_speakers=not preserve_source_boundaries)
+    subtitles = parse_srt(srt_content)
     optimized_subtitles = (
-        parse_srt(speech_srt_content, infer_speakers=not preserve_source_boundaries)
+        parse_srt(speech_srt_content)
         if speech_srt_content is not None else None
     )
     if optimized_subtitles is not None and [item.index for item in subtitles] != [
@@ -1272,8 +1295,8 @@ def create_speech_blocks(
             and gap_ms is not None
             and previous.turn_id == part.turn_id
             and previous.speaker_key == part.speaker_key
-            and not _sentence_is_complete(previous.text)
-            and not _sentence_is_complete(previous.optimized_text)
+            and not _sentence_is_complete(previous.text, gap_ms)
+            and not _sentence_is_complete(previous.optimized_text, gap_ms)
             and -SAME_SPEAKER_OVERLAP_TOLERANCE_MS <= gap_ms <= continuation_threshold
             and (gap_ms <= maximum_internal_gap or bridge_pause)
             and within_bridge_span
@@ -1339,7 +1362,7 @@ def create_speech_blocks(
                 elif previous.speaker_key != part.speaker_key:
                     reason_code = "speaker_boundary"
                     summary = "Speaker boundary retained."
-                elif not _sentence_is_complete(previous.text) and gap_ms is not None:
+                elif gap_ms is not None and not _sentence_is_complete(previous.text, gap_ms):
                     if not within_bridge_span:
                         reason_code = "continuation_span_limit"
                         summary = "Extended hesitation would exceed the bounded phrase window."

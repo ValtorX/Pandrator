@@ -32,6 +32,7 @@ from .models import (
     utcnow,
 )
 from .plan_revision_operations import PREPARE_ACTION, PREPARED_FROM_KEY
+from .sound_project_revisions import activate_speech_revision
 from .speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY
 
 
@@ -432,8 +433,7 @@ def store_generation_plan(
                 ],
                 own_markup_decides=True,
             )
-        plan.active_revision_id = revision.id
-        plan.updated_at = utcnow()
+        activate_speech_revision(session, plan, revision.id)
         return revision.id, [
             str(kept.get(index, row["id"])) for index, row in enumerate(rows)
         ]

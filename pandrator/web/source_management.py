@@ -375,8 +375,10 @@ def _extract_comparable_text(
                     settings.get("pdf_remove_repeated_marginals", True)
                 ),
             )
+            # As the cleaning stage does: its own steps are not held to the limits
+            # set for a model's.
             text = source_cleaning.apply_cleaning_operations(
-                document, operations
+                document, operations, trusted_operations=len(operations)
             ).cleaned_text
         else:
             return None

@@ -93,6 +93,11 @@ class ServiceRecoveryTests(unittest.TestCase):
             author=b"Fixture <fixture@example.invalid>",
             committer=b"Fixture <fixture@example.invalid>",
         )
+        # Each commit is a release, as Pandrator's own repository tags them.
+        porcelain.tag_create(
+            str(self.repository),
+            f"v.0.1.{len(porcelain.tag_list(str(self.repository)))}".encode(),
+        )
 
     def _supervisor(self, application):
         supervisor = ProcessSupervisor(
@@ -519,8 +524,8 @@ class ServiceRecoveryTests(unittest.TestCase):
         handles = []
         start = self.supervisor.start
 
-        def observe_start(service_id):
-            result = start(service_id)
+        def observe_start(service_id, **options):
+            result = start(service_id, **options)
             process = self.supervisor._runtime[service_id].process
             assert process is not None
             handles.append(process)

@@ -1176,8 +1176,11 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
                     "The lantern burned beside the window while rain tapped steadily on the glass.",
                     fontsize=12,
                 )
-                # Second page has no native text (scanned image page -> auto_ocr=True).
-                document.new_page(width=500, height=700)
+                # The second page is a scan: a picture and no text of its own.
+                scan = document.new_page(width=500, height=700)
+                picture = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 50, 70), False)
+                picture.clear_with(200)
+                scan.insert_image(scan.rect, pixmap=picture)
                 return document.tobytes()
 
         hybrid_a = _hybrid_pdf("Hybrid A")

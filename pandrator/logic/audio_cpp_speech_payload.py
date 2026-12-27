@@ -1,5 +1,9 @@
 """Own audio.cpp speech request preparation and model language metadata."""
 
+import base64
+import io
+import logging
+import wave
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol, TypeAlias
 
@@ -10,8 +14,10 @@ from .audio_cpp_model_metadata import (
     _audio_cpp_model_metadata as _audio_cpp_model_metadata,
 )
 from .audio_cpp_parameters import (
+    BUILDER_OWNED_OPTION_NAMES,
     FISH_AUDIO_TTS_TEXT_CHUNK_SIZE_DEFAULT,
     _normalize_option_aliases,
+    host_path_option_names,
     request_parameters_for_family,
     request_parameters_for_model,
 )
@@ -96,6 +102,41 @@ _LINKED_REFERENCE_TRANSCRIPT_FAMILIES = {
 }
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
+def _forwardable_legacy_options(
+    family: str, model: str, options: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep the raw option names a model declares, plus those the builder owns.
+
+    A path-typed option is refused, never sent: audio.cpp would read or write
+    that file on the server, and a value saved earlier is refused too. A name
+    that another family types as a path is refused unless this model declares
+    it. Any other name the model does not declare is dropped with a line in the
+    log.
+    """
+
+    declared = request_parameters_for_model(family, model)
+    host_paths = host_path_option_names(family)
+    server_paths = host_path_option_names()
+    forwarded: dict[str, Any] = {}
+    for key, value in options.items():
+        name = str(key)
+        if name.strip().casefold() in _VOICE_REFERENCE_OPTION_KEYS:
+            # Refused with a reason here, as before; the rest is the filter below.
+            _forwardable_voice_reference(value, f"option '{key}'")
+        if name in host_paths or (name in server_paths and name not in declared):
+            raise ValueError(f"Unknown audio.cpp option '{name}' for family '{family}'.")
+        if name in declared or (name in BUILDER_OWNED_OPTION_NAMES and name not in server_paths):
+            forwarded[key] = value
+            continue
+        _LOGGER.info(
+            "Not sending audio.cpp option '%s' for %s: not declared by this model.", name, model
+        )
+    return forwarded
+
+
 def _request_options(tts_settings: Mapping[str, Any], model: str) -> Mapping[str, Any]:
     """The options a request for ``model`` starts from.
 
@@ -141,6 +182,21 @@ _AUK_GENERATOR_MODEL_IDS = frozenset(
         "auk_flash_f16",
         "auk_flash_f32",
         "auk_flash_q8_0",
+    }
+)
+
+
+# Its makers advise about ten seconds. With 13 and 15 s it read the last words
+# of the recording before every passage; with up to 11.4 s it did not, or rarely.
+_OUTETTS_REFERENCE_SECONDS = 12.0
+
+# Supertonic's indexer has no entry for these (it fails the whole passage).
+# Only the request changes: the project's text and captions keep theirs.
+_SUPERTONIC_CHARACTERS = str.maketrans(
+    {
+        **dict.fromkeys("\u201e\u201c\u201d\u00ab\u00bb", '"'),
+        **dict.fromkeys("\u201a\u2018\u2019\u2039\u203a", "'"),
+        "\u7156": "\u6696",
     }
 )
 
@@ -233,6 +289,17 @@ def _has_managed_wav_reference(reference: Any) -> bool:
         and isinstance(data, str)
         and data.casefold().startswith("data:audio/wav;base64,")
     )
+
+
+def _managed_wav_seconds(reference: Any) -> float | None:
+    if not _has_managed_wav_reference(reference):
+        return None
+    try:
+        content = base64.b64decode(reference["data"].split(",", 1)[1])
+        with wave.open(io.BytesIO(content), "rb") as recording:
+            return recording.getnframes() / recording.getframerate()
+    except (ValueError, EOFError, ZeroDivisionError, wave.Error):
+        return None
 
 
 def _omit_neutral_speed(fields: dict[str, Any], family_name: str) -> None:
@@ -538,6 +605,14 @@ def _build_audio_cpp_audio_payload(
         raise ValueError("IndexTTS2 requires a linked WAV reference audio file.")
     if family == "xtts_v2" and not _has_managed_wav_reference(raw_voice_ref):
         raise ValueError("XTTS v2 requires a linked WAV reference audio file.")
+    if family == "outetts":
+        seconds = _managed_wav_seconds(raw_voice_ref)
+        if seconds is not None and seconds > _OUTETTS_REFERENCE_SECONDS:
+            raise ValueError(
+                f"OuteTTS needs a voice recording of about ten seconds; this one has "
+                f"{seconds:.0f}. With a longer one it reads the end of the recording "
+                "before your text. Use a shorter recording with its transcript."
+            )
     if family == "vibevoice" and not linked_reference:
         # No built-in voices: audio.cpp refuses a voice name, and with no
         # reference at all the voice would change from block to block.
@@ -708,11 +783,13 @@ def _build_audio_cpp_audio_payload(
         if family == "xtts_v2":
             # XTTS conditions on the waveform alone, never its transcript.
             options.pop("reference_text", None)
-        if family in {"xtts_v2", "gradium_phonon", "ming3_audio"}:
+        if family in _UNSUPPORTED_SPEED_FAMILIES:
+            # Before the filter below: a legacy speed is refused, not dropped.
             _omit_neutral_speed(options, _UNSUPPORTED_SPEED_FAMILIES[family])
         if family == "ming3_tts" and not isinstance(options.get("speed"), str):
             _omit_neutral_speed(options, "Ming3 TTS")
         _reject_known_unsupported_options(family, model, options)
+        options = _forwardable_legacy_options(family, model, options)
         if family in {"xtts_v2", "gradium_phonon", "ming3_tts", "ming3_audio"}:
             options = validate_options(family, options)
         for key in (
@@ -913,6 +990,8 @@ def _build_audio_cpp_audio_payload(
             options["voice_id"] = selected
         if str(native_language or language or "en").startswith("en"):
             payload["input"] = prepare_english_for_espeak(str(payload["input"]))
+    if family == "supertonic":
+        payload["input"] = str(payload["input"]).translate(_SUPERTONIC_CHARACTERS)
     if family == "reverb":
         payload["input"] = spell_out_numbers(
             str(payload["input"]), str(language or voice or "en")[:2]
@@ -957,6 +1036,16 @@ def _build_audio_cpp_audio_payload(
             payload["voice"] = default_voice
             if "voice_id" in options:
                 options["voice_id"] = default_voice
+    if (
+        family == "qwen3_tts"
+        and is_prebuilt
+        and not payload.get("voice")
+        and not options.get("voice_id")
+        and not options.get("speaker")
+        and model in AUDIO_CPP_MODEL_DEFAULT_VOICES
+    ):
+        # Qwen CustomVoice speaks only as one of its own speakers.
+        payload["voice"] = AUDIO_CPP_MODEL_DEFAULT_VOICES[model]
     validate_segment_text_window(model, payload["input"])
     options = single_segment_options(family, payload["input"], options)
     if family == "vibevoice":

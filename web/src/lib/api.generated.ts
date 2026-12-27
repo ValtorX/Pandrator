@@ -1184,6 +1184,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/manager/computer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getManagerComputer"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/manager/doctor": {
         parameters: {
             query?: never;
@@ -1418,6 +1434,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["createManagerUninstallPlan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/manager/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getManagerUpdates"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2029,6 +2061,23 @@ export interface paths {
         };
         /** getPurgeInspection */
         get: operations["getPurgeInspection"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{idempotencyKey}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Says only whether one of the caller's keyed requests is running, completed or unknown. To get the answer of a completed request, send the same request with the same Idempotency-Key again: current access and the payload are checked before the stored answer is returned. */
+        get: operations["getRequestOutcome"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5155,6 +5204,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/translation-projects/{projectId}/settings/{section}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["patchTranslationProjectSettings"];
+        trace?: never;
+    };
     "/api/v1/translation-projects/{projectId}/source": {
         parameters: {
             query?: never;
@@ -5964,7 +6029,7 @@ export interface components {
             api_version?: string;
             /**
              * Application Version
-             * @default 0.20.8
+             * @default 0.21.1
              */
             application_version?: string;
             /** Canonical Origin */
@@ -8544,6 +8609,11 @@ export interface components {
              * @default false
              */
             force?: boolean;
+            /**
+             * Keep Cuts
+             * @default true
+             */
+            keep_cuts?: boolean;
         };
         /** MediaEditProposeRequest */
         MediaEditProposeRequest: {
@@ -9044,7 +9114,7 @@ export interface components {
             allow_vocalizations?: boolean;
             /**
              * Annotation Format
-             * @default pssml
+             * @default xml
              * @enum {string}
              */
             annotation_format?: "pssml" | "xml";
@@ -12232,6 +12302,12 @@ export interface components {
              * @default null
              */
             source_artifact_id?: string | null;
+            /**
+             * Translation Of Artifact Id
+             * @description Translation stage only: the source-language captions these captions translate. The captions are then stored exactly as given.
+             * @default null
+             */
+            translation_of_artifact_id?: string | null;
         };
         /** SubtitleSegmentInput */
         SubtitleSegmentInput: {
@@ -12551,6 +12627,31 @@ export interface components {
             expected_revision: number;
             /** Name */
             name: string;
+        };
+        /** TranslationProjectSettingsPatchRequest */
+        TranslationProjectSettingsPatchRequest: {
+            /** Exceptions */
+            exceptions?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+            /**
+             * Expected Revisions
+             * @default null
+             */
+            expected_revisions?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Languages
+             * @default null
+             */
+            languages?: string[] | null;
+            /** Patch */
+            patch?: {
+                [key: string]: unknown;
+            };
         };
         /** TranslationProjectSourceUpdateRequest */
         TranslationProjectSourceUpdateRequest: {
@@ -16639,6 +16740,24 @@ export interface operations {
             };
         };
     };
+    getManagerComputer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What this computer has */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getManagerDoctorReport: {
         parameters: {
             query?: never;
@@ -17001,6 +17120,24 @@ export interface operations {
             };
             /** @description Current Administrator and both delegated scopes required */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getManagerUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether something newer is available */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -19219,6 +19356,36 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getRequestOutcome: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                idempotencyKey: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What became of one of the caller's keyed requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: date-time */
+                        created_at: string | null;
+                        /** Format: date-time */
+                        expires_at: string | null;
+                        key: string;
+                        /** @enum {string} */
+                        state: "running" | "completed" | "unknown";
+                    };
+                };
             };
         };
     };
@@ -28822,6 +28989,58 @@ export interface operations {
                 content?: never;
             };
             /** @description Invalid selection or request */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchTranslationProjectSettings: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                projectId: string;
+                section: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TranslationProjectSettingsPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Translation project state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Session, checkpoint, or project not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Changed revision, source, or duplicate language */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid project request */
             422: {
                 headers: {
                     [name: string]: unknown;

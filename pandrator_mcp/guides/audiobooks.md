@@ -94,7 +94,10 @@ For deterministic speech-block review, use `pandrator_list_generation_segments`
 to inspect provenance, alignment groups, and the active plan revision. Apply
 only typed immutable topology edits with
 `pandrator_revise_speech_block_plan` (split, merge, restore, or resegment), then follow
-its next action to re-list the new revision.
+its next action to re-list the new revision. To find what needs a look, list with
+`view="review", doubtful_only=true`: blocks cut inside a sentence, with a long
+pause inside, very short, or flagged, with their times, pauses and why each
+block starts where it does.
 
 Use `pandrator_update_generation_segment` for a single wording change or
 `removed=true` to exclude a block from synthesis; `removed=false` restores it.
@@ -192,7 +195,10 @@ as the generation source automatically.
 ## Optional contextual performance
 
 After selecting the accepted speech plan, `pandrator_create_performance_plan`
-adds a separate pSSML delivery draft, not another text rewrite. Use `mode=passive`
+adds a separate draft of delivery directions, not another text rewrite. Keep its
+default `annotation_format=xml`: such a draft carries the speakers of the adopted
+plan. A `pssml` draft holds directions only and is refused over a plan that says
+who speaks. Use `mode=passive`
 to claim/submit bounded performance batches in the MCP host, `mode=llm` for a
 queued configured-provider job, or `mode=manual` for explicit annotation edits.
 The planner sees surrounding semantic text and should intervene sparsely. It

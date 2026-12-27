@@ -413,6 +413,8 @@ export type GpuDevice = {
   vendor: string;
   memory_bytes?: number | null;
   vram_mb?: number | null;
+  /** Shares the computer's memory; null when it cannot be told. */
+  integrated?: boolean | null;
   apis?: string[];
 };
 
@@ -454,6 +456,8 @@ export type RuntimeCapabilities = {
     devices?: GpuDevice[];
     guidance?: string;
   };
+  processor_threads?: number | null;
+  memory_bytes?: number | null;
   recording?: {
     browser_media_recorder?: boolean;
   };
@@ -991,6 +995,8 @@ export type WorkflowStage = {
   resumable?: boolean;
   progress?: number | null;
   progress_basis?: 'job' | 'segments';
+  /** Cancelling was asked for; the work ends at its next safe point. */
+  canceling?: boolean;
   detail?: string | null;
   usage?: WorkflowUsage | null;
   run_metrics?: WorkflowRunMetrics | null;
@@ -1124,6 +1130,7 @@ export type ProviderModelLifecycle = {
   reviewed_on: string;
   source_url: string;
   shutdown_date?: string | null;
+  shutdown_is_earliest?: boolean;
   replacement_model_ids: string[];
   migration_kind: 'tts_model' | 'different_api';
 };

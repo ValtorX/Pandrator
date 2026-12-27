@@ -31,11 +31,14 @@ from .generation_scheduling import (
     enqueue_generation_resume,
     generation_resource_keys,
     interrupt_generation,
+    release_interrupted_run,
     revoke_regeneration_batons,
 )
 from .generation_segment_reads import GenerationSegmentReader, updated_segment_payload
 from .generation_topology import GenerationTopologyService, TopologyBatch
+from .installed_speech_model import ManagerInventory, keep_installed_model
 from .job_execution import current_job_lease
+from .job_lane_kinds import is_quick_selection
 from .jobs import JobQueue
 from .model_base import as_utc
 from .models import (
@@ -87,6 +90,7 @@ from .settings_policy import validate_stt_settings as validate_stt_settings
 from .settings_policy import (
     validate_voiceover_repair_settings as validate_voiceover_repair_settings,
 )
+from .sound_project_revisions import unplace_edited_words
 from .source_library import SourceLibraryService as SourceLibraryService
 
 # Public compatibility re-export used by source-cleaning dispatch.
@@ -133,6 +137,34 @@ _ASSEMBLY_CHANGE_KEYS = frozenset(
         *SCENE_MARK_KEYS,
     }
 )
+
+ACTIVE_JOB_STATUSES = frozenset({"queued", "running", "cancel_requested"})
+
+
+def _names_any(value: Any, names: set[str]) -> bool:
+    """Whether a job payload holds one of these IDs, at any depth."""
+
+    if isinstance(value, str):
+        return value in names
+    if isinstance(value, dict):
+        return any(_names_any(item, names) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_names_any(item, names) for item in value)
+    return False
+
+
+def _job_voiced_every_block(job: Job) -> bool:
+    """Whether a finished generation job left no block without audio."""
+
+    result = job.result_json if isinstance(job.result_json, dict) else {}
+    return bool(
+        job.kind == "generation.run"
+        and job.status == "succeeded"
+        and (
+            result.get("status") == "completed"
+            or (result.get("remaining") == 0 and not result.get("failed_segments"))
+        )
+    )
 
 
 def output_assembly_settings_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -588,6 +620,13 @@ class _TakeDeleteRow(NamedTuple):
     generation_run_id: str | None
     artifact_id: str | None
     status: str
+    is_active: bool
+
+
+class _AssemblyDeleteRow(NamedTuple):
+    id: str
+    artifact_id: str | None
+    job_id: str | None
 
 
 def _chunk_ids(
@@ -613,12 +652,47 @@ class GenerationService(GenerationHistoryReader):
         settings: WorkspaceSettingsService,
         artifacts=None,
         plan_refresher: Callable[[str, dict[str, Any]], str | None] | None = None,
+        manager_bridge: ManagerInventory | None = None,
     ):
         super().__init__(database)
         self.jobs = jobs
         self.settings = settings
         self.artifacts = artifacts
         self.plan_refresher = plan_refresher
+        self.manager_bridge = manager_bridge
+
+    def keep_installed_model(
+        self,
+        session_id: str,
+        *,
+        run_override: dict[str, Any] | None = None,
+        selected_segment_override: dict[str, Any] | None = None,
+        settings_source: str | None = None,
+        settings_source_run_id: str | None = None,
+        generation_run_id: str | None = None,
+        operation: str = "generate",
+    ) -> None:
+        """Settle the speech model of a start that takes the project's settings.
+
+        Refuses with ``SpeechVoiceNotChosen``. A start that replays an earlier
+        run's settings, names its own model or makes no speech needs none.
+        A selection made again from an earlier run may still take that run's
+        settings, so it is not refused here.
+        """
+        if operation == "rvc" or _settings_source_mode(
+            settings_source, settings_source_run_id
+        ) in {"run", "matching_run", "legacy_run"}:
+            return
+        overrides = [
+            (values or {}).get("tts") for values in (run_override, selected_segment_override)
+        ]
+        keep_installed_model(
+            self.settings,
+            self.manager_bridge,
+            session_id,
+            run_override=_merge({}, *(value for value in overrides if isinstance(value, dict))),
+            required=settings_source == "current" or not generation_run_id,
+        )
 
     def _selected_tts_provider_binding(
         self,
@@ -741,6 +815,7 @@ class GenerationService(GenerationHistoryReader):
         text_field: str = "text",
         boundary_flags: bool | None = None,
         operation: str = "summary",
+        doubtful_only: bool = False,
     ) -> dict[str, Any]:
         return GenerationSegmentReader(self.database, self.settings).list_segments(
             session_id,
@@ -766,6 +841,7 @@ class GenerationService(GenerationHistoryReader):
             text_field=text_field,
             boundary_flags=boundary_flags,
             operation=operation,
+            doubtful_only=doubtful_only,
         )
 
     @staticmethod
@@ -1195,7 +1271,7 @@ class GenerationService(GenerationHistoryReader):
         edit made from a view of one. A block that revision no longer lists
         was replaced there since the caller read it.
         """
-        require_generation_content_write(session, "segment", segment_id)
+        session_id = require_generation_content_write(session, "segment", segment_id)
         segment = plan_blocks.block_by_id(session, segment_id)
         if segment is None:
             raise KeyError(segment_id)
@@ -1260,13 +1336,22 @@ class GenerationService(GenerationHistoryReader):
         retained = references.get(original_id)
         if retained is not None:
             result["retained_voice"] = retained_voice_projection(retained)
-        if fitted_before is not None:
+        if writes_content:
             session.flush()
-            follow_block_edits(
+            if fitted_before is not None:
+                follow_block_edits(
+                    session,
+                    targets[original_id].plan_revision_id,
+                    [targets[original_id].id],
+                    fitted_before=fitted_before,
+                )
+            # A sound measured at a word of this block may no longer be where
+            # it was heard; the sounds of every other passage stay as they are.
+            unplace_edited_words(
                 session,
+                session_id,
                 targets[original_id].plan_revision_id,
                 [targets[original_id].id],
-                fitted_before=fitted_before,
             )
         self._follow_pause_edits(session, listed_by, pause_followed)
         if result["id"] != original_id:
@@ -1476,6 +1561,7 @@ class GenerationService(GenerationHistoryReader):
                 block_ids,
                 fitted_before=fitted_before[revision_id],
             )
+            unplace_edited_words(session, session_id, revision_id, block_ids)
         if active_revision_id is not None:
             self._follow_pause_edits(session, active_revision_id, pause_followed)
         if assembly_changed:
@@ -1632,6 +1718,16 @@ class GenerationService(GenerationHistoryReader):
                 session, session_id,
                 (run_override or {}).get("tts"),
                 (selected_segment_override or {}).get("tts"),
+            )
+        if resolved_snapshot is None:
+            self.keep_installed_model(
+                session_id,
+                run_override=run_override,
+                selected_segment_override=selected_segment_override,
+                settings_source=settings_source,
+                settings_source_run_id=settings_source_run_id,
+                generation_run_id=generation_run_id,
+                operation=operation,
             )
         requested_segment_ids = list(dict.fromkeys(str(value) for value in (segment_ids or []) if str(value)))
         explicit_segment_ids = list(requested_segment_ids)
@@ -2127,6 +2223,13 @@ class GenerationService(GenerationHistoryReader):
         if requested or generation_run_id or operation != "generate" or selected_override:
             raise ValueError("Selection preview supports only automatic generate modes, not selected segments, an older run, or alternate segment settings.")
         mode = resolve_mode(stale_only=stale_only, missing_only=missing_only)
+        if resolved_snapshot is None:
+            self.keep_installed_model(
+                session_id,
+                run_override=run_override,
+                settings_source=settings_source,
+                settings_source_run_id=settings_source_run_id,
+            )
         prepared_source = {
             "run_override": run_override,
             "selected_segment_override": {},
@@ -2684,6 +2787,7 @@ class GenerationService(GenerationHistoryReader):
                 session_id=session_id,
                 resource_keys=generation_resource_keys(session_id, snapshot),
             )
+            job.quick = is_quick_selection(prepared.get("explicit_segment_ids"))
             run.job_id = job.id
             run.updated_at = utcnow()
             session.flush()
@@ -3205,11 +3309,31 @@ class GenerationService(GenerationHistoryReader):
             # The post-run repair already ended or never existed. A completed
             # run has nothing to cancel, and must keep its original job link.
             return {"id": run.id, "job_id": run.job_id, "status": run.status}
+        if run.status in {"partial", "failed", "canceled"}:
+            # It has already ended; a late click changes nothing.
+            return {"id": run.id, "job_id": run.job_id, "status": run.status}
+        job_id = run.job_id
+        job = session.get(Job, job_id) if job_id else None
+        if run.status == "paused" and (
+            job is None or job.status not in ACTIVE_JOB_STATUSES
+        ):
+            # The job that paused the run has finished, and the queue would
+            # read its success as that of the run. Only a pause of the optional
+            # pass after the last block left the voiceover whole.
+            run.status = (
+                "completed"
+                if job is not None and _job_voiced_every_block(job)
+                else "canceled"
+            )
+            run.pause_requested = False
+            run.cancel_requested = False
+            run.updated_at = utcnow()
+            # The run it paused for its own work goes on now.
+            release_interrupted_run(session, self.jobs, run)
+            return {"id": run.id, "job_id": run.job_id, "status": run.status}
         run.cancel_requested = True
         run.status = "cancel_requested"
         run.updated_at = utcnow()
-        job_id = run.job_id
-        job = session.get(Job, job_id) if job_id else None
         if job is not None and (
             job.session_id != run.session_id
             or job.kind == "generation.repair-existing"
@@ -3289,6 +3413,97 @@ class GenerationService(GenerationHistoryReader):
                     carried.add(take_id)
         return carried
 
+    @staticmethod
+    def _require_no_work_on_runs(
+        session: Session,
+        session_id: str,
+        run_ids: Sequence[str],
+        assemblies: Sequence[_AssemblyDeleteRow],
+    ) -> None:
+        """Refuse while queued or running work names these runs or their audio."""
+
+        names = {*run_ids, *(assembly.id for assembly in assemblies)}
+        assembly_job_ids = {
+            assembly.job_id for assembly in assemblies if assembly.job_id
+        }
+        for job in session.scalars(
+            select(Job).where(
+                Job.session_id == session_id,
+                Job.status.in_(ACTIVE_JOB_STATUSES),
+            )
+        ):
+            if job.id in assembly_job_ids or _names_any(job.payload_json, names):
+                raise ValueError(
+                    "Queued or running work still needs this run. Wait for it to "
+                    "finish, or cancel it, before deleting the run."
+                )
+
+    @staticmethod
+    def _reselect_after_deletion(
+        session: Session,
+        session_id: str,
+        segment_ids: set[str],
+        unselected_segment_ids: set[str],
+    ) -> None:
+        """Select other audio only where the selected take was deleted.
+
+        ``segment_ids`` are the blocks that lost any take and
+        ``unselected_segment_ids`` those among them that lost the selected one.
+        """
+
+        # Read and written in batches: a long book's run touches thousands of blocks.
+        to_activate: list[str] = []
+        to_deactivate: list[str] = []
+        without_audio: set[str] = set()
+        for chunk in _chunk_ids(segment_ids):
+            selected: dict[str, list[str]] = {}
+            newest: dict[str, str] = {}
+            for take_id, segment_id, status, artifact_id, is_active in session.execute(
+                select(
+                    AudioTake.id,
+                    AudioTake.generation_segment_id,
+                    AudioTake.status,
+                    AudioTake.artifact_id,
+                    AudioTake.is_active,
+                )
+                .where(AudioTake.generation_segment_id.in_(chunk))
+                .order_by(AudioTake.created_at.desc(), AudioTake.id.desc())
+            ):
+                if is_active:
+                    selected.setdefault(segment_id, []).append(take_id)
+                if status == "completed" and artifact_id is not None:
+                    newest.setdefault(segment_id, take_id)
+            for segment_id in chunk:
+                if segment_id not in unselected_segment_ids:
+                    if segment_id not in selected:
+                        without_audio.add(segment_id)
+                    continue
+                # One take at most stays selected, also where several were.
+                replacement = newest.get(segment_id)
+                to_deactivate.extend(
+                    take_id
+                    for take_id in selected.get(segment_id, ())
+                    if take_id != replacement
+                )
+                if replacement is None:
+                    without_audio.add(segment_id)
+                else:
+                    to_activate.append(replacement)
+        for take_ids, is_selected in ((to_activate, True), (to_deactivate, False)):
+            for chunk in _chunk_ids(take_ids):
+                session.execute(
+                    update(AudioTake)
+                    .where(AudioTake.id.in_(chunk))
+                    .values(is_active=is_selected),
+                    execution_options={"synchronize_session": False},
+                )
+        for block in plan_blocks.blocks_by_id(session, without_audio).values():
+            if block.status in {"completed", "stale"}:
+                block.status = "ready"
+                block.updated_at = utcnow()
+        if unselected_segment_ids:
+            mark_output_assemblies_stale(session, session_id)
+
     def delete_run(self, run_id: str) -> dict[str, Any]:
         relative_paths_to_remove: list[str] = []
         with self.database.immediate_session() as session:
@@ -3298,9 +3513,8 @@ class GenerationService(GenerationHistoryReader):
                 raise KeyError(run_id)
             if run.status in {"queued", "running", "pausing", "cancel_requested"}:
                 raise ValueError("Stop or cancel this run before deleting it.")
-            active_job_statuses = {"queued", "running", "cancel_requested"}
             current_job = session.get(Job, run.job_id) if run.job_id else None
-            if current_job is not None and current_job.status in active_job_statuses:
+            if current_job is not None and current_job.status in ACTIVE_JOB_STATUSES:
                 raise ValueError("Wait for this run's job to stop before deleting it.")
             grouped_children: list[GenerationRun] = []
             if run.output_generation_run_id is None:
@@ -3351,7 +3565,7 @@ class GenerationService(GenerationHistoryReader):
                         or (
                             child.job_id is not None
                             and child_job_status_by_id.get(child.job_id)
-                            in active_job_statuses
+                            in ACTIVE_JOB_STATUSES
                         )
                     ),
                     None,
@@ -3365,14 +3579,24 @@ class GenerationService(GenerationHistoryReader):
             take_rows: list[_TakeDeleteRow] = []
             for chunk in _chunk_ids(run_ids):
                 take_rows.extend(
-                    _TakeDeleteRow(take_id, segment_id, take_run_id, artifact_id, status)
-                    for take_id, segment_id, take_run_id, artifact_id, status in session.execute(
+                    _TakeDeleteRow(
+                        take_id, segment_id, take_run_id, artifact_id, status, is_active
+                    )
+                    for (
+                        take_id,
+                        segment_id,
+                        take_run_id,
+                        artifact_id,
+                        status,
+                        is_active,
+                    ) in session.execute(
                         select(
                             AudioTake.id,
                             AudioTake.generation_segment_id,
                             AudioTake.generation_run_id,
                             AudioTake.artifact_id,
                             AudioTake.status,
+                            AudioTake.is_active,
                         ).where(AudioTake.generation_run_id.in_(chunk))
                     ).all()
                 )
@@ -3401,18 +3625,26 @@ class GenerationService(GenerationHistoryReader):
                 if row.id in carried and row.artifact_id is not None
             }
             takes_to_delete = [row for row in take_rows if row.id not in carried]
-            assembly_rows: list[tuple[str, str | None]] = []
+            assembly_rows: list[_AssemblyDeleteRow] = []
             for chunk in _chunk_ids(run_ids):
                 assembly_rows.extend(
-                    (assembly_id, artifact_id)
-                    for assembly_id, artifact_id in session.execute(
-                        select(OutputAssembly.id, OutputAssembly.artifact_id).where(
-                            OutputAssembly.generation_run_id.in_(chunk)
-                        )
+                    _AssemblyDeleteRow(assembly_id, artifact_id, job_id)
+                    for assembly_id, artifact_id, job_id in session.execute(
+                        select(
+                            OutputAssembly.id,
+                            OutputAssembly.artifact_id,
+                            OutputAssembly.job_id,
+                        ).where(OutputAssembly.generation_run_id.in_(chunk))
                     ).all()
                 )
+            self._require_no_work_on_runs(
+                session, run.session_id, run_ids, assembly_rows
+            )
             affected_segment_ids = {
                 row.generation_segment_id for row in takes_to_delete
+            }
+            unselected_segment_ids = {
+                row.generation_segment_id for row in takes_to_delete if row.is_active
             }
             artifact_ids = {
                 row.artifact_id
@@ -3420,7 +3652,7 @@ class GenerationService(GenerationHistoryReader):
                 if row.artifact_id
             }
             artifact_ids.update(
-                artifact_id for _assembly_id, artifact_id in assembly_rows if artifact_id
+                row.artifact_id for row in assembly_rows if row.artifact_id
             )
             artifact_ids.difference_update(carried_artifact_ids)
             # Repair versions clone takes and share their audio artifacts. A
@@ -3466,7 +3698,7 @@ class GenerationService(GenerationHistoryReader):
                 ArtifactService._mark_descendants_stale_many(
                     session, deletable_artifact_ids
                 )
-            assembly_ids = [assembly_id for assembly_id, _artifact_id in assembly_rows]
+            assembly_ids = [row.id for row in assembly_rows]
             for chunk in _chunk_ids(assembly_ids):
                 session.execute(
                     delete(OutputAssembly).where(OutputAssembly.id.in_(chunk)),
@@ -3478,44 +3710,9 @@ class GenerationService(GenerationHistoryReader):
                     delete(AudioTake).where(AudioTake.id.in_(chunk)),
                     execution_options={"synchronize_session": False},
                 )
-            if affected_segment_ids:
-                to_activate: list[str] = []
-                to_deactivate: list[str] = []
-                for chunk in _chunk_ids(affected_segment_ids):
-                    winner_by_segment: dict[str, str] = {}
-                    remaining_rows = session.execute(
-                        select(
-                            AudioTake.id,
-                            AudioTake.generation_segment_id,
-                            AudioTake.artifact_id,
-                            AudioTake.is_active,
-                        )
-                        .where(AudioTake.generation_segment_id.in_(chunk))
-                        .order_by(AudioTake.created_at.desc(), AudioTake.id.desc())
-                    ).all()
-                    for take_id, segment_id, artifact_id, _is_active in remaining_rows:
-                        if artifact_id is not None and segment_id not in winner_by_segment:
-                            winner_by_segment[segment_id] = take_id
-                    for take_id, segment_id, _artifact_id, is_active in remaining_rows:
-                        should_be_active = winner_by_segment.get(segment_id) == take_id
-                        if should_be_active and not is_active:
-                            to_activate.append(take_id)
-                        elif not should_be_active and is_active:
-                            to_deactivate.append(take_id)
-                for chunk in _chunk_ids(to_activate):
-                    session.execute(
-                        update(AudioTake)
-                        .where(AudioTake.id.in_(chunk))
-                        .values(is_active=True),
-                        execution_options={"synchronize_session": False},
-                    )
-                for chunk in _chunk_ids(to_deactivate):
-                    session.execute(
-                        update(AudioTake)
-                        .where(AudioTake.id.in_(chunk))
-                        .values(is_active=False),
-                        execution_options={"synchronize_session": False},
-                    )
+            self._reselect_after_deletion(
+                session, run.session_id, affected_segment_ids, unselected_segment_ids
+            )
             for chunk in _chunk_ids(deletable_artifact_ids):
                 session.execute(
                     delete(Artifact).where(Artifact.id.in_(chunk)),
