@@ -9,6 +9,34 @@ from pydantic import Field, StrictInt, field_validator, model_validator
 from .common import ToolInput
 from .generation_fields import GenerationSegmentField
 
+# The longest manual pause an assistant can set after a block, in milliseconds.
+MAX_SEGMENT_PAUSE_MS = 60_000
+SEGMENT_PAUSE_DESCRIPTION = (
+    "Manual pause after this block, in milliseconds (0-60000); it overrides the pause rules. "
+    "Changed alone, it keeps the block, its speech-plan revision and its audio: the audio "
+    "needs only re-assembly, and a reviewed speech plan reads as unreviewed until it is "
+    "reviewed again."
+)
+CLEAR_SEGMENT_PAUSE_DESCRIPTION = (
+    "Set true to clear this block's manual pause, so the pause rules apply again; only "
+    "re-assembly follows for the audio. Leave silence_after_ms unset; null by itself keeps the existing value."
+)
+SCENE_BREAK_MARK_DESCRIPTION = (
+    "True marks a scene break after this block, so it takes at least the scene pause "
+    "(scene_silence_ms); false clears the mark, so the block's pause is the rules' again. "
+    "A cleared mark is kept as false, and the scene-break preview flags it cleared: true "
+    "(pandrator_mark_scene_breaks skips it through skip_openings). "
+    "Written in place like a manual pause (the block, its revision and its audio are kept; "
+    "only re-assembly follows); send it alone, or with the pause or scene_heading: with any "
+    "other change it is refused."
+)
+SCENE_HEADING_MARK_DESCRIPTION = (
+    "True marks this block as a scene heading, so it takes at least the heading pause "
+    "(scene_heading_silence_ms); false clears the mark, kept as false and flagged "
+    "cleared: true by the scene-break preview. Written in place like "
+    "scene_break_after, and refused with any other change."
+)
+
 
 class ListGenerationSegmentsInput(ToolInput):
     session_id: str = Field(min_length=1, max_length=80)
@@ -59,6 +87,11 @@ class GenerationSegmentChangesInput(ToolInput):
     voice_id: str | None = Field(default=None, max_length=100)
     voice: str | None = Field(default=None, max_length=100)
     language: str | None = Field(default=None, max_length=20)
+    silence_after_ms: int | None = Field(
+        default=None, ge=0, le=MAX_SEGMENT_PAUSE_MS, description=SEGMENT_PAUSE_DESCRIPTION
+    )
+    scene_break_after: bool | None = Field(default=None, description=SCENE_BREAK_MARK_DESCRIPTION)
+    scene_heading: bool | None = Field(default=None, description=SCENE_HEADING_MARK_DESCRIPTION)
 
     @field_validator("text")
     @classmethod
@@ -76,6 +109,10 @@ class UpdateGenerationSegmentInput(GenerationSegmentChangesInput):
         default=False,
         description="Set true to inherit the project voice. Leave voice and voice_id unset; null by itself keeps the existing value.",
     )
+    clear_silence_after: bool = Field(
+        default=False,
+        description=CLEAR_SEGMENT_PAUSE_DESCRIPTION,
+    )
 
     @model_validator(mode="after")
     def validate_voice_override_clear(self):
@@ -84,6 +121,10 @@ class UpdateGenerationSegmentInput(GenerationSegmentChangesInput):
         ):
             raise ValueError(
                 "clear_voice_override cannot be combined with voice or voice_id."
+            )
+        if self.clear_silence_after and self.silence_after_ms is not None:
+            raise ValueError(
+                "clear_silence_after cannot be combined with silence_after_ms."
             )
         return self
 
@@ -113,6 +154,31 @@ class GenerationSegmentBatchChangesInput(ToolInput):
     voice_id: str | None = Field(default=None, max_length=100)
     voice: str | None = Field(default=None, max_length=100)
     language: str | None = Field(default=None, max_length=20)
+    silence_after_ms: int | None = Field(
+        default=None,
+        ge=0,
+        le=MAX_SEGMENT_PAUSE_MS,
+        description=SEGMENT_PAUSE_DESCRIPTION
+        + " An explicit null clears it, so the pause rules apply again.",
+    )
+    clear_silence_after: bool = Field(
+        default=False,
+        description=(
+            "Set true to clear this block's manual pause, so the pause rules apply again; "
+            "an explicit silence_after_ms null clears it too. Do not combine the flag with "
+            "a silence_after_ms value; only re-assembly follows for the audio."
+        ),
+    )
+    scene_break_after: bool | None = Field(
+        default=None,
+        description=SCENE_BREAK_MARK_DESCRIPTION,
+        json_schema_extra={"anyOf": [{"type": "boolean"}]},
+    )
+    scene_heading: bool | None = Field(
+        default=None,
+        description=SCENE_HEADING_MARK_DESCRIPTION,
+        json_schema_extra={"anyOf": [{"type": "boolean"}]},
+    )
 
     @field_validator("text")
     @classmethod
@@ -120,6 +186,14 @@ class GenerationSegmentBatchChangesInput(ToolInput):
         if value is not None and not value.strip():
             raise ValueError("text must not be blank.")
         return value
+
+    @model_validator(mode="after")
+    def validate_pause_clear(self):
+        if self.clear_silence_after and self.silence_after_ms is not None:
+            raise ValueError(
+                "clear_silence_after cannot be combined with silence_after_ms."
+            )
+        return self
 
 
 class UpdateGenerationSegmentBatchItem(ToolInput):
@@ -129,9 +203,12 @@ class UpdateGenerationSegmentBatchItem(ToolInput):
 
     @model_validator(mode="after")
     def require_changes(self) -> "UpdateGenerationSegmentBatchItem":
-        if not self.changes.model_fields_set:
+        supplied = set(self.changes.model_fields_set)
+        if not self.changes.clear_silence_after:
+            supplied.discard("clear_silence_after")
+        if not supplied:
             raise ValueError("changes must contain at least one supported field.")
-        for field_name in ("text", "removed"):
+        for field_name in ("text", "removed", "scene_break_after", "scene_heading"):
             if field_name in self.changes.model_fields_set and getattr(self.changes, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null when supplied.")
         return self

@@ -22,6 +22,7 @@ from pandrator.web.project_speech_references import (
     get_project_speech_reference,
     put_project_speech_reference,
 )
+from pandrator.web.speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY
 from tests.test_performance_plans import (
     _adopted,
     _adopted_xml,
@@ -40,7 +41,7 @@ SENTENCES = [
 ]
 
 
-def _rebuild(case, records, *, force_new=False):
+def _rebuild(case, records, *, force_new=False, settings=None):
     handlers = case["services"]["workflow_handlers"]
     return handlers._store_generation_plan(
         case["session_id"],
@@ -48,7 +49,7 @@ def _rebuild(case, records, *, force_new=False):
             {"speaker": "A", **(record if isinstance(record, dict) else {"text": record})}
             for record in records
         ],
-        settings={},
+        settings=settings or {},
         force_new=force_new,
     )
 
@@ -985,38 +986,32 @@ def test_what_the_source_says_now_wins_over_an_edit(case):
         for edit in ({"text": EDITED_TEXT}, {"optimized_text": SPOKEN}):
             _, ids = _rebuild(case, SENTENCES, force_new=True)
             edited = _edit(case, ids[0], **edit)
+            _voiced(case, edited)
             revision, new_ids = _rebuild(case, [record, *SENTENCES[1:]], force_new=True)
             assert new_ids[0] != edited and new_ids[1:] == ids[1:]
             assert _lineage(case, revision)[edited] == [new_ids[0]]
             block = _block(case, new_ids[0])
             assert (block.text, block.optimized_text) == (text, optimized)
             assert "compiled_text" not in block.speech_plan_json
+            assert ("speech_xml" in block.speech_plan_json) == (record is markup)
+            assert _takes_of(case, new_ids[0]) == []
             # The next round starts from blocks without edits.
             _rebuild(case, ["Something else entirely."], force_new=True)
 
 
-def test_a_stale_spoken_form_and_a_manual_pause_are_not_carried(case):
+def test_a_stale_spoken_form_is_not_carried(case):
     _, ids = _rebuild(case, SENTENCES)
-    prepared = [_block(case, block_id) for block_id in ids]
+    prepared = _block(case, ids[0])
     stale = _edit(case, ids[0], optimized_text=SPOKEN)
     _set_block(case, stale, optimization_source_hash="0" * 64)
-    paused = _edit(case, ids[1], text=EDITED_TEXT, silence_after_ms=2000)
-    both = _edit(case, ids[2], optimized_text=SPOKEN, silence_after_ms=2000)
-
     _, new_ids = _rebuild(case, SENTENCES, force_new=True)
-    assert not {stale, paused, both} & set(new_ids)
-    first, second, third = (_block(case, block_id) for block_id in new_ids)
+    assert new_ids[0] != stale and new_ids[1:] == ids[1:]
+    first = _block(case, new_ids[0])
     assert (first.optimized_text, first.optimization_status) == (None, "not_requested")
-    assert first.speech_plan_json == prepared[0].speech_plan_json
-    # The pause is the prepared one again; the edit beside it stays.
-    assert (second.text, third.optimized_text) == (EDITED_TEXT, SPOKEN)
-    for block, before in ((second, prepared[1]), (third, prepared[2])):
-        assert block.silence_after_ms == before.silence_after_ms
-        assert "silence_override_ms" not in block.speech_plan_json
-        assert block.speech_plan_json.get("pause_kind") == before.speech_plan_json.get("pause_kind")
+    assert first.speech_plan_json == prepared.speech_plan_json
 
     # Neither is a spoken form nobody reviewed, or one that comes with markup.
-    markup = {**third.speech_plan_json, "speech_xml": "<speak>Before.</speak>"}
+    markup = {**first.speech_plan_json, "speech_xml": "<speak>Before.</speak>"}
     for changes in ({"optimization_status": "optimized"}, {"speech_plan_json": markup}):
         _, ids = _rebuild(case, ["Something else entirely."], force_new=True)
         _, ids = _rebuild(case, SENTENCES, force_new=True)
@@ -1025,3 +1020,517 @@ def test_a_stale_spoken_form_and_a_manual_pause_are_not_carried(case):
         _, new_ids = _rebuild(case, SENTENCES, force_new=True)
         assert new_ids[0] != block_id and new_ids[1:] == ids[1:]
         assert _block(case, new_ids[0]).optimized_text is None
+
+
+def _takes_of(case, block_id):
+    with case["services"]["database"].session() as session:
+        return list(
+            session.scalars(
+                select(m.AudioTake.id).where(m.AudioTake.generation_segment_id == block_id)
+            )
+        )
+
+
+def _spoken_form(case, ids):
+    return _edit(case, ids[0], optimized_text=SPOKEN)
+
+
+def _manual_pause(case, ids, pause=2000):
+    return _edit(case, ids[0], silence_after_ms=pause)
+
+
+@pytest.mark.parametrize("pause", [2000, 0])
+def test_a_manual_pause_keeps_its_block_and_take(case, pause):
+    _, ids = _rebuild(case, SENTENCES)
+    prepared = _block(case, ids[0]).silence_after_ms
+    edited = _manual_pause(case, ids, pause)
+    assert edited == ids[0]
+    take = _voiced(case, edited)
+    count = _block_count(case)
+    _, new_ids = _rebuild(case, SENTENCES, force_new=True)
+    assert new_ids == [edited, *ids[1:]]
+    assert _block_count(case) == count
+    after = _block(case, edited)
+    assert after.silence_after_ms == pause
+    assert after.speech_plan_json["silence_override_ms"] == pause
+    assert after.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == prepared
+    assert _take(case, take) == (edited, "completed")
+
+
+@pytest.mark.parametrize("markup", [None, "<em>cross</em>"])
+def test_an_edited_block_whose_other_content_changed_keeps_its_edits(case, markup):
+    _, ids = _rebuild(case, SENTENCES)
+    prepared = _block(case, ids[0]).silence_after_ms
+    edited = _spoken_form(case, ids)
+    _voiced(case, edited)
+    edited = _manual_pause(case, [edited])
+    _, new_ids = _rebuild(case, _first_with(markup, speaker="B"), force_new=True)
+    assert new_ids[0] not in (ids[0], edited)
+    assert new_ids[1:] == ids[1:]
+    block = _block(case, new_ids[0])
+    assert block.speaker == "B"
+    assert block.silence_after_ms == 2000
+    assert block.speech_plan_json["silence_override_ms"] == 2000
+    # Clearing the manual pause gives back the pause the block was prepared with.
+    assert block.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == prepared
+    if markup is None:
+        assert (block.optimized_text, block.optimization_status) == (SPOKEN, "reviewed")
+        assert block.speech_plan_json["compiled_text"] == SPOKEN
+    else:
+        # The markup was made for the text; the spoken form is not carried onto it.
+        assert block.optimized_text is None
+        assert "compiled_text" not in block.speech_plan_json
+    assert _takes_of(case, new_ids[0]) == []
+
+
+def test_a_record_with_its_own_pause_or_spoken_form_wins(case):
+    _, ids = _rebuild(case, SENTENCES)
+    prepared = _block(case, ids[0])
+    edited = _manual_pause(case, ids)
+    _, paused_ids = _rebuild(
+        case, [{"text": SENTENCES[0], "silence_after_ms": 500}, *SENTENCES[1:]], force_new=True
+    )
+    assert paused_ids[0] != edited
+    paused = _block(case, paused_ids[0])
+    assert paused.silence_after_ms == 500
+    assert paused.speech_plan_json["silence_override_ms"] == 500
+    assert PAUSE_BEFORE_OVERRIDE_KEY not in paused.speech_plan_json
+    # A pause the record supplied is no owner's edit: records without one give
+    # the block its prepared pause back.
+    _, unpaused_ids = _rebuild(case, SENTENCES, force_new=True)
+    unpaused = _block(case, unpaused_ids[0])
+    assert unpaused.silence_after_ms == prepared.silence_after_ms
+    assert "silence_override_ms" not in unpaused.speech_plan_json
+    assert PAUSE_BEFORE_OVERRIDE_KEY not in unpaused.speech_plan_json
+    assert unpaused.speech_plan_json == prepared.speech_plan_json
+
+    _, ids = _rebuild(case, SENTENCES, force_new=True)
+    edited = _spoken_form(case, ids)
+    _, spoken_ids = _rebuild(
+        case,
+        [{"text": SENTENCES[0], "tts_optimized_sentence": "Its own words."}, *SENTENCES[1:]],
+        force_new=True,
+    )
+    assert spoken_ids[0] != edited
+    spoken = _block(case, spoken_ids[0])
+    assert (spoken.optimized_text, spoken.optimization_status) == ("Its own words.", "optimized")
+    assert "compiled_text" not in spoken.speech_plan_json
+
+
+def test_manual_pause_keeps_unchanged_block_and_updates_baseline_on_reinsert(case):
+    _, ids = _rebuild(case, SENTENCES, settings={"sentence_silence_ms": 250})
+    assert _block(case, ids[0]).silence_after_ms == 250
+    edited = _manual_pause(case, ids, 2000)
+    assert _block(case, edited).speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == 250
+
+    # Prepared pause setting changes 250 -> 700 ms: unchanged block stays kept
+    # using its old baseline for comparison.
+    _, kept_ids = _rebuild(
+        case, SENTENCES, settings={"sentence_silence_ms": 700}, force_new=True
+    )
+    assert kept_ids[0] == edited
+    kept = _block(case, edited)
+    assert kept.silence_after_ms == 2000
+    assert kept.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == 250
+
+    # When another content field (speaker) changes, the newly inserted block
+    # preserves the manual pause while recording the new 700 ms prepared baseline.
+    _, inserted_ids = _rebuild(
+        case,
+        [{"text": SENTENCES[0], "speaker": "B"}, *SENTENCES[1:]],
+        settings={"sentence_silence_ms": 700},
+        force_new=True,
+    )
+    assert inserted_ids[0] != edited
+    inserted = _block(case, inserted_ids[0])
+    assert inserted.speaker == "B"
+    assert inserted.silence_after_ms == 2000
+    assert inserted.speech_plan_json["silence_override_ms"] == 2000
+    assert inserted.speech_plan_json[PAUSE_BEFORE_OVERRIDE_KEY] == 700
+
+
+# Segment narration writes the scene marks into each record's speech plan; the
+# store keeps them on the blocks, where the pause resolver reads them.
+
+SCENE_AUDIO = {
+    "paragraph_silence_ms": 700,
+    "sentence_silence_ms": 250,
+    "chapter_silence_ms": 3000,
+    "scene_silence_ms": 2000,
+    "scene_heading_silence_ms": 1500,
+}
+
+
+def test_prepared_scene_marks_reach_the_stored_blocks_and_their_pauses(case):
+    from pandrator.logic.text_preprocessor import preprocess_text
+    from pandrator.web.speech_boundaries import BoundaryBlock, block_pause
+
+    with patch(
+        "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+        side_effect=lambda paragraph: [paragraph],
+    ):
+        prepared = preprocess_text(
+            "The door closed.\n\n***\n\nDawn — The Great Hall\n\nShe sat down.\n\n\n\nHe left.",
+            {
+                "language": "en",
+                "max_sentence_length": 200,
+                "enable_nemo_normalization": False,
+                "enable_sentence_appending": True,
+                "audiobook_preparation": True,
+                "audiobook_dialogue_flow": "off",
+                "tts_service": "XTTS",
+            },
+        )
+    _, ids = _rebuild(case, prepared, settings={"paragraph_silence_ms": 700})
+
+    blocks = [_block(case, block_id) for block_id in ids]
+    assert [block.text for block in blocks] == [
+        "The door closed.",
+        "Dawn — The Great Hall.",
+        "She sat down.",
+        "He left.",
+    ]
+    marks = [
+        {key: value for key, value in block.speech_plan_json.items() if key.startswith("scene_")}
+        for block in blocks
+    ]
+    assert marks == [
+        {"scene_break_after": True},
+        {"scene_heading": True},
+        {"scene_break_after": True},
+        {},
+    ]
+    pauses = [
+        block_pause(BoundaryBlock.from_row(block), None, before_marker=False, audio=SCENE_AUDIO)
+        for block in blocks
+    ]
+    # Each mark raises the paragraph pause to its own; the last block keeps the
+    # paragraph pause.
+    assert pauses == [
+        SCENE_AUDIO["scene_silence_ms"],
+        SCENE_AUDIO["scene_heading_silence_ms"],
+        SCENE_AUDIO["scene_silence_ms"],
+        SCENE_AUDIO["paragraph_silence_ms"],
+    ]
+
+
+def test_a_record_that_gains_a_scene_mark_is_the_only_new_block(case):
+    _, ids = _rebuild(case, SENTENCES)
+
+    _, new_ids = _rebuild(
+        case,
+        [
+            SENTENCES[0],
+            {"text": SENTENCES[1], "speech_plan": {"scene_break_after": True}},
+            SENTENCES[2],
+        ],
+        force_new=True,
+    )
+
+    assert (new_ids[0], new_ids[2]) == (ids[0], ids[2])
+    assert new_ids[1] != ids[1]
+    assert _block(case, new_ids[1]).speech_plan_json["scene_break_after"] is True
+    assert "scene_break_after" not in _block(case, new_ids[0]).speech_plan_json
+    assert "scene_break_after" not in _block(case, new_ids[2]).speech_plan_json
+
+
+def test_segment_narration_records_carry_the_scene_marks(tmp_path):
+    """Segment narration of an audiobook with the default settings marks the source's breaks."""
+    from pandrator.logic import text_preprocessor
+    from pandrator.web.workflow_source import segment_narration
+
+    def split(text):
+        return [part for part in text.replace(". ", ".\n").split("\n") if part]
+
+    with (
+        # NeMo and the neural splitter are not in every test environment.
+        patch.object(
+            text_preprocessor.nemo_normalizer, "normalize_text_for_tts", lambda text, _l, **_kw: text
+        ),
+        patch.object(text_preprocessor.sentence_segmenter, "is_available", return_value=False),
+        patch.object(text_preprocessor.sentence_segmenter, "split_text", side_effect=split),
+    ):
+        records = segment_narration(
+            text="The door closed.\n\n***\n\nDawn — The Great Hall\n\nShe sat down.\n\n\n\nHe left.",
+            source_path=tmp_path / "book.txt",
+            settings={},
+            captured_tts={},
+            budget={"target_chars": 350},
+            source_language="en",
+            workflow_kind="audiobook",
+            supplied_markup={},
+            characters=None,
+            text_pipeline_cache_path=tmp_path / "cache" / "text-pipeline.sqlite3",
+        )
+
+    assert [(record["original_sentence"], record.get("speech_plan")) for record in records] == [
+        ("The door closed.", {"scene_break_after": True}),
+        ("Dawn — The Great Hall.", {"scene_heading": True}),
+        ("She sat down.", {"scene_break_after": True}),
+        ("He left.", None),
+    ]
+
+
+# Re-preparation carries an old scene mark onto a same-text row that has none of its own.
+# A break placed before a heading the rule found in place must not stay when preparation
+# puts the opening's break elsewhere.
+
+OPENING_TEXTS = [
+    "The scene ends.",
+    "Three days later.",
+    "Draconia.",
+    "Anna — The Hall.",
+    "She walked in.",
+]
+
+
+def _marked_records(**marks):
+    """The five opening texts, each with the speech plan marks given by index."""
+    return [
+        {"text": text, **({"speech_plan": marks[str(index)]} if str(index) in marks else {})}
+        for index, text in enumerate(OPENING_TEXTS)
+    ]
+
+
+def _scene_marks(case, block_ids):
+    return [
+        {
+            key: value
+            for key, value in (_block(case, block_id).speech_plan_json or {}).items()
+            if key in {"scene_break_after", "scene_heading"}
+        }
+        for block_id in block_ids
+    ]
+
+
+def test_an_old_break_before_a_heading_the_rule_found_is_not_carried_to_a_second_opening(case):
+    # In place only the dashed row is a heading, so the break sits on the name row before it.
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"2": {"scene_break_after": True}, "3": {"scene_heading": True}}),
+    )
+    assert _scene_marks(case, ids)[2:4] == [{"scene_break_after": True}, {"scene_heading": True}]
+    # Prepared again, "Three days later" opens the scene and the rows after it continue it:
+    # the opening's break is on the block before the first row.
+    revision, new_ids = _rebuild(
+        case,
+        _marked_records(**{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert marks[0] == {"scene_break_after": True}
+    assert marks[1] == {"scene_heading": True}
+    assert "scene_break_after" not in marks[2], "a second break for the one opening"
+    assert "scene_heading" not in marks[3], "a second heading for the one opening"
+    assert sum("scene_break_after" in mark for mark in marks) == 1
+    assert sum("scene_heading" in mark for mark in marks) == 1
+    # A block whose mark changes is written anew, as any mark change at preparation is;
+    # the lineage names it as the old block's successor, which carries the old take over.
+    lineage = _lineage(case, revision)
+    for index in (2, 3):
+        assert new_ids[index] != ids[index]
+        assert lineage[ids[index]] == [new_ids[index]]
+
+
+def test_an_old_break_is_carried_when_the_heading_after_it_is_still_a_heading(case):
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"2": {"scene_break_after": True}, "3": {"scene_heading": True}}),
+    )
+    _, new_ids = _rebuild(case, _marked_records(**{"3": {"scene_heading": True}}), force_new=True)
+    assert _scene_marks(case, new_ids)[2:4] == [{"scene_break_after": True}, {"scene_heading": True}]
+
+
+def test_an_old_break_with_no_heading_after_it_is_carried_as_before(case):
+    # A break a proposal or a hand mark set has no rule opening after it.
+    _, ids = _rebuild(case, _marked_records(**{"2": {"scene_break_after": True}}))
+    _, new_ids = _rebuild(case, _marked_records(**{"0": {"scene_break_after": True}}), force_new=True)
+    marks = _scene_marks(case, new_ids)
+    assert marks[0] == {"scene_break_after": True} and marks[2] == {"scene_break_after": True}
+
+
+def test_a_cleared_mark_keeps_its_block_and_take_when_prepared_again(case):
+    # A cleared mark is stored as false; preparing again gives the same row with no mark,
+    # which must still be the old block, take and all.
+    _, ids = _rebuild(case, _marked_records(**{"2": {"scene_break_after": True}}))
+    block_id = _edit(case, ids[2], scene_break_after=False)
+    assert block_id == ids[2]
+    assert _scene_marks(case, [block_id]) == [{"scene_break_after": False}]
+    take_id = _voiced(case, block_id)
+    _, new_ids = _rebuild(case, _marked_records(), force_new=True)
+    assert new_ids[2] == block_id
+    assert _take(case, take_id) == (block_id, "completed")
+    assert _scene_marks(case, [block_id]) == [{"scene_break_after": False}]
+
+
+def _records(texts, **marks):
+    return [
+        {"text": text, **({"speech_plan": marks[str(index)]} if str(index) in marks else {})}
+        for index, text in enumerate(texts)
+    ]
+
+
+def _remove(case, revision, block_id):
+    with case["services"]["database"].session() as session:
+        session.execute(
+            update(m.generation_revision_blocks_table)
+            .where(
+                m.generation_revision_blocks_table.c.revision_id == revision,
+                m.generation_revision_blocks_table.c.block_id == block_id,
+            )
+            .values(removed=True)
+        )
+
+
+def test_the_block_after_an_old_break_is_the_next_one_the_revision_lists(case):
+    # The rule read no removed row, so its break sits on "Draconia." with the removed
+    # aside between it and the heading; preparing again drops that pair as well.
+    texts = [*OPENING_TEXTS[:3], "An aside.", *OPENING_TEXTS[3:]]
+    revision, ids = _rebuild(
+        case,
+        _records(texts, **{"2": {"scene_break_after": True}, "4": {"scene_heading": True}}),
+    )
+    _remove(case, revision, ids[3])
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert "scene_break_after" not in marks[2]
+    assert "scene_heading" not in marks[4]
+
+
+def test_hand_marks_away_from_the_prepared_opening_are_carried(case):
+    # A break and a heading set by hand on rows preparation does not judge as an opening.
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"1": {"scene_break_after": True}, "2": {"scene_heading": True}}),
+    )
+    _, new_ids = _rebuild(case, _marked_records(), force_new=True)
+    assert _scene_marks(case, new_ids)[1:3] == [
+        {"scene_break_after": True},
+        {"scene_heading": True},
+    ]
+    assert new_ids[1:3] == ids[1:3]
+
+
+def test_an_old_rule_s_second_heading_of_a_run_is_not_carried(case):
+    # The rule before runs were one opening marked both rows of a run as headings.
+    texts = ["The scene ends.", "Saturday Afternoon — Anna.", "Monday Morning — Bob.", "She sat."]
+    _, ids = _rebuild(
+        case,
+        _records(
+            texts,
+            **{
+                "0": {"scene_break_after": True},
+                "1": {"scene_heading": True},
+                "2": {"scene_heading": True},
+            },
+        ),
+    )
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert marks[:3] == [{"scene_break_after": True}, {"scene_heading": True}, {}]
+
+
+def test_a_cleared_mark_stays_cleared_when_preparation_marks_the_row_again(case):
+    _, ids = _rebuild(case, _marked_records(**{"0": {"scene_break_after": True}}))
+    block_id = _edit(case, ids[0], scene_break_after=False)
+    take_id = _voiced(case, block_id)
+    _, new_ids = _rebuild(
+        case, _marked_records(**{"0": {"scene_break_after": True}}), force_new=True
+    )
+    assert _scene_marks(case, new_ids)[:1] == [{"scene_break_after": False}]
+    assert new_ids[0] == block_id
+    assert _take(case, take_id) == (block_id, "completed")
+
+
+def test_reprepare_carries_the_other_scene_mark_when_preparation_sets_one_on_the_same_block(case):
+    # A block can carry both scene_heading and scene_break_after: if preparation sets one
+    # of them, the other mark carried from the previous revision must survive.
+    texts = ["Intro.", "Saturday Afternoon — Anna.", "Next scene."]
+    _, ids = _rebuild(
+        case,
+        _records(texts, **{"1": {"scene_heading": True, "scene_break_after": True}}),
+    )
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    assert _scene_marks(case, new_ids)[1] == {"scene_heading": True, "scene_break_after": True}
+    assert new_ids[1] == ids[1]
+
+    # And vice versa: preparation setting scene_break_after must not drop a manual scene_heading.
+    _, new_ids_2 = _rebuild(
+        case,
+        _records(texts, **{"1": {"scene_break_after": True}}),
+        force_new=True,
+    )
+    assert _scene_marks(case, new_ids_2)[1] == {"scene_heading": True, "scene_break_after": True}
+    assert new_ids_2[1] == ids[1]
+
+
+def test_reprepare_keeps_scene_marks_after_a_one_paragraph_scene(case):
+    # Row 0 was already a prepared heading, Row 1 is a one-paragraph scene carrying
+    # scene_break_after, and Row 2 is a hand-marked heading not matched by preparation.
+    texts = ["Monday — Anna.", "She walked out.", "Later that night.", "The rain began."]
+    _, ids = _rebuild(
+        case,
+        _records(
+            texts,
+            **{
+                "0": {"scene_heading": True},
+                "1": {"scene_break_after": True},
+                "2": {"scene_heading": True},
+            },
+        ),
+    )
+    _, new_ids = _rebuild(
+        case,
+        _records(texts, **{"0": {"scene_heading": True}}),
+        force_new=True,
+    )
+    assert _scene_marks(case, new_ids)[:3] == [
+        {"scene_heading": True},
+        {"scene_break_after": True},
+        {"scene_heading": True},
+    ]
+    assert new_ids[:3] == ids[:3]
+
+
+def test_reviewed_spoken_form_carry_does_not_leak_dropped_scene_marks(case):
+    # Blocks 2 and 3 carry reviewed spoken forms AND old in-place marks that re-preparation
+    # drops when the scene opens at block 1 instead: spoken forms survive while dropped marks go.
+    import hashlib
+
+    _, ids = _rebuild(
+        case,
+        _marked_records(**{"2": {"scene_break_after": True}, "3": {"scene_heading": True}}),
+    )
+    with case["services"]["database"].session() as session:
+        for index, spoken in ((2, "Dra-co-nia."), (3, "Saturday afternoon, Anna.")):
+            block = plan_blocks.block_by_id(session, ids[index])
+            block.optimized_text = spoken
+            block.optimization_status = "reviewed"
+            block.optimization_reviewed = True
+            block.optimization_model = "test-model"
+            block.optimization_source_hash = hashlib.sha256(
+                block.text.encode("utf-8")
+            ).hexdigest()
+
+    _, new_ids = _rebuild(
+        case,
+        _marked_records(**{"0": {"scene_break_after": True}, "1": {"scene_heading": True}}),
+        force_new=True,
+    )
+    marks = _scene_marks(case, new_ids)
+    assert "scene_break_after" not in marks[2]
+    assert "scene_heading" not in marks[3]
+    assert _block(case, new_ids[2]).optimized_text == "Dra-co-nia."
+    assert _block(case, new_ids[3]).optimized_text == "Saturday afternoon, Anna."

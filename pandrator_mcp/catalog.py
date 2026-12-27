@@ -374,6 +374,16 @@ ACTION_CATALOG = ActionCatalog(
             "/api/v1/generation-runs/{runId}/audio-version/undo", True, requires_idempotency=True,
         ),
         ActionSpec(
+            "pandrator_preview_scene_breaks", "Preview scene breaks", "PreviewSceneBreaksInput",
+            RiskClass.READ, "app.read", "previewSceneBreaks", "POST",
+            "/api/v1/sessions/{sessionId}/scene-breaks/preview", True, requires_idempotency=False,
+        ),
+        ActionSpec(
+            "pandrator_mark_scene_breaks", "Mark previewed scene breaks", "MarkSceneBreaksInput",
+            RiskClass.WRITE, "app.write", "applySceneBreaks", "POST",
+            "/api/v1/sessions/{sessionId}/scene-breaks/apply", True, requires_idempotency=True,
+        ),
+        ActionSpec(
             "pandrator_get_workflow",
             "Inspect a session workflow",
             "GetWorkflowInput",
@@ -1002,7 +1012,7 @@ ACTION_CATALOG = ActionCatalog(
         ),
         ActionSpec(
             "pandrator_update_generation_segment",
-            "Update generation segment text or voice overrides",
+            "Update generation segment text, voice overrides or pause",
             "UpdateGenerationSegmentInput",
             RiskClass.WRITE,
             "app.write",

@@ -1,4 +1,5 @@
 import importlib.util
+import itertools
 import re
 import tempfile
 import unittest
@@ -875,6 +876,24 @@ class ParallelPreprocessorContractTests(unittest.TestCase):
             ],
         )
 
+    def test_a_run_of_blank_lines_stays_whole_at_the_end_of_a_chunk(self):
+        # Each text's first target end falls on the run's first newline; a cut
+        # two characters later would leave the gap's other half to the next chunk.
+        for text, first in (
+            ("A.\n\n\n\nB.", "A.\n\n\n\n"),
+            ("A.\n\n \t\n\nB.", "A.\n\n \t\n\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(len(text) // 4, len("A."))
+
+                self.assertEqual([first, "B."], _split_text_into_chunks(text))
+        gaps = _split_text_into_chunks(self.CHUNK_BORDER_TEXTS["scene gaps"])
+        self.assertGreater(len(gaps), 1)
+        for chunk in gaps[:-1]:
+            self.assertTrue(chunk.endswith("\n\n\n"), repr(chunk[-30:]))
+        for chunk in gaps[1:]:
+            self.assertFalse(chunk.startswith("\n"), repr(chunk[:30]))
+
     def test_a_last_paragraph_with_no_later_break_is_one_final_chunk(self):
         head = "One. Two.\n\n" * 1000
         tail = "A long last paragraph. It has sentences. " * 500
@@ -918,7 +937,10 @@ class ParallelPreprocessorContractTests(unittest.TestCase):
             ):
                 rows = preprocess_text(text, settings)
             self.assertEqual(parallel, parallel_path.called)
-            return [(row["original_sentence"], row["paragraph"]) for row in rows]
+            return [
+                (row["original_sentence"], row["paragraph"], row.get("speech_plan"))
+                for row in rows
+            ]
 
         base = {
             "language": "auto",
@@ -945,7 +967,7 @@ class ParallelPreprocessorContractTests(unittest.TestCase):
                 rows = prepare(self.CHUNK_BORDER_TEXT, settings, parallel=True)
                 mixed = [
                     flag
-                    for sentence, flag in rows
+                    for sentence, flag, _plan in rows
                     if "He paused" in sentence or "κάνεις" in sentence
                 ]
                 self.assertTrue(mixed)
@@ -1335,6 +1357,396 @@ class AudiobookSegmentationTests(unittest.TestCase):
         self.assertTrue(_is_numeric_comma_boundary("1,234", 2, "comma"))
         self.assertEqual(
             _extend_split_index_past_closing_punctuation('“Stop!” next', 6), 7
+        )
+
+
+class SceneBreakPreparationTests(unittest.TestCase):
+    """Segment narration marks the scene breaks the source shows and voices no separator."""
+
+    BREAK = {"scene_break_after": True}
+    HEADING = {"scene_heading": True}
+    SETTINGS = {
+        "language": "en",
+        "max_sentence_length": 300,
+        "enable_nemo_normalization": False,
+        "enable_sentence_splitting": True,
+        "enable_sentence_appending": True,
+        "audiobook_preparation": True,
+        "audiobook_dialogue_flow": "auto",
+        "audiobook_dialogue_merge_allowed": True,
+        "audiobook_short_paragraph_words": 2,
+        "tts_service": "XTTS",
+    }
+
+    @staticmethod
+    def _split(text):
+        return [part for part in re.split(r"(?<=[.!?])\s+", text) if part]
+
+    def prepare(self, text, **overrides):
+        with patch(
+            "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+            side_effect=self._split,
+        ):
+            rows = preprocess_text(text, {**self.SETTINGS, **overrides})
+        for row in rows:
+            self.assertFalse([key for key in row if key.startswith("_")], row)
+        return rows
+
+    def marks(self, text, **overrides):
+        return [
+            (row["original_sentence"], row.get("speech_plan"))
+            for row in self.prepare(text, **overrides)
+        ]
+
+    def test_a_scene_gap_marks_the_row_before_it(self):
+        with self.subTest(text="short"):
+            self.assertEqual(
+                self.marks("A.\n\n\n\nB."), [("A.", self.BREAK), ("B.", None)]
+            )
+        with self.subTest(text="a sentence cut by the word budget"):
+            # Only the sentence's last part is followed by the gap.
+            self.assertEqual(
+                self.marks(
+                    "One two three four five six seven.\n\n\n\nB.", max_segment_words=4
+                ),
+                [
+                    ("One two three four", None),
+                    ("five six seven.", self.BREAK),
+                    ("B.", None),
+                ],
+            )
+
+    def test_a_separator_line_is_not_voiced_and_the_row_before_it_has_the_break(self):
+        for separator in ("* * *", "***", "⁂", "~~~", "---", "#", "• • •"):
+            with self.subTest(separator=separator):
+                self.assertEqual(
+                    self.marks(f"A.\n\n{separator}\n\nB."),
+                    [("A.", self.BREAK), ("B.", None)],
+                )
+
+    def test_an_oversized_separator_line_does_not_abort_preparation(self):
+        separator = "*" * 180 + " *"
+        self.assertEqual(
+            self.marks(
+                f"A.\n\n{separator}\n\nB.",
+                max_sentence_length=120,
+                max_segment_words=20,
+                max_segment_tokenizer_bytes=100,
+            ),
+            [("A.", self.BREAK), ("B.", None)],
+        )
+
+    def test_a_separator_after_a_chapter_title_or_first_marks_nothing(self):
+        rows = self.prepare("[[Chapter]]One\n\n***\n\nB.")
+        self.assertEqual(
+            [(row["original_sentence"], row["chapter"], row.get("speech_plan")) for row in rows],
+            [("One.", "yes", None), ("B.", "no", None)],
+        )
+        self.assertEqual(self.marks("***\n\nB."), [("B.", None)])
+        # The separator row is dropped before chapter titles are merged, so the
+        # two titles either side of it still make one chapter row.
+        self.assertEqual(
+            [
+                (row["original_sentence"], row["chapter"], row.get("speech_plan"))
+                for row in self.prepare("[[Chapter]]One\n\n***\n\n[[Chapter]]Two\n\nB.")
+            ],
+            [("One. Two.", "yes", None), ("B.", "no", None)],
+        )
+        # A gap or separator before a chapter title goes on the row before it.
+        self.assertEqual(
+            self.marks("A.\n\n***\n\n[[Chapter]]Two\n\nB."),
+            [("A.", self.BREAK), ("Two.", None), ("B.", None)],
+        )
+
+    def test_a_heading_style_line_is_its_own_row_with_the_heading_mark(self):
+        for heading in ("Saturday Afternoon — Anna", "Three days later"):
+            with self.subTest(heading=heading):
+                self.assertEqual(
+                    self.marks(f"A.\n\n{heading}\n\nB."),
+                    [("A.", self.BREAK), (f"{heading}.", self.HEADING), ("B.", None)],
+                )
+
+    def test_a_heading_split_by_a_budget_gets_no_heading_mark(self):
+        heading = "Late on a cold Saturday Afternoon — Anna"
+        rows = self.prepare(f"A.\n\n{heading}\n\nB.", max_segment_words=4)
+
+        self.assertGreater(len(rows), 3)
+        self.assertEqual(
+            " ".join(row["original_sentence"] for row in rows[1:-1]).split(),
+            f"{heading}.".split(),
+        )
+        self.assertTrue(all(row.get("speech_plan") is None for row in rows), rows)
+
+    def test_a_heading_after_a_separator_or_a_gap_is_one_opening(self):
+        for between in ("\n\n***\n\n", "\n\n\n\n", "\n\n\n\n***\n\n\n\n"):
+            with self.subTest(between=between):
+                self.assertEqual(
+                    self.marks(f"A.{between}Dawn — Keep\n\nB."),
+                    [("A.", self.BREAK), ("Dawn — Keep.", self.HEADING), ("B.", None)],
+                )
+
+    def test_preparation_and_the_in_place_rule_agree_except_where_documented(self):
+        """Prepared rows read by the in-place rule.
+
+        The two judge a line on different text: preparation reads the source line, the rule
+        the stored row with the full stop preparation added. This pins every difference.
+        """
+
+        from pandrator.logic.scene_breaks import SceneRow, detect_scene_breaks
+
+        text = "\n\n".join(
+            [
+                "The first scene ends.",
+                "Saturday Afternoon — Anna",  # dashed: both find it
+                "She sat down at the long table.",
+                "He waited — and then he left.",  # prose with a dash: neither finds it
+                "Three days later",  # undashed: only preparation finds it
+                "The second scene begins here.",
+                "***",  # separator: only preparation marks it, and drops the row
+                "The third scene begins here.",
+            ]
+        ) + "\n\n\n\n" + "The fourth scene begins here."  # a gap: only preparation marks it
+        rows = self.prepare(text, audiobook_short_paragraph_words=0)
+        prepared = {
+            (row["original_sentence"], key)
+            for row in rows
+            for key in (row.get("speech_plan") or {})
+        }
+        found = detect_scene_breaks(
+            SceneRow(str(index), index, "paragraph", row["original_sentence"])
+            for index, row in enumerate(rows)
+        )
+        by_id = {str(index): row["original_sentence"] for index, row in enumerate(rows)}
+        in_place = {(by_id[block_id], key) for block_id, key in found.marks()}
+        shared = {
+            ("The first scene ends.", "scene_break_after"),
+            ("Saturday Afternoon — Anna.", "scene_heading"),
+        }
+        assert shared <= prepared and shared <= in_place
+        # What only preparation marks: the undashed heading with the break before it, and
+        # the breaks of the separator and the gap, whose rows it judged on the source.
+        self.assertEqual(
+            prepared - in_place,
+            {
+                ("He waited — and then he left.", "scene_break_after"),
+                ("Three days later.", "scene_heading"),
+                ("The second scene begins here.", "scene_break_after"),
+                ("The third scene begins here.", "scene_break_after"),
+            },
+        )
+        # What only the rule marks: nothing.
+        self.assertEqual(in_place - prepared, set())
+
+    def test_the_in_place_rule_reads_a_prepared_heading_mark_as_an_opening(self):
+        """An undashed heading only preparation finds, then a dashed one.
+
+        Preparation reads the pair as one opening. The rule, given the stored heading
+        marks, does too, and adds no break or heading of its own.
+        """
+
+        from pandrator.logic.scene_breaks import SceneRow, detect_scene_breaks
+
+        text = "\n\n".join(["A.", "Three days later", "Anna — The Hall", "B."])
+        rows = self.prepare(text, audiobook_short_paragraph_words=0)
+        self.assertEqual(
+            [(row["original_sentence"], row.get("speech_plan")) for row in rows],
+            [
+                ("A.", self.BREAK),
+                ("Three days later.", self.HEADING),
+                ("Anna — The Hall.", None),
+                ("B.", None),
+            ],
+        )
+        marked = {
+            str(index)
+            for index, row in enumerate(rows)
+            if (row.get("speech_plan") or {}).get("scene_heading") is True
+        }
+        found = detect_scene_breaks(
+            (
+                SceneRow(str(index), index, "paragraph", row["original_sentence"])
+                for index, row in enumerate(rows)
+            ),
+            marked_headings=marked,
+        )
+        self.assertEqual(found.marks(), [])
+        self.assertEqual([item.opening.id for item in found.skipped], ["2"])
+
+    def test_a_sentence_with_a_spaced_dash_is_not_a_heading(self):
+        for sentence in (
+            "He waited – and waited.",
+            "He waited — and then he left.",
+            "She stopped — just once — and went on.",
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(
+                    self.marks(f"A.\n\n{sentence}\n\nB.", audiobook_short_paragraph_words=0),
+                    [("A.", None), (sentence, None), ("B.", None)],
+                )
+
+    def test_a_run_of_heading_style_rows_marks_only_the_first(self):
+        for heading_rows in (
+            ["Saturday Afternoon — Anna", "Three days later"],
+            ["Saturday Afternoon — Anna", "Draconia", "Monday — Bob"],
+        ):
+            with self.subTest(rows=heading_rows):
+                text = "A.\n\n" + "\n\n".join(heading_rows) + "\n\nShe sat down at the table."
+                expected = [("A.", self.BREAK), (f"{heading_rows[0]}.", self.HEADING)]
+                expected += [(f"{row}.", None) for row in heading_rows[1:]]
+                expected += [("She sat down at the table.", None)]
+                self.assertEqual(
+                    self.marks(text, audiobook_short_paragraph_words=0), expected
+                )
+
+    def test_a_lone_dash_paragraph_is_voiced_and_marks_no_break(self):
+        for line in ("-", "—", "_", "="):
+            with self.subTest(line=line):
+                marked = self.marks(f"A.\n\n{line}\n\nB.")
+                # The dash row is kept and voiced as it is, between the two paragraphs.
+                self.assertEqual(len(marked), 3, marked)
+                self.assertEqual((marked[0][0], marked[2][0]), ("A.", "B."))
+                self.assertTrue(marked[1][0].startswith(line), marked)
+                self.assertTrue(all(plan is None for _text, plan in marked), marked)
+
+    def test_a_paragraph_of_more_than_one_sentence_is_not_a_heading(self):
+        def split(text):
+            return ["Dawn came.", "Keep."] if text == "Dawn came Keep." else self._split(text)
+
+        with patch(
+            "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+            side_effect=split,
+        ):
+            rows = preprocess_text(
+                "A.\n\nDawn came Keep\n\nB.",
+                {**self.SETTINGS, "audiobook_short_paragraph_words": 0},
+            )
+        self.assertEqual(
+            [(row["original_sentence"], row.get("speech_plan")) for row in rows],
+            [("A.", None), ("Dawn came. Keep.", None), ("B.", None)],
+        )
+
+    def test_dialogue_is_not_a_heading(self):
+        text = 'A.\n\n"Wait — now"\n\n"Yes," she said.'
+        for overrides in ({}, {"remove_quotation_marks": True}):
+            with self.subTest(**overrides):
+                self.assertTrue(
+                    all(plan is None for _text, plan in self.marks(text, **overrides))
+                )
+
+    def test_a_dialogue_merge_never_crosses_a_scene_gap(self):
+        first = "“I have considered your proposal and reached my decision,” said Ada."
+        second = "“Then we should begin the work before the evening ends.”"
+        self.assertEqual(1, len(self.marks(f"{first}\n\n{second}")))
+        self.assertEqual(
+            self.marks(f"{first}\n\n\n\n{second}"),
+            [(first, self.BREAK), (second, None)],
+        )
+
+    def test_marks_are_added_to_a_row_s_speech_plan_and_nothing_else_changes(self):
+        plain = self.prepare("A.\n\nB.", audiobook_short_paragraph_words=0)
+        marked = self.prepare("A.\n\n\n\nB.")
+        self.assertEqual(
+            [{key: value for key, value in row.items() if key != "speech_plan"} for row in marked],
+            plain,
+        )
+
+    def test_the_legacy_preprocessor_marks_nothing(self):
+        rows = self.prepare("A.\n\n***\n\nThree days later\n\nB.", audiobook_preparation=False)
+        self.assertEqual(
+            [row["original_sentence"] for row in rows],
+            # No ornament line is voiced here either: nothing marks a break from it.
+            ["A.", "Three days later.", "B."],
+        )
+        self.assertTrue(all("speech_plan" not in row for row in rows))
+
+    @staticmethod
+    def _chunk_border_text():
+        """A long text whose chunks start with a separator and a heading, and one
+        of whose chunk borders falls inside a scene gap."""
+        paragraph = "Filler.\n\n"
+        text = paragraph * 2400
+        ends = list(itertools.accumulate(len(chunk) for chunk in _split_text_into_chunks(text)))
+        separator, heading, gap = ends[0], ends[1], ends[2]
+
+        def replaced(text, at, value):
+            assert len(value) == len(paragraph)
+            return text[:at] + value + text[at + len(value):]
+
+        text = replaced(text, separator, "*******\n\n")
+        text = replaced(text, heading, "Day Two\n\n")
+        text = replaced(text, gap - len(paragraph), "F.\n\n\n\n\n\n\n")
+        return text, (separator, heading, gap)
+
+    def test_the_parallel_path_marks_as_the_sequential_one_does(self):
+        text, (separator, heading, gap) = self._chunk_border_text()
+        self.assertGreater(len(text), CHUNK_SIZE)
+        chunks = _split_text_into_chunks(text)
+        starts = list(itertools.accumulate([0, *(len(chunk) for chunk in chunks)]))
+        self.assertIn(separator, starts)
+        self.assertIn(heading, starts)
+        self.assertIn(gap, starts)
+        # The first paragraph break after the third chunk's target end lies
+        # inside the gap, two newlines before its end.
+        target = starts[2] + len(text) // 4
+        self.assertLess(text.find("\n\n", target) + 2, gap)
+        self.assertTrue(text[: text.find("\n\n", target)].endswith("F."))
+
+        def prepare(*, parallel):
+            with (
+                patch(
+                    "pandrator.logic.text_preprocessor.sentence_segmenter.is_available",
+                    return_value=False,
+                ),
+                patch(
+                    "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
+                    side_effect=self._split,
+                ),
+                patch(
+                    "pandrator.logic.text_preprocessor.concurrent.futures.ProcessPoolExecutor",
+                    ThreadPoolExecutor,
+                ),
+                patch(
+                    "pandrator.logic.text_preprocessor.CHUNK_SIZE",
+                    CHUNK_SIZE if parallel else len(text),
+                ),
+                patch(
+                    "pandrator.logic.text_preprocessor._parallel_preprocess_text",
+                    wraps=_parallel_preprocess_text,
+                ) as parallel_path,
+            ):
+                rows = preprocess_text(
+                    text,
+                    {
+                        **self.SETTINGS,
+                        "audiobook_dialogue_flow": "off",
+                        "audiobook_short_paragraph_words": 0,
+                    },
+                )
+            self.assertEqual(parallel, parallel_path.called)
+            return rows
+
+        sequential = prepare(parallel=False)
+        parallel = prepare(parallel=True)
+
+        self.assertEqual(sequential, parallel)
+        marked = [
+            (index, row["original_sentence"], row["speech_plan"])
+            for index, row in enumerate(parallel)
+            if "speech_plan" in row
+        ]
+        texts = [row["original_sentence"] for row in parallel]
+        self.assertNotIn("*******.", texts)
+        heading_index = texts.index("Day Two.")
+        gap_index = texts.index("F.")
+        separator_index = text[:separator].count("Filler.") - 1
+        self.assertEqual(
+            marked,
+            [
+                (separator_index, "Filler.", self.BREAK),
+                (heading_index - 1, "Filler.", self.BREAK),
+                (heading_index, "Day Two.", self.HEADING),
+                (gap_index, "F.", self.BREAK),
+            ],
         )
 
 

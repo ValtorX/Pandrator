@@ -14,6 +14,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
 from .dispatch_context import (
@@ -709,6 +710,12 @@ class ChunkUploadInitialize(StrictModel):
         return self
 
 
+# The longest manual pause a block can be given, in milliseconds, at creation or
+# by an edit. ``pandrator_mcp`` cannot import it, so it keeps its own copy; a test
+# pins the two equal.
+SEGMENT_PAUSE_MAX_MS = 60_000
+
+
 class GenerationSegmentCreate(StrictModel):
     text: str = Field(min_length=1)
     source_segment_ids: list[str | int] = Field(default_factory=list)
@@ -721,7 +728,15 @@ class GenerationSegmentCreate(StrictModel):
     voice_id: str | None = None
     voice: str | None = Field(default=None, max_length=255)
     language: str | None = Field(default=None, max_length=40)
-    silence_after_ms: int = Field(default=0, ge=0)
+    silence_after_ms: int = Field(
+        default=0,
+        ge=0,
+        le=SEGMENT_PAUSE_MAX_MS,
+        description=(
+            "A supplied pause after the block, in milliseconds (0-60000); it is kept as "
+            "the block's manual pause."
+        ),
+    )
 
 
 class GenerationPlanCreate(StrictModel):
@@ -859,6 +874,12 @@ class GenerationPlanTopologyRequest(StrictModel):
         return self
 
 
+def _drop_default(schema: dict[str, Any]) -> None:
+    """Leave a field's null default out of the contract, for a field that refuses null."""
+
+    schema.pop("default", None)
+
+
 class GenerationSegmentUpdate(StrictModel):
     text: str | None = Field(default=None, min_length=1)
     optimized_text: str | None = None
@@ -869,9 +890,54 @@ class GenerationSegmentUpdate(StrictModel):
     voice_id: str | None = None
     voice: str | None = Field(default=None, max_length=255)
     language: str | None = Field(default=None, max_length=40)
-    silence_after_ms: int | None = Field(default=None, ge=0)
+    silence_after_ms: int | None = Field(
+        default=None,
+        ge=0,
+        le=SEGMENT_PAUSE_MAX_MS,
+        description=(
+            "The block's manual pause after it, in milliseconds (0-60000); it overrides the "
+            "pause rules. Null clears it, so the rules apply again. Changed alone, or only with "
+            "marked, scene_break_after or scene_heading, on the active plan revision, it keeps "
+            "the block, the revision and their audio: "
+            "the audio needs only re-assembly, and a reviewed revision reads as unreviewed "
+            "until it is reviewed again."
+        ),
+    )
+    # Null is refused (the validator below), so the contract offers neither null nor a null
+    # default.
+    scene_break_after: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        json_schema_extra=_drop_default,
+        description=(
+            "True marks a scene break after this block, so it takes at least the scene pause "
+            "(scene_silence_ms); false clears the mark; null is refused. Sent alone (or with silence_after_ms or "
+            "marked) on the active plan revision, it is written in place like a pause edit; with "
+            "any other change it is refused."
+        ),
+    )
+    scene_heading: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        json_schema_extra=_drop_default,
+        description=(
+            "True marks this block as a scene heading, so it takes at least the heading pause "
+            "(scene_heading_silence_ms); false clears the mark; null is refused. Written in place like "
+            "scene_break_after, and refused with any other change."
+        ),
+    )
     marked: bool | None = None
     removed: bool | None = None
+
+    @model_validator(mode="after")
+    def _marks_are_not_null(self) -> "GenerationSegmentUpdate":
+        # The edit routes dump only the fields sent, and a falsy mark clears it, so a null
+        # would clear a mark silently. A mark is true to set or false to clear.
+        for name in ("scene_break_after", "scene_heading"):
+            if name in self.model_fields_set and getattr(self, name) is None:
+                raise ValueError(
+                    f"{name} cannot be null: send true to mark the block or false to clear "
+                    "the mark, or leave the field out to keep it."
+                )
+        return self
 
 
 class GenerationSegmentBatchUpdateItem(StrictModel):

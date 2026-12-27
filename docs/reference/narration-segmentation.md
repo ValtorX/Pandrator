@@ -43,7 +43,8 @@ the source has the text the block was prepared from. When the source text of the
 block changes, or the source brings its own spoken form or speech markup for it,
 the source wins. When the source now says the same as an edit, the block counts
 as unedited from then on: a later change of the source is followed.
-A pause set on a block by hand goes back to the prepared one.
+A pause or a scene mark set on a block by hand is kept too, unless the source
+brings its own pause, or the same scene now opens at another block.
 A copied project does not have the edit history, so text edited before the copy
 goes back to the source text when the copy is prepared again.
 
@@ -90,6 +91,16 @@ for speaker review and use the sentence pause between them. The final turn keeps
 the paragraph pause. Three or more authored newlines in plain text, explicit scene
 ornaments and chapter markers stop grouping. Empty EPUB metadata wrappers do not
 create scene gaps.
+
+Segment narration also marks the scene breaks the source shows. A scene gap (three
+or more newlines), a separator line of ornaments such as `* * *` or `⁂`, and an EPUB
+`<hr>` give the block before them the scene break mark; a separator line is not
+voiced and makes no block. A heading-style line such as "Saturday Afternoon — Anna"
+or "Three days later", judged before preparation adds its full stop, after text
+normalization, stays a block of its own with the scene heading mark. The parallel preparation of a long text gives the same blocks and
+marks as the one-pass preparation. See
+[assembly pauses and scene marks](document-ingestion.md) for the rule and the pauses
+the marks give.
 
 Packing keeps complete sentences in source order until the next sentence would
 exceed a budget. That sentence starts a new block and counting begins again.
