@@ -1,13 +1,22 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { ApiMutationAttempt } from './api';
-  import { sceneBreakApi, type SceneBreakApplyResult } from './domain-api';
+  import {
+    jobApi,
+    sceneBreakApi,
+    type SceneBreakApplyResult
+  } from './domain-api';
   import { modalFocus } from './modal-focus';
   import {
+    acceptedProposalIds,
+    chapterRangeInput,
     clearedOpeningIds,
+    proposalJobEnded,
+    proposalSkipLabel,
     sceneBreakFailure,
     sceneBreakNotes,
     sceneBreakOpenings,
+    sceneBreakProposals,
     sceneBreakSummary,
     sceneMarkLabel,
     sceneMarkTotal,
@@ -32,26 +41,139 @@
   let applying = $state(false);
   let controller: AbortController | undefined;
   const attempt = new ApiMutationAttempt();
+  let ticked = $state<ReadonlySet<string>>(new Set());
   /** Openings whose rule marks an apply leaves alone; a cleared mark starts here. */
   let unticked = $state<ReadonlySet<string>>(new Set());
+  let firstChapter = $state('');
+  let lastChapter = $state('');
+  let suggesting = $state(false);
+  let suggestJobId = $state('');
+  let suggestDetail = $state('');
+  let cancelling = $state(false);
+  let suggestFailure = $state<SceneBreakFailure | null>(null);
+  let polling: AbortController | undefined;
   const openings = $derived(preview ? sceneBreakOpenings(preview) : []);
-  const markTotal = $derived(preview ? sceneMarkTotal(preview, unticked) : 0);
+  const proposals = $derived(preview ? sceneBreakProposals(preview) : []);
+  const markTotal = $derived(
+    preview ? sceneMarkTotal(preview, ticked, unticked) : 0
+  );
   const notes = $derived(preview ? sceneBreakNotes(preview) : []);
   const skippedMarks = $derived(
     result ? result.marks.filter((mark) => mark.status === 'skipped') : []
   );
   const nothingToMark = $derived(markTotal === 0);
+  /** The server's message on the latest request, with the model that answered it. */
+  const proposalNote = $derived(
+    preview
+      ? preview.proposal_set.model &&
+        preview.proposal_set.status === 'succeeded'
+        ? `${preview.proposal_set.message} Model: ${preview.proposal_set.model}.`
+        : preview.proposal_set.message
+      : ''
+  );
   onMount(() => {
-    void load();
+    void load().then(resumeIfRunning);
   });
   onDestroy(() => {
     controller?.abort();
+    polling?.abort();
   });
+  function toggleProposal(segmentId: string, checked: boolean) {
+    const next = new Set(ticked);
+    if (checked) next.add(segmentId);
+    else next.delete(segmentId);
+    ticked = next;
+  }
   function toggleOpening(segmentId: string, checked: boolean) {
     const next = new Set(unticked);
     if (checked) next.delete(segmentId);
     else next.add(segmentId);
     unticked = next;
+  }
+  async function suggest() {
+    if (suggesting || applying || loading) return;
+    const input = chapterRangeInput(firstChapter, lastChapter);
+    if ('error' in input) {
+      suggestFailure = { kind: 'other', message: input.error };
+      return;
+    }
+    await track('Asking the configured LLM provider…', async (waiting) => {
+      // A fresh attempt per request: asking again after a finished pass is a new request.
+      const queued = await sceneBreakApi.propose(
+        sessionId,
+        input.range,
+        new ApiMutationAttempt()
+      );
+      await follow(queued.job_id, waiting);
+    });
+  }
+  /** Reopening the dialog while a request is queued or running follows it again. */
+  function resumeIfRunning() {
+    const proposalSet = preview?.proposal_set;
+    if (suggesting || proposalSet?.status !== 'running' || !proposalSet.job_id)
+      return;
+    const jobId = proposalSet.job_id;
+    void track('Waiting for the model…', (waiting) => follow(jobId, waiting));
+  }
+  async function track(
+    detail: string,
+    task: (waiting: AbortController) => Promise<void>
+  ) {
+    const waiting = new AbortController();
+    polling?.abort();
+    polling = waiting;
+    suggesting = true;
+    suggestFailure = null;
+    suggestJobId = '';
+    cancelling = false;
+    suggestDetail = detail;
+    try {
+      await task(waiting);
+    } catch (caught) {
+      if (waiting.signal.aborted) return;
+      suggestFailure = sceneBreakFailure(caught);
+    } finally {
+      if (!waiting.signal.aborted) {
+        suggesting = false;
+        suggestJobId = '';
+        cancelling = false;
+      }
+    }
+  }
+  async function follow(jobId: string, waiting: AbortController) {
+    suggestJobId = jobId;
+    let ended = false;
+    for (let tick = 0; tick < 3600; tick += 1) {
+      if (waiting.signal.aborted) return;
+      const job = await jobApi.get(jobId, waiting.signal);
+      if (!cancelling)
+        suggestDetail = job.progress_detail || 'Waiting for the model…';
+      if (proposalJobEnded(job.status)) {
+        ended = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    if (waiting.signal.aborted) return;
+    ticked = new Set();
+    await load();
+    if (!ended)
+      suggestFailure = {
+        kind: 'running',
+        message:
+          'The request is still running. Preview again when it has finished.'
+      };
+  }
+  async function cancelSuggest() {
+    if (!suggestJobId || cancelling) return;
+    cancelling = true;
+    suggestDetail = 'Cancelling the request…';
+    try {
+      await jobApi.cancel(suggestJobId);
+    } catch (caught) {
+      cancelling = false;
+      suggestFailure = sceneBreakFailure(caught);
+    }
   }
   async function load() {
     controller?.abort();
@@ -64,6 +186,7 @@
       const loaded = await sceneBreakApi.preview(sessionId, request.signal);
       if (request.signal.aborted) return;
       preview = loaded;
+      ticked = new Set();
       // An opening whose mark was cleared on purpose is not written again unless ticked.
       unticked = clearedOpeningIds(loaded);
     } catch (caught) {
@@ -79,10 +202,13 @@
     applying = true;
     failure = null;
     try {
+      const accepted = acceptedProposalIds(preview, ticked);
+      const jobId = preview.proposal_set.job_id;
       const applied = await sceneBreakApi.apply(
         sessionId,
         preview.detection_hash,
         attempt,
+        accepted.length && jobId ? { jobId, segmentIds: accepted } : undefined,
         skippedOpeningIds(preview, unticked)
       );
       result = applied;
@@ -137,7 +263,10 @@
               ? 'Every scene break found is already marked. There is nothing left to mark.'
               : openings.length
                 ? 'Openings were found, but none needs a break mark. There is nothing to mark.'
-                : 'No scene breaks were found. There is nothing to mark.'}
+                : 'No scene breaks were found. There is nothing to mark.'}{preview
+            .counts.proposals_acceptable
+            ? ' Tick a proposed break below to mark it.'
+            : ''}
         </p>{/if}
       {#each notes as note (note)}<p
           class="muted mt-2 text-sm"
@@ -223,6 +352,170 @@
           {/each}
         </ul>
       {/if}
+      <section
+        class="mt-5 border-t border-[var(--line)] pt-4"
+        data-testid="scene-break-suggest"
+        aria-labelledby="scene-break-suggest-title"
+      >
+        <h3 id="scene-break-suggest-title" class="text-sm font-semibold">
+          Suggest more breaks
+        </h3>
+        <p class="muted mt-1 text-sm">
+          For a book whose scenes change with no marker. This sends the rows’
+          text (up to 1,200 characters a row) to the LLM provider and default
+          model set under Providers, a third party that is used and may cost.
+          Suggestions are listed unticked; nothing is marked until you tick some
+          and mark. Chapter k starts at the k-th chapter title; rows before the
+          first belong to chapter 1, and a book without chapter titles is one
+          chapter. A new request replaces the suggestions listed, so mark the
+          ones you want before asking for another range.
+        </p>
+        <div class="mt-2 flex flex-wrap items-end gap-2">
+          <label class="text-xs font-semibold"
+            >First chapter<input
+              class="field mt-1 w-24"
+              inputmode="numeric"
+              placeholder="all"
+              bind:value={firstChapter}
+              disabled={suggesting}
+              data-testid="scene-break-first-chapter"
+            /></label
+          >
+          <label class="text-xs font-semibold"
+            >Last chapter<input
+              class="field mt-1 w-24"
+              inputmode="numeric"
+              placeholder="all"
+              bind:value={lastChapter}
+              disabled={suggesting}
+              data-testid="scene-break-last-chapter"
+            /></label
+          >
+          <button
+            class="btn"
+            disabled={suggesting || applying || loading}
+            onclick={() => void suggest()}
+            data-testid="scene-break-suggest-button"
+            >{suggesting ? 'Asking…' : 'Suggest breaks'}</button
+          >
+          {#if suggesting && suggestJobId}<button
+              class="btn"
+              disabled={cancelling}
+              data-testid="scene-break-cancel-button"
+              onclick={() => void cancelSuggest()}>Cancel request</button
+            >{/if}
+        </div>
+        {#if suggesting}<p
+            role="status"
+            class="muted mt-2 text-sm"
+            data-testid="scene-break-suggest-status"
+          >
+            {cancelling ? 'Cancelling the request…' : suggestDetail}
+          </p>{/if}
+        {#if suggestFailure}
+          <p
+            role="alert"
+            class="mt-2 text-sm text-red-700"
+            data-testid="scene-break-suggest-failure"
+            data-failure-kind={suggestFailure.kind}
+          >
+            {suggestFailure.message}
+          </p>
+          {#if suggestFailure.kind === 'running'}<button
+              class="btn mt-2"
+              disabled={loading || suggesting}
+              onclick={() => {
+                suggestFailure = null;
+                void load().then(resumeIfRunning);
+              }}>Preview again</button
+            >{/if}
+        {/if}
+        {#if !suggesting && preview.proposal_set.status !== 'none'}<p
+            role="status"
+            class="mt-2 text-sm"
+            data-testid="scene-break-proposal-status"
+            data-proposal-status={preview.proposal_set.status}
+          >
+            {proposalNote}
+          </p>{/if}
+        {#if proposals.length}
+          <ul
+            class="mt-3 max-h-72 space-y-2 overflow-auto"
+            aria-label="Proposed scene breaks"
+            data-testid="scene-break-proposal-list"
+          >
+            {#each proposals as proposal (proposal.segmentId)}
+              <li
+                class="rounded-xl border border-[var(--line)] p-3 text-sm"
+                data-testid="scene-break-proposal"
+                data-segment-id={proposal.segmentId}
+                data-segment-number={proposal.ordinal + 1}
+                data-break-segment-number={proposal.breakBlock
+                  ? proposal.breakBlock.ordinal + 1
+                  : undefined}
+                data-skip-reason={proposal.skippedReason ?? undefined}
+              >
+                <label class="flex items-start gap-3">
+                  <input
+                    type="checkbox"
+                    class="mt-1"
+                    disabled={!proposal.acceptable ||
+                      applying ||
+                      Boolean(result)}
+                    checked={ticked.has(proposal.segmentId)}
+                    onchange={(event) =>
+                      toggleProposal(
+                        proposal.segmentId,
+                        event.currentTarget.checked
+                      )}
+                    aria-label={`Mark a scene break before segment ${proposal.ordinal + 1}`}
+                  />
+                  <span class="min-w-0 flex-1">
+                    <span class="flex flex-wrap items-baseline gap-2">
+                      <span class="muted text-xs"
+                        >Proposed opening · segment {proposal.ordinal + 1}</span
+                      >
+                      {#if proposal.breakBlock?.cleared}<span
+                          class="text-xs text-amber-800"
+                          data-testid="scene-break-proposal-cleared"
+                          >mark cleared earlier</span
+                        >{/if}
+                      {#if proposal.breakBlock?.manualPause}<span
+                          class="text-xs text-amber-800"
+                          data-testid="scene-break-proposal-manual-pause"
+                          >manual pause set, the mark has no effect</span
+                        >{/if}
+                    </span>
+                    <span
+                      class="block font-semibold break-words"
+                      data-testid="scene-break-proposal-text"
+                      >{proposal.text}</span
+                    >
+                    <span
+                      class="muted block text-xs break-words"
+                      data-testid="scene-break-proposal-reason"
+                      >{proposal.reason || 'No reason given.'}</span
+                    >
+                    {#if proposal.breakBlock}<span
+                        class="muted mt-1 block text-xs break-words"
+                        >Break after segment {proposal.breakBlock.ordinal + 1}:
+                        “<span data-testid="scene-break-proposal-block-text"
+                          >{proposal.breakBlock.text}</span
+                        >”</span
+                      >{/if}
+                    {#if proposal.skippedReason}<span
+                        class="mt-1 block text-xs text-amber-800"
+                        >Cannot be accepted: {proposalSkipLabel(
+                          proposal.skippedReason
+                        )}</span
+                      >{/if}
+                  </span>
+                </label>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
     {/if}
     {#if result}<p
         role="status"
@@ -247,17 +540,21 @@
               it was.
             </li>{/each}
         </ul>{/if}{/if}
-    {#if failure?.kind === 'changed'}
+    {#if failure?.kind === 'changed' || failure?.kind === 'proposals_changed'}
       <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
-      <button class="btn mt-2" disabled={loading} onclick={() => void load()}
-        >Preview again</button
+      <button
+        class="btn mt-2"
+        disabled={loading}
+        onclick={() => void load().then(resumeIfRunning)}>Preview again</button
       >
     {:else if failure?.kind === 'no_plan'}
       <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
     {:else if failure}
       <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
-      <button class="btn mt-2" disabled={loading} onclick={() => void load()}
-        >Preview again</button
+      <button
+        class="btn mt-2"
+        disabled={loading}
+        onclick={() => void load().then(resumeIfRunning)}>Preview again</button
       >
     {/if}
     <div class="mt-5 flex flex-wrap justify-end gap-2">
@@ -271,7 +568,9 @@
           !preview ||
           nothingToMark ||
           Boolean(result) ||
+          suggesting ||
           failure?.kind === 'changed' ||
+          failure?.kind === 'proposals_changed' ||
           failure?.kind === 'no_plan'}
         onclick={() => void apply()}
       >

@@ -309,7 +309,9 @@ line. A
 voiced book's separator and heading-style rows can be marked as scene breaks and
 scene headings in place, keeping every take; see
 [assembly pauses and scene marks](document-ingestion.md)
-and the MCP tools `pandrator_preview_scene_breaks` and `pandrator_mark_scene_breaks`.
+and the MCP tools `pandrator_preview_scene_breaks` and `pandrator_mark_scene_breaks`. Breaks
+the source does not mark can be proposed by the app's configured LLM and accepted one by one
+(`pandrator_propose_scene_breaks`).
 
 A timed annotated cue retains its source timing envelope. Internal voice
 changes do not fabricate subtitle timestamps or create additional visible

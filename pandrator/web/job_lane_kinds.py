@@ -45,8 +45,10 @@ DELIVERY_LANE_JOB_KINDS = frozenset({
 # the same set, and their own resource keys still have to be free. Evidence is
 # read-only beside a render: it registers its own audio clip and transcript
 # (never a singleton session role) and reads the subtitle revision and media it
-# was pinned to, so a running render cannot invalidate its input.
-SESSION_BESIDE_JOB_KINDS = frozenset({"subtitle.evidence"})
+# was pinned to, so a running render cannot invalidate its input. A scene-break
+# proposal request only reads the plan's rows and stores ids, so it may start beside
+# a render; while it runs, the session's other jobs wait for it, as for any job.
+SESSION_BESIDE_JOB_KINDS = frozenset({"subtitle.evidence", "scene_breaks.propose"})
 
 # The main lane takes quick jobs (``Job.quick``) before others: narration
 # segmentation, and a run of at most this many passages named one by one.

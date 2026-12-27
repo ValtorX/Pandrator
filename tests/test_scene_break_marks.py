@@ -184,6 +184,8 @@ def test_preview_lists_headings_breaks_separators_and_skips_and_writes_nothing(b
         "cleared": 0,
         "manual_pause_overrides": 0,
         "unmatched_headings": 0,
+        "proposals": 0,
+        "proposals_acceptable": 0,
     }
     assert result["unmatched_headings"] == []
     assert _state(book) == before
@@ -751,7 +753,9 @@ def test_the_segment_edit_does_not_import_the_scene_break_modules():
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
     } | {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-    assert not {name for name in imported if name.endswith("scene_break_marks")}
+    assert not {
+        name for name in imported if name.endswith(("scene_break_marks", "scene_break_proposals"))
+    }
     assert "scene_break_rows" in imported
 
 

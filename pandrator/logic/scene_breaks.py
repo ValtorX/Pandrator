@@ -218,7 +218,7 @@ def break_blocks(
 
     That earlier row is the block a scene break before the row would go on; ``None`` for
     the first block. A chapter title is never a separator row, so it counts as the
-    nearest block.
+    nearest block. Both the rule and the proposal pass walk the rows this way.
     """
 
     previous: SceneRow | None = None

@@ -25,6 +25,12 @@ from pandrator.logic.scene_breaks import (
     detect_scene_breaks,
 )
 
+from .scene_break_proposals import (
+    Proposal,
+    ProposalState,
+    accepted_proposals,
+    proposal_state,
+)
 from .scene_break_rows import NO_PLAN_MESSAGE as NO_PLAN_MESSAGE
 from .scene_break_rows import MarkedRow, active_revision_id, marked_heading_ids, read_rows
 from .scene_break_rows import NoSpeechPlan as NoSpeechPlan
@@ -90,11 +96,32 @@ def _row_view(row: SceneRow) -> dict[str, Any]:
     return {"segment_id": row.id, "ordinal": row.ordinal, "text": _excerpt(row.text)}
 
 
+def _proposal_view(proposal: Proposal) -> dict[str, Any]:
+    block = proposal.break_block
+    return {
+        **_row_view(proposal.opening),
+        "reason": proposal.reason,
+        "break_block": (
+            None
+            if block is None
+            else {
+                **_row_view(block.row),
+                "already_marked": SCENE_BREAK_AFTER in block.marks,
+                "cleared": SCENE_BREAK_AFTER in block.cleared,
+                "manual_pause_overrides": block.manual_pause,
+            }
+        ),
+        "skipped": proposal.skipped,
+        "acceptable": proposal.acceptable,
+    }
+
+
 def _preview(
     session_id: str,
     revision_id: str,
     rows: Mapping[str, MarkedRow],
     detection: SceneBreakDetection,
+    state: ProposalState,
 ) -> dict[str, Any]:
     row_view = _row_view
     headings = [
@@ -138,6 +165,7 @@ def _preview(
     overridden = len(
         {item["segment_id"] for item in [*headings, *breaks] if item["manual_pause_overrides"]}
     )
+    proposals = [_proposal_view(proposal) for proposal in state.proposals]
     return {
         "session_id": session_id,
         "plan_revision_id": revision_id,
@@ -153,20 +181,28 @@ def _preview(
             "cleared": sum(item["cleared"] for item in [*headings, *breaks]),
             "manual_pause_overrides": overridden,
             "unmatched_headings": len(unmatched),
+            "proposals": len(proposals),
+            "proposals_acceptable": sum(item["acceptable"] for item in proposals),
         },
         "headings": headings,
         "breaks": breaks,
         "separators": [row_view(row) for row in detection.separators],
         "skipped": skipped,
         "unmatched_headings": unmatched,
+        "proposals": proposals,
+        "proposal_set": state.proposal_set,
     }
 
 
 def preview_scene_breaks(session: Session, session_id: str) -> dict[str, Any]:
-    """The rule's headings, break blocks, separator rows and skipped openings; writes nothing."""
+    """The rule's headings, break blocks, separator rows and skipped openings, and the latest
+    proposal request's proposals; writes nothing."""
 
     revision_id, rows, detection = _detect(session, session_id)
-    return _preview(session_id, revision_id, {item.row.id: item for item in rows}, detection)
+    state = proposal_state(session, session_id, revision_id, rows, detection)
+    return _preview(
+        session_id, revision_id, {item.row.id: item for item in rows}, detection, state
+    )
 
 
 def apply_scene_breaks(
@@ -175,11 +211,15 @@ def apply_scene_breaks(
     session_id: str,
     expected_hash: str,
     *,
+    proposal_job_id: str | None = None,
+    accepted_proposal_ids: Sequence[str] = (),
     skip_openings: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Write the previewed marks in place.
+    """Write the previewed marks, and the proposals the caller accepted, in place.
 
-    They are fenced by the preview's hash. Only marks a block does not carry yet are
+    The rule's marks are fenced by the preview's hash; each accepted proposal must be an
+    acceptable proposal of the latest finished request on the active revision, or the whole
+    apply is refused and nothing is written. Only marks a block does not carry yet are
     written, all in one batch through the segment edit's in-place path; a mark already set
     is reported as such. A mark cleared earlier is written again unless its opening is in
     ``skip_openings``: the marks of a skipped opening (a heading row's heading mark, a break
@@ -200,13 +240,36 @@ def apply_scene_breaks(
                 is_are="is" if len(unknown) == 1 else "are",
             )
         )
+    accepted = (
+        accepted_proposals(
+            session,
+            session_id,
+            revision_id,
+            ordered,
+            detection,
+            proposal_job_id or "",
+            accepted_proposal_ids,
+        )
+        if accepted_proposal_ids
+        else []
+    )
     opening_of = detection.mark_openings()
-    marks = detection.marks()
-    skipped_marks = {mark for mark in marks if opening_of[mark] in skip}
+    # (block id, mark key, source), the rule's marks in row order, then the proposals'.
+    marks: list[tuple[str, str, str]] = [
+        (block_id, key, "rule") for block_id, key in detection.marks()
+    ]
+    for proposal in accepted:
+        assert proposal.break_block is not None  # an acceptable proposal has a break block
+        marks.append((proposal.break_block.row.id, SCENE_BREAK_AFTER, "proposal"))
+    skipped_marks = {
+        (block_id, key)
+        for block_id, key, source in marks
+        if source == "rule" and opening_of[(block_id, key)] in skip
+    }
     wanted: dict[str, dict[str, bool]] = {}
     already: set[tuple[str, str]] = set()
-    for block_id, key in marks:
-        if (block_id, key) in skipped_marks:
+    for block_id, key, source in marks:
+        if (block_id, key) in skipped_marks and source == "rule":
             continue
         if key in rows[block_id].marks:
             already.add((block_id, key))
@@ -224,8 +287,8 @@ def apply_scene_breaks(
         )
     written = {(block_id, key) for block_id, changes in wanted.items() for key in changes}
 
-    def status(block_id: str, key: str) -> str:
-        if (block_id, key) in skipped_marks:
+    def status(block_id: str, key: str, source: str) -> str:
+        if source == "rule" and (block_id, key) in skipped_marks:
             return "skipped"
         return "written" if (block_id, key) in written else "already_set"
 
@@ -241,8 +304,9 @@ def apply_scene_breaks(
                 "segment_id": block_id,
                 "ordinal": rows[block_id].row.ordinal,
                 "mark": key,
-                "status": status(block_id, key),
+                "status": status(block_id, key, source),
+                "source": source,
             }
-            for block_id, key in marks
+            for block_id, key, source in marks
         ],
     }

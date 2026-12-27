@@ -171,7 +171,9 @@ voiced book, `pandrator_preview_scene_breaks` lists the separator rows and
 heading-style rows it finds (writing nothing; in place only headings with a spaced
 dash, and an item with `cleared: true` is written again unless its opening is in
 `skip_openings`, which the preview's mark next action fills with them) and `pandrator_mark_scene_breaks`
-writes their marks in place with the preview's `detection_hash`; set or clear one
+writes their marks in place with the preview's `detection_hash` (and, for scene changes the
+source does not mark, `pandrator_propose_scene_breaks` asks the configured LLM for proposals
+that `pandrator_mark_scene_breaks` marks only when they are named in `accepted_proposals`); set or clear one
 mark with `scene_break_after` or `scene_heading` (true or false) on the segment
 update tools. At a chapter or scene break the longest applicable pause wins,
 including the voice-change minimum, and a manually set segment pause overrides

@@ -1,4 +1,4 @@
-"""A speech plan's rows as the scene break rule reads them."""
+"""A speech plan's rows as the scene break rule and the proposal pass read them."""
 
 from __future__ import annotations
 
