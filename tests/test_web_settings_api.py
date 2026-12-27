@@ -299,6 +299,43 @@ class SettingsApiTests(unittest.TestCase):
         self.assertEqual("clauses", inherited["audiobook_sentence_packing"])
         self.assertEqual(350, inherited["audiobook_sentence_packing_threshold"])
 
+    def test_audiobook_short_paragraph_words_default_save_and_validation(self):
+        created = self.client.post(
+            "/api/v1/sessions",
+            json={"name": "Short paragraph setting"},
+            headers=self.headers,
+        ).get_json()
+        path = f"/api/v1/sessions/{created['id']}/settings/text"
+        defaults = self.client.get("/api/v1/defaults/text").get_json()
+        self.assertEqual(0, defaults["builtin"]["audiobook_short_paragraph_words"])
+
+        current = self.client.get(path).get_json()
+        self.assertEqual(0, current["effective"]["audiobook_short_paragraph_words"])
+        saved = self.client.put(
+            path,
+            headers={**self.headers, "If-Match": f'"{current["revision"]}"'},
+            json={"value": {"audiobook_short_paragraph_words": 2}},
+        )
+        self.assertEqual(200, saved.status_code, saved.get_json())
+        self.assertEqual(2, saved.get_json()["effective"]["audiobook_short_paragraph_words"])
+
+        revision = saved.get_json()["revision"]
+        for invalid in (-1, 11, 1.5, "x", True):
+            with self.subTest(invalid=invalid):
+                response = self.client.put(
+                    path,
+                    headers={**self.headers, "If-Match": f'"{revision}"'},
+                    json={"value": {"audiobook_short_paragraph_words": invalid}},
+                )
+                self.assertEqual(422, response.status_code, response.get_json())
+                self.assertIn(
+                    "audiobook_short_paragraph_words must be an integer between 0 and 10",
+                    str(response.get_json()),
+                )
+        unchanged = self.client.get(path).get_json()
+        self.assertEqual(revision, unchanged["revision"])
+        self.assertEqual(2, unchanged["effective"]["audiobook_short_paragraph_words"])
+
     def test_invalid_clean_source_mode_is_rejected_before_job_creation(self):
         created = self.client.post(
             "/api/v1/sessions", json={"name": "Invalid EPUB stage mode"}, headers=self.headers,

@@ -116,6 +116,37 @@ applies. Allow clause packing can combine those pieces with neighbouring
 sentences when they fit. All modes retain the existing paragraph, chapter and
 scene boundaries.
 
+**Join short paragraphs (words)** reads a narration paragraph of at most that many
+words, such as a name or a point-of-view heading on a line of its own, in one take
+with the paragraph after it, joined by a space. A voice reads a one-word block
+badly: the take runs long with a tail, and the join to the next take can click. The
+setting is a whole number from 0 to 10 and is **0 (off)** by default, so a book is
+cut as before until you set it; set 2 to join one- and two-word paragraphs. The join
+has no effect while sentence appending, which joins short sentences, is off. A short
+paragraph joins only the next paragraph of the same chapter, with no scene break
+between them, and only when neither paragraph has a quotation mark (an apostrophe
+inside a word does not count) or an opening dialogue dash, and both have at
+least one letter. A row of symbols is neither joined nor joined to, and a short last paragraph stays alone.
+A heading-style line, short with a spaced dash or no closing punctuation, such as
+"Dawn — The Great Hall" or "Harry Potter", is neither joined nor joined to either: it
+keeps its own block, and the point-of-view name after it
+still joins the paragraph after that.
+In scripts written without spaces between words, each Chinese or Japanese
+character counts as a word, and so does each letter cluster (a letter with its
+vowel and tone marks) in Thai, Lao, Khmer, Burmese and Tibetan. That counts more
+words than a dictionary would, so in those scripts only a very short paragraph
+joins the next one.
+Two short paragraphs in a row join the next paragraph together. The joined block
+is the next paragraph's first block and takes that block's pause: the sentence
+pause when the paragraph continues in another block, the paragraph pause when it
+is the whole paragraph. When the next paragraph's first
+block has no room for the short text, the paragraph is packed again with the short
+text first; if its first sentence alone fills the budget, the short paragraph
+stays alone. Changing this setting counts as a changed preparation setting, so
+Segment narration reads as changed for a book prepared before. Run again then cuts
+the joined paragraphs and the paragraphs they join again; the blocks you edited
+and their takes are kept as for any re-run.
+
 ## Added silence and playback
 
 Audiobook defaults are **250 ms after a sentence block**, **700 ms after a
@@ -174,7 +205,9 @@ actions for claiming, submitting and reviewing the revision.
 
 For sentence packing, patch `audiobook_sentence_packing` with `auto`, `sentences`
 or `clauses`, and `audiobook_sentence_packing_threshold` with an integer from 1
-through 8,192. These settings apply to newly prepared audiobook narration.
+through 8,192. Patch `audiobook_short_paragraph_words` with an integer from 0
+through 10 to read short paragraphs with the next one (0 turns it off). These
+settings apply to newly prepared audiobook narration.
 
 ## audio.cpp 0.9.9 defaults
 

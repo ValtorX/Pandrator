@@ -404,6 +404,106 @@ def test_audiobook_historical_selection_is_read_without_files(owner: Any, graph:
         assert not (graph.paths.sessions / "voice").exists()
 
 
+def audiobook_prepared_text(graph: Graph) -> None:
+    """Make the session an audiobook whose Segment narration result is selected."""
+    with graph.database.session() as session:
+        record = session.get(SessionRecord, "voice")
+        assert record is not None
+        record.workflow_kind = "audiobook"
+        record.included_stages_json = ["prepare_text", "generate_audio"]
+        session.add(artifact(session, "prepared", "prepared_text"))
+        session.flush()
+        session.add(
+            SessionStageSelection(
+                session_id="voice", stage_key="prepare_text", artifact_id="prepared"
+            )
+        )
+
+
+def preparation_run_settings(graph: Graph, **text: Any) -> dict[str, Any]:
+    """The settings a Segment narration run of today's settings registers its result with."""
+    from pandrator.logic.audiobook_chunking import audiobook_chunk_budget
+
+    resolved, _ = WorkspaceSettingsService(graph.database).resolve(
+        "voice", ["text", "audio", "tts"]
+    )
+    settings: dict[str, Any] = {}
+    for section in ("text", "audio"):
+        settings.update(adapt_runtime_settings(section, resolved[section]))
+    settings.update(text)
+    for key in resolved["tts"]:
+        settings.pop(key, None)
+    settings["_audiobook_tts_settings"] = dict(resolved["tts"])
+    settings["_audiobook_chunk_budget"] = audiobook_chunk_budget(
+        settings, resolved["tts"], "auto"
+    )
+    return settings
+
+
+def recorded_preparation_settings(graph: Graph) -> dict[str, Any]:
+    from pandrator.web.workflow_source import narration_preparation_settings
+
+    run = preparation_run_settings(graph)
+    return narration_preparation_settings(
+        run,
+        run["_audiobook_tts_settings"],
+        run["_audiobook_chunk_budget"],
+        source_language="auto",
+        workflow_kind="audiobook",
+    )
+
+
+def test_the_short_paragraph_setting_is_left_out_when_off_and_compared_when_set(
+    graph: Graph,
+) -> None:
+    from pandrator.web.workflow_source import narration_preparation_settings
+
+    audiobook_prepared_text(graph)
+    run = preparation_run_settings(graph)
+    assert run["audiobook_short_paragraph_words"] == 0
+
+    def preparation(settings: dict[str, Any]) -> dict[str, Any]:
+        return narration_preparation_settings(
+            settings,
+            settings["_audiobook_tts_settings"],
+            settings["_audiobook_chunk_budget"],
+            source_language="auto",
+            workflow_kind="audiobook",
+        )
+
+    off = preparation(run)
+    absent = preparation({k: v for k, v in run.items() if k != "audiobook_short_paragraph_words"})
+    two = preparation({**run, "audiobook_short_paragraph_words": 2})
+    # The settings write accepts a numeric string; it is read as its number.
+    two_as_text = preparation({**run, "audiobook_short_paragraph_words": " 2 "})
+    assert "audiobook_short_paragraph_words" not in off
+    assert off == absent
+    assert two == {**off, "audiobook_short_paragraph_words": 2}
+    assert two_as_text == two
+    # The join needs sentence appending, so without it the setting is left out.
+    apart = preparation(
+        {**run, "audiobook_short_paragraph_words": 2, "enable_sentence_appending": False}
+    )
+    assert "audiobook_short_paragraph_words" not in apart
+
+
+def test_a_prepared_text_made_with_the_short_paragraph_setting_reruns(
+    owner: Any, graph: Graph
+) -> None:
+    audiobook_prepared_text(graph)
+    recorded = recorded_preparation_settings(graph)
+    set_metadata(
+        graph,
+        "prepared",
+        {"preparation_settings": {**recorded, "audiobook_short_paragraph_words": 2}},
+    )
+    with graph.unmodified():
+        [entry] = owner.settings_mismatches("voice")
+    assert entry["stage"] == "prepare_text"
+    assert entry["reasons"] == ["settings_changed"]
+    assert entry["changed_fields"] == ["audiobook_short_paragraph_words"]
+
+
 def test_real_stored_llm_hydration_and_instance_override(owner: Any, graph: Graph) -> None:
     settings = {"translation_model": "default"}
     with graph.unmodified():

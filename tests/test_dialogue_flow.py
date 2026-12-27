@@ -1,7 +1,10 @@
 import unittest
 from unittest.mock import patch
 
-from pandrator.logic.dialogue_flow import classify_dialogue_paragraphs
+from pandrator.logic.dialogue_flow import (
+    classify_dialogue_paragraphs,
+    has_dialogue_punctuation,
+)
 from pandrator.logic.text_preprocessor import preprocess_text
 
 
@@ -313,6 +316,37 @@ class DialogueFlowScannerTests(unittest.TestCase):
                 )
 
 
+class DialoguePunctuationTests(unittest.TestCase):
+    def test_quotation_marks_and_opening_dashes_count(self):
+        for paragraph, language in (
+            ('"Yes."', "en"),
+            ("“Yes,” she said.", "en"),
+            ("She said “no” and left.", "en"),
+            ("'Yes,' she said.", "en"),
+            ("«Oui», dit-il.", "fr"),
+            ("— Oui, dit-il.", "fr"),
+            ("– Tak, powiedziała.", "pl"),
+            ("「へえ」", "ja"),
+            ("An opening “quote that never closes.", "de"),
+            ("- Tak.", "pl"),
+            ("― Yes.", "en"),
+        ):
+            with self.subTest(paragraph=paragraph):
+                self.assertTrue(has_dialogue_punctuation(paragraph, language))
+
+    def test_internal_apostrophes_and_plain_prose_do_not_count(self):
+        for paragraph in (
+            "Her father's handwriting was immaculate.",
+            "Draconia.",
+            "It’s the dragon’s hoard, isn’t it.",
+            "The long-term plan - and a hyphen - held.",
+            "***",
+            "",
+        ):
+            with self.subTest(paragraph=paragraph):
+                self.assertFalse(has_dialogue_punctuation(paragraph, "en"))
+
+
 class DialogueFlowPreprocessorTests(unittest.TestCase):
     @staticmethod
     def prepare(text, language="en", **overrides):
@@ -493,6 +527,19 @@ class DialogueFlowPreprocessorTests(unittest.TestCase):
                 },
             )
         self.assertTrue(all("dialogue_flow" not in row for row in ordinary))
+
+    def test_ascii_single_quoted_dialogue_detected_across_languages_while_ignoring_apostrophes(self):
+        from pandrator.logic.dialogue_flow import has_dialogue_punctuation
+
+        for language in ("en", "auto", "pl", "fr", "unknown"):
+            with self.subTest(language=language):
+                self.assertTrue(has_dialogue_punctuation("'Wait,' he said.", language))
+                self.assertFalse(has_dialogue_punctuation("It's fine.", language))
+        # classify_dialogue_paragraphs itself stays language-scoped.
+        self.assertEqual(
+            classify_dialogue_paragraphs(["'Wait,' he said.", "'Now?' she asked."], "pl"),
+            [None, None],
+        )
 
 
 if __name__ == "__main__":
