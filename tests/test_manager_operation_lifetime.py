@@ -38,6 +38,11 @@ from pandrator_manager.operations import OperationEngine
 from pandrator_manager.supervisor import ProcessSupervisor
 from tests.test_manager_operations import _commit, _registry, _wait
 
+# Daemon startup reaches the recovered update's stop task only after creating the application,
+# recovering the operation and reading the component repository. A loaded Windows CI runner
+# has taken longer than 5 s for that, so bound it like `_wait` does.
+STARTUP_TIMEOUT = 30
+
 
 class _BackpressureChannel(Protocol):
     """The native Waitress testing hook is absent from its public stubs."""
@@ -357,7 +362,7 @@ class OperationLifetimeTests(unittest.TestCase):
 
             def start() -> None:
                 original_start()
-                if not before_stop.wait(5):
+                if not before_stop.wait(STARTUP_TIMEOUT):
                     raise RuntimeError("Recovered update did not reach its stop task")
 
             engine.start = start
@@ -399,7 +404,7 @@ class OperationLifetimeTests(unittest.TestCase):
             worker = threading.Thread(target=run)
             try:
                 worker.start()
-                self.assertTrue(before_stop.wait(5))
+                self.assertTrue(before_stop.wait(STARTUP_TIMEOUT))
                 # Give the old implementation time to snapshot True before stop.
                 selected_before_stop = selected.wait(0.1)
                 allow_stop.set()
@@ -530,6 +535,59 @@ class OperationLifetimeTests(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
                 for engine in engines:
                     self.assertTrue(engine.shutdown(timeout=5))
+
+    def _run_daemon_calling(self, *callbacks: str) -> tuple[list[object], mock.Mock]:
+        """Run the daemon, call the named API callbacks in order, and return the results."""
+
+        supervisor = mock.Mock()
+        supervisor.restore_desired.return_value = {}
+        server = mock.Mock()
+        server.effective_port = 12345
+        server._map = {}
+        captured: dict[str, object] = {}
+        results: list[object] = []
+
+        def fake_create_api(*_args, **kwargs):
+            captured.update(kwargs)
+            return object()
+
+        def run_server() -> None:
+            for name in callbacks:
+                results.append(captured[name]())  # type: ignore[operator]
+
+        server.run.side_effect = run_server
+        with (
+            mock.patch.object(daemon, "create_application", return_value=self.application),
+            mock.patch.object(daemon, "ProcessSupervisor", return_value=supervisor),
+            mock.patch.object(daemon, "OperationEngine", return_value=mock.Mock()),
+            mock.patch.object(daemon, "create_api", side_effect=fake_create_api),
+            mock.patch.object(daemon, "create_server", return_value=server),
+            mock.patch.object(daemon, "pandrator_runtime_specs", return_value=()),
+            mock.patch.object(daemon, "installed_component_runtime_specs", return_value=()),
+            mock.patch.object(daemon.signal, "signal"),
+            mock.patch.object(daemon.logging, "basicConfig"),
+            mock.patch.object(daemon, "RotatingFileHandler", return_value=logging.NullHandler()),
+        ):
+            daemon.run_daemon(self.temporary.name, register_silero=False)
+        return results, supervisor
+
+    def test_quit_callback_stops_services_and_keeps_their_intent(self) -> None:
+        results, supervisor = self._run_daemon_calling("quit_callback")
+
+        self.assertEqual([True], results)
+        supervisor.shutdown.assert_called_once_with(stop_children=True, keep_desired=True)
+
+    def test_plain_shutdown_callback_leaves_services_running(self) -> None:
+        results, supervisor = self._run_daemon_calling("shutdown_callback")
+
+        self.assertEqual([None], results)
+        supervisor.shutdown.assert_called_once_with(stop_children=False, keep_desired=True)
+
+    def test_quit_after_a_handoff_shutdown_loses_and_keeps_services(self) -> None:
+        results, supervisor = self._run_daemon_calling("shutdown_callback", "quit_callback")
+
+        self.assertEqual([None, False], results)
+        supervisor.shutdown.assert_called_once_with(stop_children=False, keep_desired=True)
 
     def test_daemon_retains_workspace_until_request_handlers_finish(self) -> None:
         self._assert_daemon_retains_workspace("request")
