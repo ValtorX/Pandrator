@@ -68,6 +68,7 @@ test('the chapter and scene pauses show their defaults, and an edit is saved and
     if (await restore.isEnabled()) {
       const restored = page.waitForResponse(isSave);
       await restore.click();
+      await page.getByRole('button', { name: 'Restore defaults' }).click();
       expect((await restored).ok()).toBeTruthy();
     }
   }
