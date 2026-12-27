@@ -13,6 +13,7 @@ from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from pandrator.logic.dubbing.repair_markers import EARLY_REPAIR_MARKER_KEY, REGROUP_MARKER_KEY
+from pandrator.logic.scene_breaks import SCENE_MARK_KEYS
 
 from . import block_successors, plan_blocks
 from .access.contracts import ProjectAction
@@ -73,6 +74,7 @@ from .project_speech_references import (
     normalize_speech_reference_slot,
 )
 from .projects.identity import session_project
+from .scene_break_rows import refuse_marks_with_content
 from .settings_policy import BUILTIN_DEFAULTS as BUILTIN_DEFAULTS
 from .settings_policy import RUNTIME_SETTING_ALIASES as RUNTIME_SETTING_ALIASES
 from .settings_policy import SECRET_KEYS as SECRET_KEYS
@@ -109,8 +111,8 @@ if TYPE_CHECKING:
     from .generation_rendering import ParsedMarkupMemo
 
 # What a segment edit writes in place on the active revision's block: the manual
-# pause, applied at assembly.
-_IN_PLACE_KEYS = frozenset({"silence_after_ms"})
+# pause and the two scene marks, all applied at assembly.
+_IN_PLACE_KEYS = frozenset({"silence_after_ms", *SCENE_MARK_KEYS})
 
 # Changes whenever assembly output changes for the same settings; it is part of
 # the stored assembly snapshot, so earlier assemblies no longer match. Bumping
@@ -132,6 +134,7 @@ _ASSEMBLY_CHANGE_KEYS = frozenset(
         "language",
         "silence_after_ms",
         "removed",
+        *SCENE_MARK_KEYS,
     }
 )
 
@@ -824,10 +827,10 @@ class GenerationService(GenerationHistoryReader):
 
     @staticmethod
     def _pause_only(changes: dict[str, Any]) -> bool:
-        """Whether an edit sets or clears a block's manual pause and nothing else.
+        """Whether an edit sets or clears a block's manual pause or scene marks and nothing else.
 
-        ``marked`` may come with it. The pause is applied at assembly, so such
-        an edit writes the active revision's block in place:
+        ``marked`` may come with them. The pause and the marks are applied at
+        assembly, so such an edit writes the active revision's block in place:
         no edit copy and no successor, the same block ID, and its takes and
         take reuse as they are. Only re-assembly follows.
         """
@@ -997,10 +1000,17 @@ class GenerationService(GenerationHistoryReader):
         pause_metadata = {
             key: value
             for key, value in (segment.speech_plan_json or {}).items()
+            # A block's scene marks stay with it through its other edits, as its pause does.
             if key in BLOCK_END_PLAN_KEYS
         }
         # Keys a cleared manual pause takes out of the block's speech plan.
         dropped_pause_keys: set[str] = set()
+        for mark in SCENE_MARK_KEYS:
+            if mark not in changes:
+                continue
+            # A cleared mark is kept as false, so the Mark scene breaks preview can tell a
+            # mark that was cleared from one never set; every pause reader reads only true.
+            pause_metadata[mark] = bool(changes[mark])
         if "silence_after_ms" in changes:
             if changes["silence_after_ms"] is None:
                 # The manual pause is cleared: the rules apply again, and the
@@ -1243,6 +1253,7 @@ class GenerationService(GenerationHistoryReader):
                 raise RevisionConflict(SEGMENT_CHANGED_MESSAGE)
         if segment.revision != expected_revision:
             raise RevisionConflict(SEGMENT_CHANGED_MESSAGE)
+        refuse_marks_with_content([changes])
         from .speech_plan_workspace import prepare_segment_edit_targets
 
         original_id = segment.id
@@ -1348,6 +1359,7 @@ class GenerationService(GenerationHistoryReader):
             raise ValueError("A generation segment can only be updated once per request.")
         if any(not dict(item.get("changes") or {}) for item in updates):
             raise ValueError("Every generation segment update requires at least one change.")
+        refuse_marks_with_content(dict(item["changes"]) for item in updates)
 
         if session.get(SessionRecord, session_id) is None:
             raise KeyError(session_id)
@@ -1399,7 +1411,7 @@ class GenerationService(GenerationHistoryReader):
         listed_by = {key: segment.plan_revision_id for key, segment in segments.items()}
         if _speech_write is not None:
             _speech_write.validate_updates(session, updates)
-        # A pause-only item (a manual pause) is written in place on
+        # A pause-only item (a manual pause or scene mark) is written in place on
         # the active revision's block (see _pause_only), so it alone never makes
         # an edit copy. An edit copy another item makes still moves every block
         # of the batch, as before.

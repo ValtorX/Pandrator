@@ -938,7 +938,7 @@ class GenerationTopologyService:
             values["optimization_source_hash"] = None
             values["optimization_reviewed"] = False
             values["optimization_model"] = None
-        # The pause belongs to the block's end, so the right part keeps them.
+        # The pause and the scene marks belong to the block's end, so the right part keeps them.
         for pause_key in BLOCK_END_PLAN_KEYS:
             if pause_key in (segment.speech_plan_json or {}):
                 right_values["speech_plan_json"][pause_key] = segment.speech_plan_json[pause_key]

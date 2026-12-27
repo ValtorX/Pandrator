@@ -2,7 +2,9 @@ import { expect, test, type Page, type Response } from '@playwright/test';
 
 const PAUSES = [
   ['Pause before a chapter heading (ms)', '3000'],
-  ['Pause after a chapter title (ms)', '1750']
+  ['Pause after a chapter title (ms)', '1750'],
+  ['Pause before a new scene (ms)', '2000'],
+  ['Pause after a heading line (ms)', '1000']
 ] as const;
 
 async function signIn(page: Page) {
@@ -30,7 +32,7 @@ const isSave = (response: Response) =>
   response.url().includes('/api/v1/settings/defaults.audio') &&
   response.request().method() !== 'GET';
 
-test('the chapter pauses show their defaults, and an edit is saved and survives a reload', async ({
+test('the chapter and scene pauses show their defaults, and an edit is saved and survives a reload', async ({
   page
 }) => {
   await signIn(page);
@@ -51,7 +53,7 @@ test('the chapter pauses show their defaults, and an edit is saved and survives 
     await expect(panel.getByLabel(PAUSES[0][0], { exact: true })).toHaveValue(
       '3500'
     );
-    // The other keeps its default.
+    // The other three keep their defaults.
     for (const [label, value] of PAUSES.slice(1))
       await expect(panel.getByLabel(label, { exact: true })).toHaveValue(value);
   } finally {

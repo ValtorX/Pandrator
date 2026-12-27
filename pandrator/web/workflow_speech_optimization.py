@@ -59,7 +59,7 @@ class SpeechOptimizationContext:
 
 
 def _block_end_keys(plan: Any) -> dict[str, Any]:
-    """The keys of a speech plan that belong to the block's end: its pauses."""
+    """The keys of a speech plan that belong to the block's end: its pauses and scene marks."""
 
     return {
         key: value
@@ -71,8 +71,8 @@ def _block_end_keys(plan: Any) -> dict[str, Any]:
 def _plan_with_current_block_end(plan: Any, current: Any) -> dict[str, Any]:
     """``plan`` with the block's end keys taken from ``current``, the plan the block holds now.
 
-    A pass rewrites a block's plan without touching its pauses, and those can change while
-    the pass runs, so the keys are read again from the stored block each time.
+    A pass rewrites a block's plan without touching its pauses or scene marks, and those can
+    change while the pass runs, so the keys are read again from the stored block each time.
     """
 
     kept = {
@@ -1027,7 +1027,7 @@ def optimize_generation_texts(
                     and plan_context_matches
                 )
             else:
-                # A block's pauses are not an optimization plan.
+                # A block's pauses and scene marks are not an optimization plan.
                 reusable = (
                     not _plan_with_current_block_end(plan, {})
                     and state.get("optimization_model") == model_name

@@ -420,6 +420,38 @@ class ApplicationGenerationMethods(ApplicationRequests):
             request_timeout_seconds=max(self.timeout_seconds, 120.0),
         )
 
+    def preview_scene_breaks(self, session_id: str) -> dict[str, Any]:
+        """The scene breaks the rule finds in the active speech plan; writes nothing."""
+        return self._request_json(
+            f"/api/v1/sessions/{quote(session_id, safe='')}/scene-breaks/preview",
+            method="POST",
+            body={},
+            read_only_operation=True,
+            maximum_body_bytes=1024 * 1024,
+            request_timeout_seconds=max(self.timeout_seconds, 60.0),
+        )
+
+    def apply_scene_breaks(
+        self,
+        session_id: str,
+        *,
+        detection_hash: str,
+        idempotency_key: str,
+        skip_openings: list[str] | tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """Mark the previewed scene breaks in place, fenced by the preview's hash."""
+        body: dict[str, Any] = {"detection_hash": detection_hash}
+        if skip_openings:
+            body["skip_openings"] = list(skip_openings)
+        return self._request_json(
+            f"/api/v1/sessions/{quote(session_id, safe='')}/scene-breaks/apply",
+            method="POST",
+            body=body,
+            idempotency_key=idempotency_key,
+            maximum_body_bytes=1024 * 1024,
+            request_timeout_seconds=max(self.timeout_seconds, 120.0),
+        )
+
     def select_generation_take(
         self,
         segment_id: str,

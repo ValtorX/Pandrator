@@ -463,6 +463,8 @@ const SETTING_ORDER: Record<string, string[]> = {
     'voice_change_silence_ms',
     'chapter_silence_ms',
     'chapter_title_silence_ms',
+    'scene_silence_ms',
+    'scene_heading_silence_ms',
     'trailing_breath_removal_enabled',
     'fade_enabled',
     'fade_in_ms',
@@ -1086,7 +1088,9 @@ export function settingLabel(key: string): string {
     voice_change_silence_ms:
       'Minimum pause at voice changes between segments (ms)',
     chapter_silence_ms: 'Pause before a chapter heading (ms)',
-    chapter_title_silence_ms: 'Pause after a chapter title (ms)'
+    chapter_title_silence_ms: 'Pause after a chapter title (ms)',
+    scene_silence_ms: 'Pause before a new scene (ms)',
+    scene_heading_silence_ms: 'Pause after a heading line (ms)'
   };
   if (labels[key]) return labels[key];
   return key

@@ -470,9 +470,11 @@ class WorkflowSpeechOptimizationTests(unittest.TestCase):
         )
         self.assertEqual(original, source_path.read_text(encoding="utf-8"))
 
-    # A block's pauses are not part of an optimization plan: a pass that rewrites the
-    # plan keeps them.
+    # A block's pauses and scene marks are not part of an optimization plan: a pass that
+    # rewrites the plan keeps them.
     BLOCK_END = {
+        "scene_break_after": True,
+        "scene_heading": True,
         "silence_override_ms": 900,
         "silence_before_override_ms": 250,
         "pause_kind": "paragraph",
@@ -487,7 +489,7 @@ class WorkflowSpeechOptimizationTests(unittest.TestCase):
             block = plan_blocks.block_by_id(session, segment_id)
             block.speech_plan_json = {**(block.speech_plan_json or {}), **keys}
 
-    def test_a_re_optimized_block_keeps_its_pauses_in_plain_mode(self):
+    def test_a_re_optimized_block_keeps_its_marks_and_pauses_in_plain_mode(self):
         ids = self._segments()
         self._set_plan(ids[0], self.BLOCK_END)
         with mock.patch(
@@ -506,9 +508,9 @@ class WorkflowSpeechOptimizationTests(unittest.TestCase):
         self.assertEqual(self.BLOCK_END, kept["plan"])
         self.assertEqual(self.BLOCK_END, self._state(ids[0])["plan"])
 
-    def test_a_re_optimized_block_keeps_its_pauses_in_structured_mode(self):
+    def test_a_re_optimized_block_keeps_its_marks_and_pauses_in_structured_mode(self):
         ids = self._segments()
-        previous = {**self.BLOCK_END, "pause_kind": "sentence", "source_hash": "old", "model": "x"}
+        previous = {**self.BLOCK_END, "scene_heading": False, "source_hash": "old", "model": "x"}
         self._set_plan(ids[0], previous)
 
         def plan(texts, *_args, **callbacks):
@@ -527,38 +529,38 @@ class WorkflowSpeechOptimizationTests(unittest.TestCase):
         self.assertEqual("new", state["plan"]["source_hash"])
         self.assertEqual(
             {key: state["plan"].get(key) for key in self.BLOCK_END},
-            {**self.BLOCK_END, "pause_kind": "sentence"},
+            {**self.BLOCK_END, "scene_heading": False},
         )
         self.assertNotIn("model", state["plan"])
 
-    def test_a_pause_set_during_a_pass_survives_its_write(self):
+    def test_a_mark_applied_during_a_pass_survives_its_write(self):
         ids = self._segments()
-        self._set_plan(ids[0], {"pause_kind": "paragraph"})
+        self._set_plan(ids[0], {"scene_heading": True})
 
-        def plan_after_a_pause(texts, *_args, **callbacks):
-            # The pass read its copy of the block at its start; a pause set now is newer.
-            self._add_to_plan(ids[0], silence_override_ms=1200)
+        def plan_after_a_mark(texts, *_args, **callbacks):
+            # The pass read its copy of the block at its start; a mark applied now is newer.
+            self._add_to_plan(ids[0], scene_break_after=True, silence_override_ms=1200)
             callbacks["on_plan_batch"]([(0, "Doctor Jones", {"version": 1})])
             return list(texts), OptimizationUsage()
 
         with (
-            mock.patch("pandrator.web.tts_optimization.optimize_texts", side_effect=plan_after_a_pause),
+            mock.patch("pandrator.web.tts_optimization.optimize_texts", side_effect=plan_after_a_mark),
             mock.patch.object(self.handlers, "_save_speech_plan_proposals", return_value=[]),
         ):
             self._inline(ids, self._settings(speech_optimization_mode="guarded"))
         plan = self._state(ids[0])["plan"]
         self.assertEqual(
-            {"pause_kind": "paragraph", "silence_override_ms": 1200},
-            {key: plan[key] for key in ("pause_kind", "silence_override_ms")},
+            {"scene_heading": True, "scene_break_after": True, "silence_override_ms": 1200},
+            {key: plan[key] for key in ("scene_heading", "scene_break_after", "silence_override_ms")},
         )
         self.assertEqual(1, plan["version"])
 
-    def test_a_pause_set_during_a_failed_or_cancelled_pass_survives(self):
+    def test_a_mark_applied_during_a_failed_or_cancelled_pass_survives(self):
         ids = self._segments()
-        self._set_plan(ids[0], {"prior": "retained", "pause_kind": "paragraph"})
+        self._set_plan(ids[0], {"prior": "retained", "scene_heading": True})
 
         def fails(texts, *_args, **_callbacks):
-            self._add_to_plan(ids[0], silence_override_ms=1200)
+            self._add_to_plan(ids[0], scene_break_after=True)
             raise RuntimeError("the pass failed")
 
         with (
@@ -568,21 +570,21 @@ class WorkflowSpeechOptimizationTests(unittest.TestCase):
             self._inline(ids, self._settings(speech_optimization_mode="guarded"))
         state = self._state(ids[0])
         self.assertEqual("failed", state["status"])
-        self.assertEqual({"pause_kind": "paragraph", "silence_override_ms": 1200}, state["plan"])
+        self.assertEqual({"scene_heading": True, "scene_break_after": True}, state["plan"])
 
-        # A cancelled pass gives the block back its plan from before the pass, with the pause
-        # set meanwhile.
-        self._set_plan(ids[0], {"prior": "retained", "pause_kind": "paragraph"})
+        # A cancelled pass gives the block back its plan from before the pass, with the mark
+        # applied meanwhile.
+        self._set_plan(ids[0], {"prior": "retained", "scene_heading": True})
 
         def cancelled(texts, _settings, _llm, _model, event, _progress, **_callbacks):
-            self._add_to_plan(ids[0], silence_override_ms=1200, pause_kind="sentence")
+            self._add_to_plan(ids[0], scene_break_after=True, scene_heading=False)
             event.set()
             return list(texts), OptimizationUsage()
 
         with mock.patch("pandrator.web.tts_optimization.optimize_texts", side_effect=cancelled):
             self._inline(ids, self._settings(speech_optimization_mode="guarded"))
         self.assertEqual(
-            {"prior": "retained", "pause_kind": "sentence", "silence_override_ms": 1200},
+            {"prior": "retained", "scene_heading": False, "scene_break_after": True},
             self._state(ids[0])["plan"],
         )
 

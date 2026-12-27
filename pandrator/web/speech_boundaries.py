@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import func, select
 
+from pandrator.logic.scene_breaks import SCENE_BREAK_AFTER, SCENE_HEADING
 from pandrator.logic.speech_markup import ParsedSpeechMarkup
 from pandrator.logic.speech_performance import content_hash
 
@@ -44,12 +45,14 @@ BOUNDARY_RULES_VERSION = 1
 PAUSE_BEFORE_OVERRIDE_KEY = "silence_before_override_ms"
 
 # What a block's speech plan keeps about the block's end, whatever else rewrites the plan: its
-# manual pause and the pause it had before one. A split, a merge, a segment edit and speech
-# optimization all keep these keys.
+# manual pause, the pause it had before one, and its two scene marks. A split, a merge, a
+# segment edit and speech optimization all keep these keys.
 BLOCK_END_PLAN_KEYS = (
     "silence_override_ms",
     "pause_kind",
     PAUSE_BEFORE_OVERRIDE_KEY,
+    SCENE_BREAK_AFTER,
+    SCENE_HEADING,
 )
 
 
@@ -190,7 +193,7 @@ def default_record_pause(record: dict, settings: dict, *, is_subtitle: bool = Fa
 
 
 # The setting a break boundary raises its paragraph pause to; the longer applies.
-_BREAK_SETTINGS = {"chapter": "chapter_silence_ms"}
+_BREAK_SETTINGS = {"chapter": "chapter_silence_ms", "scene": "scene_silence_ms"}
 
 
 def _own_chapter_boundary(boundary: str | None, node_kind: str | None) -> bool:
@@ -209,8 +212,8 @@ def boundary_pause(
 ) -> int:
     """The pause a markup boundary gives; with no boundary, the block's stored pause.
 
-    A chapter boundary takes the longer of the paragraph pause and the chapter
-    pause, as ``apply_break_pauses`` does; a scene boundary is a paragraph one. A chapter marker's own chapter
+    Chapter and scene boundaries take the longer of the paragraph pause and their
+    break setting, as ``apply_break_pauses`` does. A chapter marker's own chapter
     boundary counts as a paragraph one.
     """
     if _own_chapter_boundary(boundary, node_kind):
@@ -219,7 +222,7 @@ def boundary_pause(
         return 0
     if boundary == "dialogue_turn":
         return max(0, int(audio.get("sentence_silence_ms", 250)))
-    if boundary in {"paragraph", "scene", "chapter"}:
+    if boundary == "paragraph" or boundary in _BREAK_SETTINGS:
         paragraph = max(0, int(audio.get("paragraph_silence_ms", 700)))
         setting = _BREAK_SETTINGS.get(boundary)
         return paragraph if setting is None else max(paragraph, _setting_ms(audio, setting))
@@ -245,6 +248,10 @@ class BoundaryBlock:
     speech_xml: str | None
     pause_kind: Any
     override: Any
+    # The block's scene marks in its speech plan (``scene_break_after``,
+    # ``scene_heading``), read live like its manual pause.
+    scene_break_after: bool = False
+    scene_heading: bool = False
 
     @classmethod
     def from_row(cls, row: m.GenerationSegment) -> BoundaryBlock:
@@ -260,6 +267,8 @@ class BoundaryBlock:
             speech_xml=plan.get("speech_xml"),
             pause_kind=plan.get("pause_kind"),
             override=plan.get("silence_override_ms"),
+            scene_break_after=plan.get(SCENE_BREAK_AFTER) is True,
+            scene_heading=plan.get(SCENE_HEADING) is True,
         )
 
 
@@ -280,6 +289,8 @@ def _revision_blocks(session, revision_id: str) -> list[BoundaryBlock]:
             func.json_extract(plan, "$.speech_xml"),
             func.json_extract(plan, "$.pause_kind"),
             func.json_extract(plan, "$.silence_override_ms"),
+            func.json_type(plan, f"$.{SCENE_BREAK_AFTER}"),
+            func.json_type(plan, f"$.{SCENE_HEADING}"),
         )
         .where(segment.plan_revision_id == revision_id, segment.removed.is_(False))
         .order_by(segment.ordinal)
@@ -296,6 +307,9 @@ def _revision_blocks(session, revision_id: str) -> list[BoundaryBlock]:
             speech_xml=speech_xml,
             pause_kind=pause_kind,
             override=override,
+            # A mark is a JSON true, as ``from_row`` reads it.
+            scene_break_after=scene_break_after == "true",
+            scene_heading=scene_heading == "true",
         )
         for (
             block_id,
@@ -309,6 +323,8 @@ def _revision_blocks(session, revision_id: str) -> list[BoundaryBlock]:
             speech_xml,
             pause_kind,
             override,
+            scene_break_after,
+            scene_heading,
         ) in rows
     ]
 
@@ -355,16 +371,28 @@ def apply_break_pauses(
     node_kind: str,
     before_marker: bool,
     audio: Mapping[str, Any],
+    scene_break_after: bool = False,
+    scene_heading: bool = False,
 ) -> int:
-    """Raise a resolved pause to the chapter pauses that apply; the longest wins."""
+    """Raise a resolved pause to the chapter and scene pauses that apply; the longest wins.
+
+    A block's scene marks count as its markup does: ``scene_break_after`` as a
+    scene boundary, ``scene_heading`` as a heading block.
+    """
     if node_kind == "subtitle_cue":
         return pause
     if boundary in _BREAK_SETTINGS and not _own_chapter_boundary(boundary, node_kind):
         pause = max(pause, _setting_ms(audio, _BREAK_SETTINGS[boundary]))
+    if scene_break_after:
+        pause = max(pause, _setting_ms(audio, _BREAK_SETTINGS["scene"]))
+    if scene_heading:
+        pause = max(pause, _setting_ms(audio, "scene_heading_silence_ms"))
     if before_marker:
         pause = max(pause, _setting_ms(audio, _BREAK_SETTINGS["chapter"]))
     if node_kind == "chapter_marker":
         pause = max(pause, _setting_ms(audio, "chapter_title_silence_ms"))
+    if node_kind == "heading":
+        pause = max(pause, _setting_ms(audio, "scene_heading_silence_ms"))
     return pause
 
 
@@ -379,7 +407,7 @@ def block_pause(
 
     The base pause comes from the boundary, else the block's ``pause_kind`` setting,
     else its stored pause. A manual pause replaces it and stops there; otherwise the
-    chapter rules raise it.
+    chapter and scene rules raise it, the block's scene marks included.
     """
     if block.override is not None:
         return max(0, int(block.override))
@@ -394,6 +422,8 @@ def block_pause(
         node_kind=block.node_kind,
         before_marker=before_marker,
         audio=audio,
+        scene_break_after=block.scene_break_after,
+        scene_heading=block.scene_heading,
     )
 
 

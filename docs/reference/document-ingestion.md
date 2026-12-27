@@ -445,6 +445,87 @@ settings apply to narration too:
 | `paragraph_silence_ms` | `700` ms | Default assembly pause after a paragraph. |
 | `chapter_silence_ms` | `3000` ms | Assembly pause before a chapter heading; the longer of this and the regular pause applies. |
 | `chapter_title_silence_ms` | `1750` ms | Assembly pause after a spoken chapter title; the longer of this and the regular pause applies. |
+| `scene_silence_ms` | `2000` ms | Assembly pause before a scene's first line (after a block marked as ending a scene); the longer of this and the regular pause applies. |
+| `scene_heading_silence_ms` | `1000` ms | Assembly pause after a scene heading line (a block marked as a heading); the longer of this and the regular pause applies. |
+
+A block ends a scene when its speech markup says `boundary_after="scene"` (speech structure
+analysis, annotated text or an assistant's speaker-plan markup) or when it carries the scene
+break mark, and it is a heading when its node kind is `heading` or it carries the scene heading
+mark.
+
+**Segment narration** of an audiobook sets both marks as it cuts a new book (the subtitle,
+voiceover and legacy preprocessing paths, and supplied speech markup, set none):
+
+- a scene gap, three or more newlines in plain text, gives the block before it the scene break;
+- an EPUB horizontal rule (`<hr>`) is extracted as a `***` line. A rule that marks a printed
+  page (class `pagebreak`, `pb` or `pagenum`, `epub:type="pagebreak"` or
+  `role="doc-pagebreak"`, on the rule or an element around it) is not, and neither is a rule
+  inside an aside, a table cell or a footnote or endnote section;
+- a separator line (see below) is not voiced: it makes no block, and the block before it gets
+  the scene break;
+- a heading-style line (see below) stays a block of its own with the scene heading mark, and
+  the block before it gets the scene break. It is judged on the paragraph before preparation
+  adds its full stop, after text normalization, so "Three days later" counts although its
+  block reads "Three days later."; a paragraph that gives more than one sentence is not a
+  heading, and neither is a heading cut in parts by a length budget. A spaced dash makes a
+  line a heading only when no word right after a spaced dash starts in lower case ("He
+  waited — and then he left." is prose); a script without letter case keeps the old rule. A
+  line that ends without punctuation is still a heading by that route, dash or not. A run of
+  heading-style lines gives only its first line the heading mark and the break before it.
+  A dialogue merge does not cross a scene gap.
+
+The same placement as Mark scene breaks applies: no break on a chapter title or before the
+first block, one break per block, and a heading right after a separator or gap continues that
+opening. Outside an audiobook preparation no ornament line is voiced either: an EPUB `<hr>`
+makes no `***.` block, and an authored `* * *` paragraph is dropped, where it used to be read
+aloud. The parallel preparation of a long text marks exactly what the one-pass preparation
+marks; a chunk never ends inside a run of blank lines. A book prepared without these marks has
+none until Mark scene breaks is run, and preparing it again writes the blocks whose marks
+change anew, as a block with its own pause is.
+
+On a prepared or voiced book, **Mark scene breaks**
+(the MCP tools `pandrator_preview_scene_breaks` and `pandrator_mark_scene_breaks`, or
+`POST /api/v1/sessions/{sessionId}/scene-breaks/preview` and `.../scene-breaks/apply`) finds:
+
+- separator rows, lines of ornaments such as `* * *`, `#`, `~` or `⁂`: the block before the
+  row gets the scene break, and the row itself is kept and voiced as it is;
+- heading-style rows, short paragraphs that are not dialogue and hold a spaced dash between
+  two words ("Saturday Afternoon — Anna.") with no lower-case word right after a dash: the
+  row gets the scene heading mark and the block before it the scene break. A heading with no
+  dash counts only on a row that ends without punctuation, and a prepared row ends in the full
+  stop preparation added, so in place the rule finds the dashed headings: one with no dash
+  ("Three days later.") is marked when the book is prepared or by hand. The preview lists a
+  row that carries the heading mark and that the rule does not mark under
+  `unmatched_headings`, for information only: such a heading, or the later row of a run that
+  an earlier version marked as a heading of its own (it still takes a heading pause; clear
+  its mark on the segment if it should not). A line that opens with a
+  dash (`—`, `–` or `-`, a dialogue dash or a list item) or holds a CJK corner bracket
+  (`「」`, `『』`) is dialogue, not a heading. A heading-style row right after another one
+  continues it: it is listed as skipped (`after_scene_heading`) and gets no mark, and so does
+  one right after a row that already carries the heading mark the rule does not find.
+
+A mark that was set and then cleared is stored as `false`; the preview flags such an item
+`cleared`, and an apply writes it again unless its opening's id is in `skip_openings` (the web
+dialog starts such an opening unticked). The result lists the marks it left alone as
+`skipped`. An id in `skip_openings` that is not an opening of the preview is refused (422).
+A block with a manual pause is flagged `manual_pause_overrides`: the pause wins, so the mark
+has no effect until the manual pause is cleared.
+
+The web app offers the same action as **Plans → Mark scene breaks…** in the generation
+workspace, which lists the preview and applies it. The menu item is available on the active plan
+when no run is selected or running and no edit is pending; otherwise it is disabled.
+
+No break goes on a chapter title or before the first block; the preview lists such openings
+as skipped. The preview writes nothing and returns a `detection_hash`; applying it writes the
+marks in place, so every block keeps its id, takes, take reuse and adopted speaker plan, and no
+plan revision is made. Marking clears the revision's speech plan review, which is given again
+by reviewing it. A stale hash is refused with `scene_breaks_changed`: preview again.
+Existing runs take the marks at their next assembly, so no take changes. A wrong mark is
+cleared per block with the segment update's `scene_break_after: false` or
+`scene_heading: false` (true sets one by hand), sent alone or with the manual pause; with a
+text, voice or other change it is refused. In the web app, a segment's options menu shows the
+two marks as the checkboxes **Scene break after** and **Scene heading**, and a marked row
+carries a small badge. A manual pause still overrides both marks.
 
 Narration segments and TTS blocks are related but not interchangeable. Editing
 or resegmenting the generation plan stales only the takes of blocks whose text
