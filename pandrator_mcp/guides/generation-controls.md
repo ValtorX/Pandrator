@@ -151,6 +151,45 @@ resolved voice changes inside a segment. Use 50 ms for a tighter join or zero
 to disable it; natural silence already in the audio remains. The separate
 `audio.voice_change_silence_ms` is a minimum between segments, disabled by
 default. Structural pauses and explicit segment overrides take priority.
+`audio.chapter_silence_ms` (default 3000) is the pause before a chapter
+heading, applied after the block before a chapter marker and after a block
+marked `boundary_after="chapter"`; `audio.chapter_title_silence_ms` (default
+1750) is the pause after the spoken chapter title, after a chapter marker
+block. `audio.scene_silence_ms` (default 2000) is the pause before a scene's
+first line, after a block marked `boundary_after="scene"`;
+`audio.scene_heading_silence_ms` (default 1000) is the pause after a heading
+line, after a block marked as a heading. A heading that opens a scene gets the
+scene pause before it and the heading pause after it. A scene break comes from
+speech markup (a speaker plan's `boundary_after="scene"`) or a block's
+`scene_break_after` mark, and a heading is a block whose node kind is `heading`
+or that carries the `scene_heading` mark. Segment narration of an audiobook sets
+both marks on a new book: a scene gap (three or more newlines), a separator line
+(which is not voiced and makes no block) or an EPUB `<hr>` marks the block before
+it, and a heading-style line stays its own block with the heading mark. A book
+prepared without these marks has none until they are marked. On a prepared or
+voiced book, `pandrator_preview_scene_breaks` lists the separator rows and
+heading-style rows it finds (writing nothing; in place only headings with a spaced
+dash, and an item with `cleared: true` is written again unless its opening is in
+`skip_openings`, which the preview's mark next action fills with them) and `pandrator_mark_scene_breaks`
+writes their marks in place with the preview's `detection_hash` (and, for scene changes the
+source does not mark, `pandrator_propose_scene_breaks` asks the configured LLM for proposals
+that `pandrator_mark_scene_breaks` marks only when they are named in `accepted_proposals`); set or clear one
+mark with `scene_break_after` or `scene_heading` (true or false) on the segment
+update tools. At a chapter or scene break the longest applicable pause wins,
+including the voice-change minimum, and a manually set segment pause overrides
+it. A chapter marker block whose own markup ends with `boundary_after="chapter"`
+gets the chapter title pause after it, not the chapter pause, which already
+falls before the title; when another chapter marker follows it (a part title,
+then a chapter title), it gets the chapter pause that falls before that next
+title. The same markup on any other block gets the chapter pause. A manual pause
+is set with `silence_after_ms` (0 to 60000 ms; larger values are refused). To
+clear it so these rules apply again, send `clear_silence_after=true` on
+`pandrator_update_generation_segment`, or `clear_silence_after: true` inside a
+`changes` object of `pandrator_update_generation_segments`; an explicit
+`silence_after_ms: null` also clears it, and the flag with a pause value is
+refused. A run keeps only which boundary each block ends on; assembling it, and
+the playlist with it chosen, take every pause length from the current audio
+settings, so a pause change needs a new assembly, not new takes.
 Fixed subtitle timing receives no added pause. Saved takes and resumed runs
 retain their original pacing; changing an internal gap requires a new take in
 a new generation run.

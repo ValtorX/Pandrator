@@ -39,6 +39,7 @@ FailureCode = Literal[
     "invalid_role",
     "invalid_account_state",
     "model_acquisition_required",
+    "llm_provider_required",
     "authentication_required",
     "scope_denied",
     "target_identity_mismatch",

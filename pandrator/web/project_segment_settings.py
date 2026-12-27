@@ -46,6 +46,7 @@ from .project_speech_references import (
     speech_reference_selector_hash,
 )
 from .projects.identity import session_project
+from .scene_break_rows import refuse_marks_with_content
 from .schemas import GenerationSegmentUpdate
 from .settings_policy import RevisionConflict
 from .speech_input_contracts import (
@@ -242,7 +243,8 @@ def _validate_updates(
         if not changes and not allow_empty:
             raise ValueError("Every generation segment update requires at least one change.")
         if any(
-            value is None and name not in {"optimized_text", "voice_id", "voice", "language"}
+            value is None
+            and name not in {"optimized_text", "voice_id", "voice", "language", "silence_after_ms"}
             for name, value in changes.items()
         ):
             raise ValueError("This generation segment field cannot be null.")
@@ -257,6 +259,8 @@ def _validate_updates(
                     "Managed voice IDs must be nonblank and have no surrounding whitespace."
                 )
         result.append({"id": identifier, "revision": revision, "changes": changes})
+    # Before any voice is resolved or speech input prepared.
+    refuse_marks_with_content(item["changes"] for item in result)
     return result
 
 

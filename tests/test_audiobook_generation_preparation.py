@@ -408,8 +408,7 @@ def test_the_count_before_a_rerun_covers_the_audio_the_run_loses(case):
     assert [block.text for block in active_blocks()] == lines
     assert count() == counted(0, 0, 0)
 
-    # A reviewed spoken form stays with its block; a manual pause is dropped,
-    # and its block is written again with the words it had.
+    # A reviewed spoken form and a manual pause stay with their blocks.
     generation = GenerationService(case.database, case.jobs, case.settings)
     spoken, paused, *_ = active_blocks()
     generation.update_segment(
@@ -418,7 +417,13 @@ def test_the_count_before_a_rerun_covers_the_audio_the_run_loses(case):
     generation.update_segment(paused.id, paused.revision, {"silence_after_ms": 2000})
     # The last block has no audio to lose.
     _stamp_blocks(case, active_blocks()[:3])
-    assert count() == counted(3, 1, 1)
+    assert count() == counted(3, 0, 0)
+    # Another paragraph pause writes the blocks again with the words they had.
+    current = case.settings.get(case.record.id, "audio")
+    case.settings.patch(
+        case.record.id, "audio", current["revision"], {"paragraph_silence_ms": 800}
+    )
+    assert count() == counted(3, 2, 2)
     # Voice-converted audio is lost as well, and is not taken over afterwards,
     # also when it replaced a plain take that is still there.
     with case.database.session() as unit:
@@ -426,11 +431,11 @@ def test_the_count_before_a_rerun_covers_the_audio_the_run_loses(case):
         unit.commit()
     assert count() == counted(0, 0, 0)
     _stamp_blocks(case, active_blocks()[:3])
-    for kind, same_words in (("rvc", 0), ("tts_rvc", 0), ("tts", 1)):
+    for kind, same_words in (("rvc", 0), ("tts_rvc", 0), ("tts", 2)):
         with case.database.session() as unit:
             unit.execute(update(m.AudioTake).where(m.AudioTake.is_active).values(kind=kind))
             unit.commit()
-        assert count() == counted(3, 1, same_words)
+        assert count() == counted(3, 2, same_words)
 
     lines[2] = "The third passage now follows a stranger across the bridge."
     lines[3] = "The fourth passage closes with the village awake all night."
@@ -904,3 +909,53 @@ def test_plan_bound_sound_placements_are_preserved(case):
     before = state(case)
     assert prepare(case)["status"] == "preserved"
     assert state(case) == before
+
+
+def test_untouched_prepared_plan_with_scene_marks_still_refreshes_on_model_switch(case):
+    # A newly prepared source containing a scene gap, separator and heading-style line carries
+    # scene_break_after / scene_heading in speech_plan_json at revision 1; those preparation
+    # marks must not block automatic narration refresh, while a user mark edit still preserves.
+    case.source_path.write_text(
+        (
+            "A careful narrator describes the village and the river beyond the old stone bridge. "
+            * 20
+            + "\n\n***\n\nSaturday Afternoon — Anna\n\n"
+            + "Another long paragraph follows the river road across the valley to the hills. " * 20
+            + "\n\n\n\n"
+            + "A final long paragraph closes the chapter in the quiet evening light. " * 20
+        ),
+        encoding="utf-8",
+    )
+    initial = case.services.workflows.resolve_stage(case.record.id, "prepare_text")
+    result = case.handlers.prepare_text(initial.payload, lambda *_: None, threading.Event())
+    case.revision_id = result["generation_plan_revision_id"]
+    with case.database.session() as unit:
+        rows = list(
+            unit.scalars(
+                select(m.GenerationSegment).where(
+                    m.GenerationSegment.plan_revision_id == case.revision_id
+                )
+            )
+        )
+        assert any((row.speech_plan_json or {}).get("scene_break_after") is True for row in rows)
+        assert any((row.speech_plan_json or {}).get("scene_heading") is True for row in rows)
+        assert all(row.revision == 1 for row in rows)
+
+    switch(case, BREEZE)
+    queued = prepare(case)
+    assert queued["status"] == "queued"
+
+    # Once a user edits a scene mark (incrementing row.revision > 1), the plan is preserved.
+    with case.database.immediate_session() as unit:
+        job = unit.get(m.Job, queued["job_id"])
+        job.status = "canceled"
+        target = unit.scalar(
+            select(m.GenerationSegment)
+            .where(m.GenerationSegment.plan_revision_id == case.revision_id)
+            .order_by(m.GenerationSegment.ordinal)
+            .limit(1)
+        )
+        assert target is not None
+        target.speech_plan_json = {**(target.speech_plan_json or {}), "scene_break_after": False}
+        target.revision += 1
+    assert prepare(case)["status"] == "preserved"

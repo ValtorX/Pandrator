@@ -114,6 +114,54 @@ earlier revision still lists the block, so the edit wrote a successor in the
 same revision. The speaker plan is judged on its own: its entry follows the
 edited block, and the plan stays current when every edited block still fits.
 
+A block's manual pause is set with `silence_after_ms` (0 to 60000 ms) and cleared
+with `clear_silence_after=true`, in a batch too (an explicit `silence_after_ms:
+null` in a batch also clears), so the pause rules apply again. A pause-only change
+keeps the block ID, the revision and its audio: re-assemble the run to hear it. A
+reviewed plan still reads as unreviewed until it is reviewed again.
+
+Scene breaks are marked the same way, in place. `pandrator_preview_scene_breaks`
+lists the separator rows (`* * *` and other ornament lines) and heading-style rows
+("Saturday Afternoon — Anna.") of the active speech plan, the block before each
+opening that gets the break, and the openings skipped after a chapter title; it
+writes nothing. Check the list, then call `pandrator_mark_scene_breaks` with its
+`detection_hash` and a new idempotency key: every block keeps its ID, takes, take
+reuse and speaker plan, and re-assembly gives `scene_silence_ms` after each break
+block and `scene_heading_silence_ms` after each heading. Marking clears the
+revision's speech plan review, which is given again by reviewing it. A stale hash is refused
+with `scene_breaks_changed`; preview again. In place the rule finds only headings with a
+spaced dash (and no lower-case word after it); a heading marked without one is listed under
+`unmatched_headings` and left as it is, as is a row an earlier version marked as a second
+heading of a run (clear its mark on the segment if it should not take a heading pause). An item
+with `cleared: true` was cleared on purpose: the preview's mark next action puts its opening's
+`segment_id` in `skip_openings`; take it out to mark it again (an id that is not an opening of
+the preview is refused). A mark cleared after the preview stales its `detection_hash`. An item with `manual_pause_overrides: true` has a manual
+pause that wins over the mark; clear it (`clear_silence_after`) for the mark to count. Clear a wrong mark with
+`scene_break_after=false` or `scene_heading=false` on the segment update tools
+(true sets one by hand), alone or with the pause; with any other change it is
+refused.
+
+Where the source marks no scene change at all, `pandrator_propose_scene_breaks`
+(optionally `first_chapter` and `last_chapter`) queues a job that asks the app's
+configured LLM provider and default model which rows open a new scene. The rows'
+text (up to 1,200 characters a row) is sent to that third-party provider, which
+may cost; the job writes no mark and no pause. Chapter k starts at the k-th
+chapter title row, rows before the first belong to chapter 1, and a book without
+chapter titles is one chapter. A new request replaces the listed proposals (only
+the latest request is listed), so mark the ones you want before asking for
+another range. Follow its work reference with
+`pandrator_get_work`, then `pandrator_preview_scene_breaks`: `proposals` lists each
+proposed opening with the block before it, the model's reason and a `skipped`
+reason where it cannot be accepted, and `proposal_set` gives the job, its status
+and what to do next (ask again after an edit, a failure or a cancel). Call
+`pandrator_mark_scene_breaks` with `proposal_job_id` (the preview's
+`proposal_set.job_id`) and the `segment_id` of each acceptable proposal to accept
+in `accepted_proposals`; only those are marked, as `scene_break_after` on the
+block before the opening, and a proposal that is not named changes nothing. An id
+that is not a current, acceptable proposal of that finished request refuses the
+call with `scene_break_proposals_changed` and writes nothing. Without a provider
+and default model the request is refused with `llm_provider_required`.
+
 For dependent split/merge edits, use `pandrator_revise_speech_block_plan_batch`
 with references to preceding results. If an application response times out,
 inspect speech-plan status, then replay the exact original request with the

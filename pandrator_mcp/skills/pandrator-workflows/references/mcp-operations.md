@@ -197,12 +197,25 @@ instead of substituting current settings. Returned origins make this explicit.
 2. Execute the reviewed generation plan and wait for terminal work.
 3. Inspect `pandrator_list_generation_runs` and
    `pandrator_list_generation_segments`. Use
-   `pandrator_update_generation_segment` for actual text, voice, or language changes,
+   `pandrator_update_generation_segment` for actual text, voice, language, manual pause or
+   scene mark (`scene_break_after`, `scene_heading`) changes,
    `pandrator_regenerate_segments` for new takes, and `pandrator_select_take`
    for selection. Timing/block changes may require
    `pandrator_revise_speech_block_plan`; inspect its contract first. Review a
    speech plan with `view="review"` (times, pauses, the reason each block starts
    there) and `doubtful_only=true` for the doubtful blocks only.
+   To give a
+   voiced book scene pauses, `pandrator_preview_scene_breaks` lists its separator
+   and heading-style rows; `pandrator_mark_scene_breaks` with the preview's
+   `detection_hash` marks them in place, keeping every take, then re-assemble (an item the
+   preview flags `cleared` is written again unless its opening's id is in `skip_openings`, and
+   one flagged `manual_pause_overrides` has no effect until its manual pause is cleared). Where the source
+   marks no scene change, `pandrator_propose_scene_breaks` queues an LLM pass (the rows' text,
+   up to 1,200 characters a row, goes to the app's configured third-party provider, which may
+   cost; chapters are counted by chapter title rows, and a new request replaces the listed
+   proposals; follow it with `pandrator_get_work`), the preview then
+   lists its `proposals`, and `pandrator_mark_scene_breaks` marks only those named in
+   `accepted_proposals` with `proposal_job_id`.
 4. Assemble the selected completed run with
    `pandrator_assemble_generation_run` and wait for it to finish.
 5. Create one `pandrator_plan_export_variant` per requested output, inspect

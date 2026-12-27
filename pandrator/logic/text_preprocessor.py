@@ -23,6 +23,13 @@ from .dubbing.text_units import (
 )
 from .narration_packing import preserve_sentence_boundaries
 from .preparation_control import report_share
+from .scene_breaks import (
+    OpeningKind,
+    SceneRow,
+    detect_scene_breaks,
+    is_scene_heading_line,
+    is_separator_line,
+)
 
 CHUNK_SIZE = 20000
 CHAPTER_MARKER = "[[Chapter]]"
@@ -557,6 +564,10 @@ def preprocess_text(text: str, settings: dict, progress_callback=None) -> list[d
     
     if progress_callback:
         progress_callback(0.95, "Finalizing narration boundaries")
+    if settings.get("audiobook_preparation") is True:
+        # Placed once every row is known: a separator or heading at the start
+        # of a chunk puts its break on the last row of the chunk before it.
+        processed_sentences = _mark_scene_breaks(processed_sentences)
     processed_sentences = merge_consecutive_chapters(
         processed_sentences,
         max_sentence_length=settings.get('max_sentence_length', 160),
@@ -668,6 +679,11 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
             continue
 
         for paragraph_text in re.split(r"\n{2,}", block["text"]):
+            # Only audiobook preparation marks a scene break at an ornament line;
+            # nothing else voices one, so this path leaves it out (an EPUB ``<hr>``
+            # makes such a line too).
+            if is_separator_line(paragraph_text.strip()):
+                continue
             body_text = _ensure_line_terminal_punctuation(paragraph_text.strip(), language)
             if not body_text:
                 continue
@@ -725,6 +741,60 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
     return split_sentences
 
 
+# Private row keys of what the source showed, read by ``_mark_scene_breaks``
+# once the rows are joined and never left on a prepared row: a scene gap (three
+# or more newlines) after the row, and a row that is a separator line or a
+# heading-style line ("separator" or "heading").
+_SCENE_GAP_AFTER_KEY = "_scene_gap_after"
+_SCENE_LINE_KEY = "_scene_line"
+
+
+def _mark_scene_breaks(rows: list[dict]) -> list[dict]:
+    """Mark the scene breaks and headings the source showed, and drop separator rows.
+
+    A row tagged with a gap is followed by a separator with no row of its own; a
+    separator or heading row is the opening the source showed.
+    ``scene_breaks.detect_scene_breaks`` places the marks, which go into each row's
+    ``speech_plan`` as JSON ``true`` keys. Separator rows are left out, and the
+    private tags are taken off every row.
+    """
+    scene_rows: list[SceneRow] = []
+    openings: dict[str, OpeningKind] = {}
+    for index, row in enumerate(rows):
+        row_id = str(index)
+        scene_rows.append(
+            SceneRow(
+                row_id,
+                len(scene_rows),
+                "chapter_marker" if row.get("chapter") == "yes" else "paragraph",
+                str(row.get("original_sentence") or ""),
+            )
+        )
+        line = row.get(_SCENE_LINE_KEY)
+        if line == "heading" or line == "separator":
+            openings[row_id] = line
+        if row.get(_SCENE_GAP_AFTER_KEY):
+            gap_id = f"gap-{index}"
+            scene_rows.append(SceneRow(gap_id, len(scene_rows), "paragraph", ""))
+            openings[gap_id] = "separator"
+
+    marks: dict[str, dict[str, bool]] = {}
+    for row_id, key in detect_scene_breaks(scene_rows, openings=openings).marks():
+        marks.setdefault(row_id, {})[key] = True
+
+    marked = []
+    for index, row in enumerate(rows):
+        line = row.pop(_SCENE_LINE_KEY, None)
+        row.pop(_SCENE_GAP_AFTER_KEY, None)
+        if line == "separator":
+            continue
+        row_marks = marks.get(str(index))
+        if row_marks:
+            row["speech_plan"] = {**dict(row.get("speech_plan") or {}), **row_marks}
+        marked.append(row)
+    return marked
+
+
 def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     """
     Processes a single chunk of text. This is the core logic.
@@ -740,7 +810,6 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     remove_quotation_marks = settings.get('remove_quotation_marks', False)
     normalize_all_caps = settings.get('normalize_all_caps', False)
     tts_service = settings.get('tts_service', 'XTTS')
-
 
 
     chunk = re.sub(r'\r\n?', '\n', chunk)
@@ -815,7 +884,31 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
             )
             characters_done += len(paragraph_text)
             if paragraph_text.strip() == scene_gap_marker:
+                # The chunker never starts a chunk inside a gap, so the row
+                # before it is in this chunk.
+                if processed_sentences:
+                    processed_sentences[-1][_SCENE_GAP_AFTER_KEY] = True
                 continue
+
+            # A separator or heading-style line is judged before preparation adds
+            # its full stop, after text normalization, and before an optional
+            # transform changes its quotes or dashes.
+            source_paragraph = paragraph_text.strip()
+            if is_separator_line(source_paragraph):
+                # Not voiced: the row only carries the opening to
+                # ``_mark_scene_breaks``, which drops it.
+                processed_sentences.append(
+                    {
+                        "original_sentence": source_paragraph,
+                        "paragraph": "yes",
+                        "chapter": "no",
+                        "split_part": None,
+                        "sentence_continues_after": False,
+                        _SCENE_LINE_KEY: "separator",
+                    }
+                )
+                continue
+            scene_heading = is_scene_heading_line(source_paragraph)
 
             if remove_diacritics:
                 if chunk_contains_cjk:
@@ -863,6 +956,9 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
                     sentence_dict["speech_boundary_after"] = dialogue_annotation[
                         "speech_boundary_after"
                     ]
+                # A paragraph of more than one sentence is not a heading.
+                if scene_heading and len(sentences) == 1:
+                    sentence_dict[_SCENE_LINE_KEY] = "heading"
                 processed_sentences.append(sentence_dict)
 
     # Split only oversized source sentences, and do so before greedy packing.
@@ -870,7 +966,10 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     # of the next complete sentence merely to fill a block.
     split_sentences = []
     for sentence_dict in processed_sentences:
-        if sentence_dict.get("chapter") == "yes":
+        if (
+            sentence_dict.get("chapter") == "yes"
+            or sentence_dict.get(_SCENE_LINE_KEY) == "separator"
+        ):
             split_sentences.append(sentence_dict)
         else:
             split_sentences.extend(
@@ -887,8 +986,12 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
         split_sentences = [
             part
             for segment in split_sentences
-            for part in _limit_segment_words(
-                segment, max_words, language, audiobook_preparation=True
+            for part in (
+                [segment]
+                if segment.get(_SCENE_LINE_KEY) == "separator"
+                else _limit_segment_words(
+                    segment, max_words, language, audiobook_preparation=True
+                )
             )
         ]
     byte_budget = settings.get("max_segment_tokenizer_bytes")
@@ -896,8 +999,12 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
         split_sentences = [
             part
             for segment in split_sentences
-            for part in _limit_segment_tokenizer_bytes(
-                segment, byte_budget, language, audiobook_preparation=True
+            for part in (
+                [segment]
+                if segment.get(_SCENE_LINE_KEY) == "separator"
+                else _limit_segment_tokenizer_bytes(
+                    segment, byte_budget, language, audiobook_preparation=True
+                )
             )
         ]
 
@@ -992,6 +1099,10 @@ def _limit_segment_tokenizer_bytes(
             ]
     return [segment]
 
+# Lines holding only spaces or tabs, each with its newline.
+_BLANK_LINES = re.compile(r"(?:[ \t\r]*\n)*")
+
+
 def _split_text_into_chunks(text: str) -> list[str]:
     chunks = []
     total_length = len(text)
@@ -1018,7 +1129,13 @@ def _split_text_into_chunks(text: str) -> list[str]:
             chunks.append(text[start:])
             break
 
+        # A run of blank lines stays whole at the end of this chunk, so a scene
+        # gap (three or more newlines) is read where it is and the next chunk
+        # starts with text.
         end = next_para_break + 2
+        blank_lines = _BLANK_LINES.match(text, end)
+        if blank_lines is not None:
+            end = blank_lines.end()
         chunks.append(text[start:end])
         start = end
         
@@ -1336,10 +1453,16 @@ def split_long_sentences_2(
             part["sentence_continues_after"] = True
             part.pop("speech_boundary_after", None)
             part.pop("dialogue_flow", None)
+            # A scene gap follows the sentence's last part only.
+            part.pop(_SCENE_GAP_AFTER_KEY, None)
         split_sentences[-1]["paragraph"] = sentence_dict["paragraph"]
         split_sentences[-1]["sentence_continues_after"] = bool(
             sentence_dict.get("sentence_continues_after", False)
         )
+        # A heading cut in parts is no heading: its pause would fall inside it.
+        if sentence_dict.get(_SCENE_LINE_KEY) == "heading":
+            for part in split_sentences:
+                part.pop(_SCENE_LINE_KEY, None)
 
     return split_sentences
 
@@ -1553,6 +1676,8 @@ def _append_audiobook_sentences(
             and previous_group_type == "paragraph"
             and result
             and result[-1].get("paragraph") == "yes"
+            # A dialogue merge never crosses a scene gap.
+            and not result[-1].get(_SCENE_GAP_AFTER_KEY)
             and len(packed) == 1
             and (
                 not preserve_sentence_boundaries

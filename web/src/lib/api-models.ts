@@ -1640,6 +1640,8 @@ export type GenerationSegment = {
   language?: string | null;
   silence_after_ms?: number;
   assembly_silence_after_ms?: number;
+  scene_break_after?: boolean;
+  scene_heading?: boolean;
   marked: boolean;
   removed: boolean;
   status: string;

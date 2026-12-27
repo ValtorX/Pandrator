@@ -4744,6 +4744,8 @@
           },
           "silence_after_ms": {
             "default": 0,
+            "description": "A supplied pause after the block, in milliseconds (0-60000); it is kept as the block's manual pause.",
+            "maximum": 60000,
             "minimum": 0,
             "title": "Silence After Ms",
             "type": "integer"
@@ -4966,9 +4968,20 @@
             "default": null,
             "title": "Removed"
           },
+          "scene_break_after": {
+            "description": "True marks a scene break after this block, so it takes at least the scene pause (scene_silence_ms); false clears the mark; null is refused. Sent alone (or with silence_after_ms or marked) on the active plan revision, it is written in place like a pause edit; with any other change it is refused.",
+            "title": "Scene Break After",
+            "type": "boolean"
+          },
+          "scene_heading": {
+            "description": "True marks this block as a scene heading, so it takes at least the heading pause (scene_heading_silence_ms); false clears the mark; null is refused. Written in place like scene_break_after, and refused with any other change.",
+            "title": "Scene Heading",
+            "type": "boolean"
+          },
           "silence_after_ms": {
             "anyOf": [
               {
+                "maximum": 60000,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -4977,6 +4990,7 @@
               }
             ],
             "default": null,
+            "description": "The block's manual pause after it, in milliseconds (0-60000); it overrides the pause rules. Null clears it, so the rules apply again. Changed alone, or only with marked, scene_break_after or scene_heading, on the active plan revision, it keeps the block, the revision and their audio: the audio needs only re-assembly, and a reviewed revision reads as unreviewed until it is reviewed again.",
             "title": "Silence After Ms"
           },
           "text": {
@@ -11207,6 +11221,775 @@
           "index_artifact_id"
         ],
         "title": "RvcModelUploadRequest",
+        "type": "object"
+      },
+      "SceneBreakApplyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_proposals": {
+            "description": "The segment_id of each proposed opening to accept. Only the accepted ones are marked (scene_break_after on the block before the opening); the rest change nothing. An id that is not a current, acceptable proposal of that finished request refuses the whole apply (409 scene_break_proposals_changed).",
+            "items": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 5000,
+            "title": "Accepted Proposals",
+            "type": "array"
+          },
+          "detection_hash": {
+            "description": "The detection_hash of the preview being applied.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Detection Hash",
+            "type": "string"
+          },
+          "proposal_job_id": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The proposal_set.job_id of the preview whose proposals are accepted; needed with accepted_proposals.",
+            "title": "Proposal Job Id"
+          },
+          "skip_openings": {
+            "description": "The segment_id of each opening (a heading, separator or skipped opening of the preview) whose rule marks are left unchanged: its heading mark and the scene break before it are not written, and the result lists them as skipped. Use it for an opening whose mark was cleared on purpose. Empty (the default) writes every rule mark not set, a cleared one included. An id that is not an opening of the current preview is refused (422) with the ids to correct.",
+            "items": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20000,
+            "title": "Skip Openings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "detection_hash"
+        ],
+        "title": "SceneBreakApplyRequest",
+        "type": "object"
+      },
+      "SceneBreakApplyResult": {
+        "additionalProperties": false,
+        "properties": {
+          "already_set_count": {
+            "title": "Already Set Count",
+            "type": "integer"
+          },
+          "detection_hash": {
+            "title": "Detection Hash",
+            "type": "string"
+          },
+          "marks": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakMarkResult"
+            },
+            "title": "Marks",
+            "type": "array"
+          },
+          "plan_revision_id": {
+            "title": "Plan Revision Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "skipped_count": {
+            "description": "Rule marks left unchanged because their opening was in skip_openings.",
+            "title": "Skipped Count",
+            "type": "integer"
+          },
+          "written_count": {
+            "title": "Written Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "plan_revision_id",
+          "detection_hash",
+          "written_count",
+          "already_set_count",
+          "skipped_count",
+          "marks"
+        ],
+        "title": "SceneBreakApplyResult",
+        "type": "object"
+      },
+      "SceneBreakBlock": {
+        "additionalProperties": false,
+        "description": "A block that ends a scene, with the row that opens the next one.",
+        "properties": {
+          "already_marked": {
+            "title": "Already Marked",
+            "type": "boolean"
+          },
+          "cleared": {
+            "description": "The mark is stored false (cleared, or sent false, on purpose); an apply sets it again unless its opening is in skip_openings.",
+            "title": "Cleared",
+            "type": "boolean"
+          },
+          "manual_pause_overrides": {
+            "description": "The block has a manual pause, so the mark has no effect until it is cleared.",
+            "title": "Manual Pause Overrides",
+            "type": "boolean"
+          },
+          "opening_kind": {
+            "enum": [
+              "heading",
+              "separator"
+            ],
+            "title": "Opening Kind",
+            "type": "string"
+          },
+          "opening_ordinal": {
+            "description": "The opening row's zero-based position in the plan.",
+            "title": "Opening Ordinal",
+            "type": "integer"
+          },
+          "opening_segment_id": {
+            "title": "Opening Segment Id",
+            "type": "string"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "already_marked",
+          "cleared",
+          "manual_pause_overrides",
+          "opening_segment_id",
+          "opening_ordinal",
+          "opening_kind"
+        ],
+        "title": "SceneBreakBlock",
+        "type": "object"
+      },
+      "SceneBreakCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "already_marked": {
+            "description": "Marks the blocks already carry.",
+            "title": "Already Marked",
+            "type": "integer"
+          },
+          "breaks": {
+            "description": "Blocks that end a scene; each gets a scene break mark.",
+            "title": "Breaks",
+            "type": "integer"
+          },
+          "cleared": {
+            "description": "Marks the rule would set that are stored false: cleared, or sent false, on purpose. An apply writes them again unless their opening is in skip_openings.",
+            "title": "Cleared",
+            "type": "integer"
+          },
+          "headings": {
+            "description": "Heading-style rows found; each gets a scene heading mark.",
+            "title": "Headings",
+            "type": "integer"
+          },
+          "manual_pause_overrides": {
+            "description": "Distinct heading or break blocks that carry a manual pause, which wins over a scene mark: the mark has no effect until the manual pause is cleared.",
+            "title": "Manual Pause Overrides",
+            "type": "integer"
+          },
+          "marks": {
+            "description": "Marks the rule sets: headings plus breaks.",
+            "title": "Marks",
+            "type": "integer"
+          },
+          "proposals": {
+            "description": "Proposed openings listed from the latest proposal request; not marks.",
+            "title": "Proposals",
+            "type": "integer"
+          },
+          "proposals_acceptable": {
+            "description": "Listed proposals that can be accepted; the others carry a skipped reason.",
+            "title": "Proposals Acceptable",
+            "type": "integer"
+          },
+          "separators": {
+            "description": "Separator rows found. They carry no mark themselves, so they are not marks.",
+            "title": "Separators",
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "Openings whose break is not marked (see the reason of each); not marks.",
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "to_mark": {
+            "description": "Marks an apply would write: marks minus already_marked.",
+            "title": "To Mark",
+            "type": "integer"
+          },
+          "unmatched_headings": {
+            "description": "Rows carrying a heading mark the rule does not mark (unmatched_headings).",
+            "title": "Unmatched Headings",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "headings",
+          "breaks",
+          "separators",
+          "skipped",
+          "marks",
+          "already_marked",
+          "to_mark",
+          "proposals",
+          "proposals_acceptable",
+          "cleared",
+          "manual_pause_overrides",
+          "unmatched_headings"
+        ],
+        "title": "SceneBreakCounts",
+        "type": "object"
+      },
+      "SceneBreakHeading": {
+        "additionalProperties": false,
+        "description": "A heading-style row, which gets the scene heading mark.",
+        "properties": {
+          "already_marked": {
+            "title": "Already Marked",
+            "type": "boolean"
+          },
+          "cleared": {
+            "description": "The mark is stored false (cleared, or sent false, on purpose); an apply sets it again unless its opening is in skip_openings.",
+            "title": "Cleared",
+            "type": "boolean"
+          },
+          "manual_pause_overrides": {
+            "description": "The block has a manual pause, so the mark has no effect until it is cleared.",
+            "title": "Manual Pause Overrides",
+            "type": "boolean"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "already_marked",
+          "cleared",
+          "manual_pause_overrides"
+        ],
+        "title": "SceneBreakHeading",
+        "type": "object"
+      },
+      "SceneBreakMarkResult": {
+        "additionalProperties": false,
+        "properties": {
+          "mark": {
+            "enum": [
+              "scene_break_after",
+              "scene_heading"
+            ],
+            "title": "Mark",
+            "type": "string"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "source": {
+            "description": "rule (found by the rule) or proposal (accepted).",
+            "enum": [
+              "rule",
+              "proposal"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "written",
+              "already_set",
+              "skipped"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "mark",
+          "status",
+          "source"
+        ],
+        "title": "SceneBreakMarkResult",
+        "type": "object"
+      },
+      "SceneBreakPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "breaks": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakBlock"
+            },
+            "title": "Breaks",
+            "type": "array"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/SceneBreakCounts"
+          },
+          "detection_hash": {
+            "description": "Send this with the apply request.",
+            "title": "Detection Hash",
+            "type": "string"
+          },
+          "headings": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakHeading"
+            },
+            "title": "Headings",
+            "type": "array"
+          },
+          "plan_revision_id": {
+            "title": "Plan Revision Id",
+            "type": "string"
+          },
+          "proposal_set": {
+            "$ref": "#/components/schemas/SceneBreakProposalSet"
+          },
+          "proposals": {
+            "description": "The latest proposal request's proposals; empty unless it succeeded on this revision.",
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakProposal"
+            },
+            "title": "Proposals",
+            "type": "array"
+          },
+          "separators": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakRow"
+            },
+            "title": "Separators",
+            "type": "array"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakSkipped"
+            },
+            "title": "Skipped",
+            "type": "array"
+          },
+          "unmatched_headings": {
+            "description": "Rows that carry a heading mark the rule does not mark: in place the rule finds the headings with a spaced dash, so a heading marked at preparation without one, or by hand, is listed here, and so is the later row of a run of headings an earlier version marked as a heading of its own. They are listed for information; nothing is changed, and each still takes the heading pause until its mark is cleared on the segment.",
+            "items": {
+              "$ref": "#/components/schemas/SceneBreakRow"
+            },
+            "title": "Unmatched Headings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_id",
+          "plan_revision_id",
+          "detection_hash",
+          "counts",
+          "headings",
+          "breaks",
+          "separators",
+          "skipped",
+          "unmatched_headings",
+          "proposals",
+          "proposal_set"
+        ],
+        "title": "SceneBreakPreview",
+        "type": "object"
+      },
+      "SceneBreakProposal": {
+        "additionalProperties": false,
+        "description": "A row the model proposes as a scene opening; segment_id and text are the opening's.",
+        "properties": {
+          "acceptable": {
+            "description": "Whether the proposal can be accepted.",
+            "title": "Acceptable",
+            "type": "boolean"
+          },
+          "break_block": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SceneBreakProposalBlock"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The nearest earlier row that is not a separator row; null when there is none."
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "reason": {
+            "description": "The model's reason, in its own words.",
+            "title": "Reason",
+            "type": "string"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "skipped": {
+            "anyOf": [
+              {
+                "enum": [
+                  "break_already_marked",
+                  "after_chapter_title",
+                  "first_block"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the proposal cannot be accepted; null when it can.",
+            "title": "Skipped"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "reason",
+          "break_block",
+          "skipped",
+          "acceptable"
+        ],
+        "title": "SceneBreakProposal",
+        "type": "object"
+      },
+      "SceneBreakProposalBlock": {
+        "additionalProperties": false,
+        "description": "The block before a proposed opening, which would get the scene break.",
+        "properties": {
+          "already_marked": {
+            "title": "Already Marked",
+            "type": "boolean"
+          },
+          "cleared": {
+            "description": "The block's scene break mark is stored false (cleared, or sent false, on purpose); accepting the proposal sets it again.",
+            "title": "Cleared",
+            "type": "boolean"
+          },
+          "manual_pause_overrides": {
+            "description": "The block has a manual pause, so the mark has no effect until it is cleared.",
+            "title": "Manual Pause Overrides",
+            "type": "boolean"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "already_marked",
+          "cleared",
+          "manual_pause_overrides"
+        ],
+        "title": "SceneBreakProposalBlock",
+        "type": "object"
+      },
+      "SceneBreakProposalSet": {
+        "additionalProperties": false,
+        "description": "The session's latest proposal request.",
+        "properties": {
+          "chapter_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Count"
+          },
+          "first_chapter": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Chapter"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "last_chapter": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Chapter"
+          },
+          "message": {
+            "description": "What the status means and what to do next.",
+            "title": "Message",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "plan_revision_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Revision Id"
+          },
+          "status": {
+            "description": "none (never asked), running (queued or running), succeeded, failed, canceled, or stale (made on an earlier speech plan revision, so no proposals are listed).",
+            "enum": [
+              "none",
+              "running",
+              "succeeded",
+              "failed",
+              "canceled",
+              "stale"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "message",
+          "model",
+          "plan_revision_id",
+          "first_chapter",
+          "last_chapter",
+          "chapter_count"
+        ],
+        "title": "SceneBreakProposalSet",
+        "type": "object"
+      },
+      "SceneBreakProposalsQueued": {
+        "additionalProperties": false,
+        "properties": {
+          "job_id": {
+            "description": "The job making the proposals; follow it, then preview.",
+            "title": "Job Id",
+            "type": "string"
+          },
+          "status": {
+            "description": "The job's status when queued.",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status"
+        ],
+        "title": "SceneBreakProposalsQueued",
+        "type": "object"
+      },
+      "SceneBreakProposalsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "first_chapter": {
+            "anyOf": [
+              {
+                "maximum": 100000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The first chapter to read (1-based); the whole book when left out.",
+            "title": "First Chapter"
+          },
+          "last_chapter": {
+            "anyOf": [
+              {
+                "maximum": 100000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The last chapter to read (1-based, not before first_chapter).",
+            "title": "Last Chapter"
+          }
+        },
+        "title": "SceneBreakProposalsRequest",
+        "type": "object"
+      },
+      "SceneBreakRow": {
+        "additionalProperties": false,
+        "description": "A row the rule found, as the preview lists it.",
+        "properties": {
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text"
+        ],
+        "title": "SceneBreakRow",
+        "type": "object"
+      },
+      "SceneBreakSkipped": {
+        "additionalProperties": false,
+        "description": "An opening whose break is not marked, with the reason.",
+        "properties": {
+          "opening_kind": {
+            "enum": [
+              "heading",
+              "separator"
+            ],
+            "title": "Opening Kind",
+            "type": "string"
+          },
+          "ordinal": {
+            "description": "The block's zero-based position in the plan.",
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "reason": {
+            "enum": [
+              "first_block",
+              "after_chapter_title",
+              "after_scene_heading"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "segment_id": {
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "An excerpt of the block's text, at most 160 characters.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "ordinal",
+          "text",
+          "opening_kind",
+          "reason"
+        ],
+        "title": "SceneBreakSkipped",
         "type": "object"
       },
       "SessionCreate": {
@@ -33065,6 +33848,198 @@
             ]
           }
         ]
+      }
+    },
+    "/api/v1/sessions/{sessionId}/scene-breaks/apply": {
+      "post": {
+        "description": "Writes the previewed rule marks not yet set, and the accepted proposals of the latest proposal request. In place the rule finds only headings with a spaced dash (undashed headings are marked when a book is prepared), and it never sets a pause: a manual pause on a block wins over its scene mark.",
+        "operationId": "applySceneBreaks",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 8,
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneBreakApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneBreakApplyResult"
+                }
+              }
+            },
+            "description": "The marks written and those already set"
+          },
+          "400": {
+            "description": "The Idempotency-Key header is missing or malformed"
+          },
+          "404": {
+            "description": "Project not found, or it has no speech plan yet"
+          },
+          "409": {
+            "description": "The speech plan or its scene breaks changed since the preview (code scene_breaks_changed), an accepted proposal is not a current, acceptable proposal of the latest finished request, or the named request was replaced by a newer one (code scene_break_proposals_changed: preview again and apply the latest proposal_set.job_id), a block's revision conflicts, or the Idempotency-Key was already used for another request"
+          },
+          "422": {
+            "description": "Invalid request, or skip_openings names an id that is not an opening of the current preview"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerToken": []
+          },
+          {
+            "nativeOAuth": [
+              "app.write"
+            ]
+          }
+        ],
+        "summary": "Mark the previewed scene breaks in place"
+      }
+    },
+    "/api/v1/sessions/{sessionId}/scene-breaks/preview": {
+      "post": {
+        "operationId": "previewSceneBreaks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneBreakPreview"
+                }
+              }
+            },
+            "description": "The marks the rule finds and a detection hash; nothing is written"
+          },
+          "404": {
+            "description": "Project not found, or it has no speech plan yet"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerToken": []
+          },
+          {
+            "nativeOAuth": [
+              "app.read"
+            ]
+          }
+        ],
+        "summary": "List the scene headings, break blocks and separator rows the rule finds"
+      }
+    },
+    "/api/v1/sessions/{sessionId}/scene-breaks/proposals": {
+      "post": {
+        "description": "Queues a background job that reads the active speech plan's rows (optionally a chapter range) and asks the app's configured LLM provider and default model which rows open a new scene. It writes no mark and no pause; follow the job, then preview to list the proposals and apply the ones accepted. The rows' text (up to 1,200 characters a row) is sent to the configured third-party provider, which is used and may cost. Chapter k starts at the k-th chapter title row; rows before the first belong to chapter 1, and a book without chapter titles is one chapter. A new request replaces the listed proposals: only the latest request is listed.",
+        "operationId": "proposeSceneBreaks",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 8,
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneBreakProposalsRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneBreakProposalsQueued"
+                }
+              }
+            },
+            "description": "The proposal job is queued"
+          },
+          "400": {
+            "description": "The Idempotency-Key header is missing or malformed"
+          },
+          "404": {
+            "description": "Project not found, or it has no speech plan yet"
+          },
+          "409": {
+            "description": "A proposal request for the project is already queued or running (code scene_break_proposals_running), or the Idempotency-Key was already used for another request"
+          },
+          "422": {
+            "description": "The chapter range is outside the book, or no enabled LLM provider with a default model is configured (code llm_provider_required)"
+          }
+        },
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerToken": []
+          },
+          {
+            "nativeOAuth": [
+              "app.run"
+            ]
+          }
+        ],
+        "summary": "Ask the configured LLM to propose scene openings the rule does not find"
       }
     },
     "/api/v1/sessions/{sessionId}/settings/resolve": {

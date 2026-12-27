@@ -1297,6 +1297,84 @@ export const jobApi = {
     )
 };
 
+export type SceneBreakPreview = ApiSchema<'SceneBreakPreview'>;
+export type SceneBreakApplyResult = ApiSchema<'SceneBreakApplyResult'>;
+export type SceneBreakProposalsQueued = ApiSchema<'SceneBreakProposalsQueued'>;
+/** An optional 1-based chapter range for the proposal pass. */
+export type SceneBreakProposalRange = {
+  firstChapter?: number;
+  lastChapter?: number;
+};
+/** The proposals to accept, from the preview's `proposal_set.job_id`. */
+export type SceneBreakAcceptedProposals = {
+  jobId: string;
+  segmentIds: string[];
+};
+
+export const sceneBreakApi = {
+  preview: (sessionId: string, signal?: AbortSignal) =>
+    typedApiJson<
+      '/api/v1/sessions/{sessionId}/scene-breaks/preview',
+      'post',
+      SceneBreakPreview
+    >('/api/v1/sessions/{sessionId}/scene-breaks/preview', 'post', {
+      path: { sessionId },
+      signal
+    }),
+  apply: (
+    sessionId: string,
+    detectionHash: string,
+    attempt: ApiMutationAttempt = new ApiMutationAttempt(),
+    accepted?: SceneBreakAcceptedProposals,
+    /** Openings whose rule marks are left unchanged (unticked in the dialog). */
+    skipOpenings: readonly string[] = []
+  ) => {
+    const body = {
+      detection_hash: detectionHash,
+      ...(accepted?.segmentIds.length
+        ? {
+            proposal_job_id: accepted.jobId,
+            accepted_proposals: accepted.segmentIds
+          }
+        : {}),
+      ...(skipOpenings.length ? { skip_openings: [...skipOpenings] } : {})
+    };
+    return typedApiJson<
+      '/api/v1/sessions/{sessionId}/scene-breaks/apply',
+      'post',
+      SceneBreakApplyResult
+    >('/api/v1/sessions/{sessionId}/scene-breaks/apply', 'post', {
+      path: { sessionId },
+      body,
+      headers: attempt.headersFor(`scene-breaks:apply:${sessionId}`, body)
+    });
+  },
+  /** Queues the LLM pass that proposes unmarked breaks; it writes nothing. */
+  propose: (
+    sessionId: string,
+    range: SceneBreakProposalRange = {},
+    attempt: ApiMutationAttempt = new ApiMutationAttempt()
+  ) => {
+    const body = {
+      ...(range.firstChapter !== undefined
+        ? { first_chapter: range.firstChapter }
+        : {}),
+      ...(range.lastChapter !== undefined
+        ? { last_chapter: range.lastChapter }
+        : {})
+    };
+    return typedApiJson<
+      '/api/v1/sessions/{sessionId}/scene-breaks/proposals',
+      'post',
+      SceneBreakProposalsQueued
+    >('/api/v1/sessions/{sessionId}/scene-breaks/proposals', 'post', {
+      path: { sessionId },
+      body,
+      headers: attempt.headersFor(`scene-breaks:propose:${sessionId}`, body)
+    });
+  }
+};
+
 export type GenerationSegmentChanges = Partial<
   ApiSchema<'GenerationSegmentUpdate'>
 >;
