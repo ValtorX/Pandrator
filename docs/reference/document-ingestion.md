@@ -82,6 +82,15 @@ Text-native sources are normally the most predictable. Conversion is not a
 claim that visual layout, tables, sidebars, or image meaning can be recovered
 perfectly.
 
+### Replacing a document that has the same text
+
+Replacing a project's document normally resets the project. When the current and the
+new file are both TXT, both EPUB or both PDF and give exactly the same text with the
+project's cleaning settings, the text versions, speech plans, takes, assemblies and
+exports are kept, and the confirmation says so. A different text, a file that cannot
+be read, or a PDF with a page that needs OCR resets the project as before, after the
+usual warning.
+
 ## Shared source-cleaning controls
 
 Defaults below are the current web-workspace defaults. The normal UI exposes
