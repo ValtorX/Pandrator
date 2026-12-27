@@ -629,6 +629,9 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             page = document.new_page(width=500, height=700)
             y = 72
             for line in lines:
+                if line == "\f":
+                    page, y = document.new_page(width=500, height=700), 72
+                    continue
                 page.insert_text((72, y), line, fontsize=12)
                 y += 24
             return document.tobytes()
@@ -1006,6 +1009,21 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertEqual(changed.status_code, 200, changed.get_json())
         self.assertTrue(changed.get_json()["text_unchanged"])
         self.assertEqual(changed.get_json()["removed"], {})
+
+        # The cleaning stage takes out a table of contents however long it is, so an
+        # edition with other page numbers there reads the same.
+        for first_page in (3, 5):
+            contents = [
+                f"Chapter {number} The Lantern Beside The Window .......... {first_page + number}"
+                for number in range(1, 25)
+            ]
+            edition = self._build_pdf_bytes(
+                ["Contents", *contents, "\f", "Chapter One", "Nobody came up the stairs."]
+            )
+            asset_id = self.upload(edition, f"contents-{first_page}.pdf")["source_asset_id"]
+            listed = self._preview(book["base"], asset_id)
+            self.assertEqual(listed["text_unchanged"], first_page == 5)
+            self._change(book["base"], asset_id, preview=listed)
 
         # Two different-bytes image-only / empty PDFs must NOT be treated as identical.
         empty_a = self._build_pdf_bytes([], title="Scan A")
