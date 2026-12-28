@@ -933,7 +933,7 @@ def test_rvc_upload_job_names_the_model_from_the_original_filename(tools, monkey
         index.metadata_json = {"original_filename": "Алиса.index"}
     monkeypatch.setattr(rvc_handler, "is_rvc_available", lambda: True)
     monkeypatch.setattr(
-        rvc_handler.requests,
+        rvc_handler.requests.Session,
         "post",
         lambda *_a, **_k: SimpleNamespace(raise_for_status=lambda: None),
     )

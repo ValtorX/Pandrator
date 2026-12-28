@@ -88,7 +88,7 @@ class RVCReplacementTests(unittest.TestCase):
         self.models = Path(directory.name) / "models" / "rvc"
         self.source = Path(directory.name) / "source"
         self.source.mkdir()
-        service = patch("pandrator.logic.rvc_handler.requests.post")
+        service = patch("pandrator.logic.rvc_handler.requests.Session.post")
         service.start()
         self.addCleanup(service.stop)
 
@@ -146,7 +146,7 @@ class RVCReplacementTests(unittest.TestCase):
 
 
 class RVCUploadNameTests(unittest.TestCase):
-    @patch("pandrator.logic.rvc_handler.requests.post")
+    @patch("pandrator.logic.rvc_handler.requests.Session.post")
     def test_upload_uses_the_cleaned_original_name_with_unicode(self, post):
         post.return_value = Mock(raise_for_status=lambda: None)
         with tempfile.TemporaryDirectory() as temp_dir:

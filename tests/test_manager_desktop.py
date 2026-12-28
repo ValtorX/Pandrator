@@ -291,7 +291,7 @@ class StatusNotifierActionTests(unittest.IsolatedAsyncioTestCase):
 
         dispatcher = _ActionDispatcher({"quit_pandrator": failing}, quit_event)
 
-        with self.assertLogs(level="ERROR"):
+        with self.assertLogs(level="WARNING"):
             await dispatcher._invoke("quit_pandrator")
 
         self.assertFalse(quit_event.is_set())
