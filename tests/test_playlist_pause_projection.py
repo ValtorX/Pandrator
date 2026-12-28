@@ -432,6 +432,88 @@ def test_playlist_and_run_show_chapter_pauses_at_a_marker(case):
     assert _pauses(case, generation_run_id=run["id"]) == [3000, 1750, 700]
 
 
+def test_a_project_from_before_the_chapter_pauses_keeps_its_pauses(case):
+    """Only a new project gets the default chapter pauses; an older one gets what is set."""
+    _mark_chapter_marker(case, case["segment_ids"][1])
+    sid = case["session_id"]
+    url = f"/api/v1/sessions/{sid}/settings/audio"
+
+    def replace(value: dict, key: str) -> dict:
+        current = case["client"].get(url).get_json()
+        response = case["client"].put(
+            url,
+            json={"value": value},
+            headers={
+                **case["headers"],
+                "If-Match": f'"{current["revision"]}"',
+                "Idempotency-Key": key,
+            },
+        )
+        assert response.status_code == 200, response.get_json()
+        return case["client"].get(url).get_json()
+
+    # A new project keeps them when its settings are replaced or cleared, and no
+    # read shows how the server knows the project.
+    assert replace({"paragraph_silence_ms": 900}, "chapter-new-set")["override"] == {
+        "paragraph_silence_ms": 900
+    }
+    assert _pauses(case) == [3000, 1750, 700]
+    assert replace({}, "chapter-new-clear")["override"] == {}
+    assert _pauses(case) == [3000, 1750, 700]
+
+    # The same project as an earlier version left it: no stored audio settings.
+    with case["services"]["database"].session() as session:
+        session.delete(session.get(m.SessionSetting, (sid, "audio")))
+    run_id = _add_run(case, {"audio": {"paragraph_silence_ms": 700}}, sequence_number=904)
+    assert _pauses(case) == [700, 700, 700]
+    assert _pauses(case, generation_run_id=run_id) == [700, 700, 700]
+    read = case["client"].get(url).get_json()
+    for key in ("chapter_silence_ms", "chapter_title_silence_ms"):
+        assert read["builtin"][key] == read["effective"][key] == 0
+
+    # Another setting changes nothing, and a caller cannot make the project a new one.
+    changed = replace({"paragraph_silence_ms": 700, "chapter_pause_version": 1}, "chapter-old-other")
+    assert changed["override"] == {"paragraph_silence_ms": 700}
+    assert _pauses(case) == [700, 700, 700]
+
+    replace({"chapter_title_silence_ms": 1200}, "chapter-old-own")
+    assert _pauses(case) == [700, 1200, 700]
+    _global_audio_defaults(case, chapter_silence_ms=2500, chapter_pause_version=1)
+    assert _pauses(case) == [2500, 1200, 700]
+    replace({}, "chapter-old-clear")
+    assert _pauses(case) == [2500, 700, 700]
+
+    # Nor do the other settings reads show or take the marker.
+    settings = GlobalSettingsService(case["services"]["database"], case["services"]["paths"])
+    assert settings.defaults("audio")["value"] == {"chapter_silence_ms": 2500}
+    resolved, _ = case["services"]["workspace_settings"].resolve(
+        sid, ["audio"], {"audio": {"chapter_pause_version": 1}}
+    )
+    assert "chapter_pause_version" not in resolved["audio"]
+
+
+def test_an_assembly_from_before_the_chapter_pauses_stays_current(case):
+    """The finished audio of an older project is not called out of date by the upgrade."""
+    book = _book(case)
+    services = book["services"]
+    services["workspace_settings"].update(book["session_id"], "output", 0, {"format": "wav"})
+    with services["database"].session() as session:
+        session.delete(session.get(m.SessionSetting, (book["session_id"], "audio")))
+    run_id = services["generation"].start(book["session_id"])["id"]
+    _complete_with_takes(book, run_id)
+    assembly_id, manifest = _assemble(book, run_id)
+    assert manifest == [700, 700, 700, 0]
+    with services["database"].session() as session:
+        # What is stored and compared is what the earlier version stored.
+        stored = session.get(m.OutputAssembly, assembly_id).settings_json
+        assert not {"chapter_silence_ms", "chapter_title_silence_ms"} & set(
+            stored["resolved"]["audio"]
+        )
+    assert _current_assembly(book, run_id) == assembly_id
+    _update_audio(book, chapter_silence_ms=3000)
+    assert _current_assembly(book, run_id) is None
+
+
 def test_settings_patch_changes_the_next_runs_chapter_pause(case):
     _mark_chapter_marker(case, case["segment_ids"][1])
     base = f"/api/v1/sessions/{case['session_id']}/settings/audio"
@@ -471,7 +553,7 @@ def test_mcp_projection_field_enum_matches():
     assert PROJECTABLE_SEGMENT_FIELDS == set(get_args(GenerationSegmentField))
 
 
-# Story 3 of the chapter pauses epic: a run keeps its boundary facts, and the
+# A run keeps its boundary facts, and the
 # pause lengths come from the current settings wherever the run is assembled.
 
 BOOK = [
@@ -922,7 +1004,7 @@ def test_text_changed_after_the_run_started_still_refuses_assembly(case):
 
 def test_resolution_reads_only_the_needed_columns_and_the_successor_kinds(case):
     """Two statements: one row query over the columns a pause needs (no whole entity),
-    and story 2's bounded successor query; none per row."""
+    and one bounded successor query; none per row."""
     book = _book(case)
     snapshot = {"audio": {"paragraph_silence_ms": 700}, "tts": {"performance_enabled": False}}
     with book["services"]["database"].session() as session:
@@ -1105,6 +1187,18 @@ def test_no_run_speaker_change_gets_the_voice_change_pause_as_a_run_does(case, m
     assert (len(calls["plan"]), len(calls["cast"])) == (1, 1)
     assert _assembled(book) == [1500, 250, 250]
     assert (len(calls["plan"]), len(calls["cast"])) == (2, 2)
+
+    # Both read casting from the speech connection as well.
+    services = book["services"]
+    tts = services["workspace_settings"].get(book["session_id"], "tts")
+    services["workspace_settings"].update(
+        book["session_id"], "tts", tts["revision"],
+        {key: value for key, value in tts["override"].items() if key != "casting_enabled"},
+    )
+    GlobalSettingsService(services["database"], services["paths"]).replace(
+        "services.tts", {"casting_enabled": True}, "*"
+    )
+    assert _pauses(book) == _assembled(book) == [1500, 250, 250]
 
 
 def test_no_run_page_freezes_the_cast_of_its_rows_only(case, monkeypatch):
@@ -1388,3 +1482,65 @@ def test_the_voice_cache_is_bounded(case, monkeypatch):
     assert book["segment_ids"][0] not in {key[1] for key in speech_boundaries._voice_cache}
     _resolve(book, snapshot, MINIMUM_ON, run_id="run-d")
     assert len(calls) > 3 and len(speech_boundaries._voice_cache) == 2
+
+
+def _as_started_by_an_earlier_version(case, run_id: str) -> None:
+    """Take what later versions add out of a run's audio settings."""
+    with case["services"]["database"].session() as session:
+        run = session.get(m.GenerationRun, run_id)
+        snapshot = dict(run.settings_snapshot_json)
+        snapshot["audio"] = {
+            key: value for key, value in snapshot["audio"].items() if not key.startswith("chapter_")
+        }
+        run.settings_snapshot_json = snapshot
+
+
+def _older_book(case) -> dict:
+    book = _book(case)
+    services = book["services"]
+    services["workspace_settings"].update(book["session_id"], "output", 0, {"format": "wav"})
+    with services["database"].session() as session:
+        session.delete(session.get(m.SessionSetting, (book["session_id"], "audio")))
+    return book
+
+
+def test_a_book_finished_with_the_pauses_of_its_run_stays_current(case):
+    """Up to 0.21.2 a pause changed after the run did not reach its assembly."""
+    book = _older_book(case)
+    services = book["services"]
+    run_id = services["generation"].start(book["session_id"])["id"]
+    _as_started_by_an_earlier_version(book, run_id)
+    _complete_with_takes(book, run_id)
+    assembly_id, manifest = _assemble(book, run_id)
+    assert manifest == [700, 700, 700, 0]
+
+    # The earlier version stored the new setting beside the pauses of the run.
+    _update_audio(book, paragraph_silence_ms=1500)
+    with services["database"].session() as session:
+        assembly = session.get(m.OutputAssembly, assembly_id)
+        stored = deepcopy(assembly.settings_json)
+        stored["resolved"]["audio"]["paragraph_silence_ms"] = 1500
+        assembly.settings_json = stored
+    assert _current_assembly(book, run_id) == assembly_id
+
+    # A pause set by hand since then, or another setting, does make it out of date.
+    block_id = book["segment_ids"][0]
+    with services["database"].session() as session:
+        revision = plan_blocks.block_by_id(session, block_id).revision
+    services["generation"].update_segment(block_id, revision, {"silence_after_ms": 200})
+    assert _current_assembly(book, run_id) is None
+    assert _assemble(book, run_id)[1] == [200, 1500, 1500, 0]
+
+
+def test_a_block_without_its_pause_kind_keeps_the_pause_of_an_earlier_run(case):
+    """Up to 0.21.2 speech optimisation during a run took the pause kind off a block."""
+    book = _older_book(case)
+    services = book["services"]
+    _update_audio(book, paragraph_silence_ms=1500)
+    run_id = services["generation"].start(book["session_id"])["id"]
+    _as_started_by_an_earlier_version(book, run_id)
+    _complete_with_takes(book, run_id)
+    with services["database"].session() as session:
+        for block_id in book["segment_ids"]:
+            plan_blocks.block_by_id(session, block_id).speech_plan_json = {}
+    assert _assemble(book, run_id)[1] == [1500, 1500, 1500, 0]

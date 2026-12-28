@@ -6,6 +6,7 @@ import hashlib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
+from functools import cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy import delete, func, insert, select, update
@@ -22,6 +23,7 @@ from .access.generation_resource_policy import (
     require_generation_resource_access,
 )
 from .access.voice_policy import require_current_voice_library_read
+from .block_content import BLOCK_END_PLAN_KEYS, PAUSE_BEFORE_OVERRIDE_KEY
 from .database import Database
 from .frozen_scope import RUN_REQUEST_KEYS
 from .generation_history_reads import GenerationHistoryReader
@@ -90,16 +92,13 @@ from .settings_policy import validate_stt_settings as validate_stt_settings
 from .settings_policy import (
     validate_voiceover_repair_settings as validate_voiceover_repair_settings,
 )
+from .settings_policy import without_zero_chapter_pauses
 from .sound_project_revisions import unplace_edited_words
 from .source_library import SourceLibraryService as SourceLibraryService
 
 # Public compatibility re-export used by source-cleaning dispatch.
 from .source_resolution import resolve_primary_source as resolve_primary_source
-from .speech_boundaries import (
-    BLOCK_END_PLAN_KEYS,
-    PAUSE_BEFORE_OVERRIDE_KEY,
-    record_pause_metadata,
-)
+from .speech_boundaries import record_pause_metadata
 from .speech_plan_workspace import (
     HISTORICAL_PLAN_MESSAGE,
     SEGMENT_CHANGED_MESSAGE,
@@ -186,7 +185,7 @@ def output_assembly_settings_snapshot(snapshot: dict[str, Any]) -> dict[str, Any
         "language",
         "cover_artifact_id",
     )
-    audio = dict(snapshot.get("audio") or {})
+    audio = without_zero_chapter_pauses(snapshot.get("audio") or {})
     # Preserve the assembly hashes of runs saved before this opt-in existed.
     if audio.get("trailing_breath_removal_enabled") is False:
         audio.pop("trailing_breath_removal_enabled")
@@ -513,8 +512,13 @@ def output_assembly_matches(
     expected_snapshot: dict[str, Any],
     expected_settings_hash: str,
     expected_plan_revision_id: str,
+    earlier_boundaries: Callable[[], dict[str, Any] | None] | None = None,
 ) -> bool:
-    """Use one compatibility-aware freshness rule for every export path."""
+    """Use one compatibility-aware freshness rule for every export path.
+
+    ``earlier_boundaries`` gives the pauses audio of the run was finished with
+    before 0.21.3; such audio stays current until a setting changes.
+    """
 
     if assembly.status != "completed" or not assembly.artifact_id:
         return False
@@ -533,7 +537,9 @@ def output_assembly_matches(
     stored_boundaries = stored_resolved.get("speech_boundaries")
     if isinstance(stored_boundaries, dict):
         if not _assembly_boundaries_match(stored_boundaries, expected_boundaries):
-            return False
+            earlier = earlier_boundaries() if earlier_boundaries is not None else None
+            if earlier is None or not _assembly_boundaries_match(stored_boundaries, earlier):
+                return False
     elif not _legacy_assembly_boundaries_match(
         settings_container,
         expected_boundaries,
@@ -594,6 +600,13 @@ def find_matching_output_assembly(
             )
         ).all()
     )
+    from .speech_boundaries import boundaries_of_an_earlier_run
+
+    earlier_boundaries = cache(
+        lambda: boundaries_of_an_earlier_run(
+            session, run.plan_revision_id, run.settings_snapshot_json or {}
+        )
+    )
     match = next(
         (
             candidate
@@ -604,6 +617,7 @@ def find_matching_output_assembly(
                 expected_snapshot=expected_snapshot,
                 expected_settings_hash=expected_settings_hash,
                 expected_plan_revision_id=run.plan_revision_id,
+                earlier_boundaries=earlier_boundaries,
             )
         ),
         None,
@@ -1075,8 +1089,17 @@ class GenerationService(GenerationHistoryReader):
                     ),
                 }
             else:
-                if "silence_override_ms" not in pause_metadata:
-                    pause_metadata[PAUSE_BEFORE_OVERRIDE_KEY] = segment.silence_after_ms
+                # Noted on the first edit, also over a supplied pause: the note is
+                # what tells this pause from a supplied one later. A manual pause
+                # from before the note existed gives its kind's setting.
+                if PAUSE_BEFORE_OVERRIDE_KEY not in pause_metadata:
+                    pause_metadata[PAUSE_BEFORE_OVERRIDE_KEY] = (
+                        self._cleared_pause(
+                            session, segment, None, pause_metadata.get("pause_kind")
+                        )
+                        if "silence_override_ms" in pause_metadata
+                        else segment.silence_after_ms
+                    )
                 pause_metadata["silence_override_ms"] = max(0, int(changes["silence_after_ms"]))
         old_effective_speech = segment.optimized_text or segment.text
         old_speech_xml = (segment.speech_plan_json or {}).get("speech_xml")
@@ -1547,6 +1570,8 @@ class GenerationService(GenerationHistoryReader):
             edited_by_revision.setdefault(segment.plan_revision_id, []).append(
                 segment.id
             )
+        # Only these blocks have new words; a pause edit moves no sound.
+        reworded = {revision: tuple(ids) for revision, ids in edited_by_revision.items()}
         if edited_by_revision:
             session.flush()
         # The active revision's plan follows the pause edits with its other
@@ -1561,7 +1586,7 @@ class GenerationService(GenerationHistoryReader):
                 block_ids,
                 fitted_before=fitted_before[revision_id],
             )
-            unplace_edited_words(session, session_id, revision_id, block_ids)
+            unplace_edited_words(session, session_id, revision_id, reworded[revision_id])
         if active_revision_id is not None:
             self._follow_pause_edits(session, active_revision_id, pause_followed)
         if assembly_changed:
@@ -3907,7 +3932,8 @@ class GenerationService(GenerationHistoryReader):
         else:
             snapshot["speech_boundaries"] = freeze_current_boundaries(
                 session, plan_revision_id, snapshot.get("audio") or {},
-                self.settings.get_in_session(session, session_id, "tts")["effective"],
+                # With the connection and provider defaults, as the playlist reads it.
+                self.settings.resolve_in_session(session, session_id, ["tts"])[0]["tts"],
             )
         settings_hash = stable_hash(snapshot)
         assembly_settings = {

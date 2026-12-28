@@ -13,17 +13,21 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 
 from pandrator.logic.cancellable_process import ProcessCancelled
+from pandrator.logic.speaker_labels import strip_matching_speaker_label
 
 from . import plan_blocks
+from .block_content import BLOCK_END_PLAN_KEYS
 from .models import (
     Artifact,
     ArtifactEdge,
+    Document,
+    DocumentRevision,
     GenerationPlan,
     GenerationPlanRevision,
     GenerationRun,
     GenerationSegment,
+    Segment,
 )
-from .speech_boundaries import BLOCK_END_PLAN_KEYS
 from .subtitle_sources import labels_left_in_text
 from .workflow_generation_protocols import Progress
 from .workflow_text_protocols import (
@@ -338,6 +342,35 @@ def _optimize_tts(context: SpeechOptimizationContext, payload, progress, cancel_
             else operation.read_text(source_path, encoding="utf-8-sig"),
             infer_speakers=labels_left_in_text(source_artifact),
         )
+        revision_id = str(
+            (source_artifact.metadata_json or {}).get("revision_id") or ""
+        )
+        if revision_id:
+            with context.database.session() as session:
+                # Only the speakers and times, and only of this project's own text.
+                source_segments = list(
+                    session.execute(
+                        select(Segment.speaker, Segment.start_ms, Segment.end_ms)
+                        .join(DocumentRevision, DocumentRevision.id == Segment.revision_id)
+                        .join(Document, Document.id == DocumentRevision.document_id)
+                        .where(
+                            Segment.revision_id == revision_id,
+                            Document.session_id == session_id,
+                        )
+                        .order_by(Segment.ordinal)
+                    ).all()
+                )
+            if source_segments:
+                from .speech_optimization_dispatch import _speakers_by_time
+
+                speakers = _speakers_by_time(segments, source_segments)
+                segments = [
+                    replace(
+                        segment,
+                        text=strip_matching_speaker_label(segment.text, speaker),
+                    )
+                    for segment, speaker in zip(segments, speakers, strict=True)
+                ]
         source_cues = segments
         source_texts = [segment.text for segment in segments]
         optimized, usage = optimize_units(
@@ -1049,12 +1082,14 @@ def optimize_generation_texts(
     if cancel_event.is_set():
         return output, model_name
 
-    with context.database.session() as session:
+    # Read and written in one write transaction, so a pause set meanwhile is kept.
+    with context.database.immediate_session() as session:
         # The wording this pass writes is run output, like a take: it belongs to
         # the block, and every revision that lists the block sees it. Edits by
         # people and tools go through block_successors.own_block instead.
         for position in pending_positions:
-            segment = load_block(session, segment_ids[position])
+            segment_id = segment_ids[position]
+            segment = load_block(session, segment_id)
             if segment is not None:
                 segment.optimization_status = "running"
                 segment.optimization_reviewed = False
@@ -1118,7 +1153,7 @@ def optimize_generation_texts(
                     default_language=pending_languages[local_index],
                 )
             plan["proposals"] = proposals
-            with context.database.session() as session:
+            with context.database.immediate_session() as session:
                 segment = load_block(session, segment_ids[position])
                 if segment is None:
                     continue
@@ -1152,19 +1187,19 @@ def optimize_generation_texts(
         recorded_unit_usage = True
 
     def settle_unfinished() -> None:
-        with context.database.session() as session:
+        with context.database.immediate_session() as session:
             for position in pending_positions:
                 segment = load_block(session, segment_ids[position])
                 if segment is None or segment.optimization_status != "running":
                     continue
+                previous = segment_state[segment.id]
+                segment.speech_plan_json = _plan_with_current_block_end(
+                    deepcopy(previous["speech_plan"]), segment.speech_plan_json
+                )
                 if cancel_event.is_set():
-                    previous = segment_state[segment.id]
                     segment.optimization_status = previous["optimization_status"]
                     segment.optimization_model = previous["optimization_model"]
                     segment.optimization_reviewed = previous["optimization_reviewed"]
-                    segment.speech_plan_json = _plan_with_current_block_end(
-                        deepcopy(previous["speech_plan"]), segment.speech_plan_json
-                    )
                 else:
                     segment.optimization_status = "failed"
                 segment.updated_at = context.utcnow()

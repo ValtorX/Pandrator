@@ -312,6 +312,9 @@ scene headings in place, keeping every take; see
 and the MCP tools `pandrator_preview_scene_breaks` and `pandrator_mark_scene_breaks`. Breaks
 the source does not mark can be proposed by the app's configured LLM and accepted one by one
 (`pandrator_propose_scene_breaks`).
+Assembling a run, and the playlist with it
+chosen, take every pause length from the current audio settings, so a pause
+change needs a new assembly, not new takes.
 
 A timed annotated cue retains its source timing envelope. Internal voice
 changes do not fabricate subtitle timestamps or create additional visible
@@ -363,7 +366,7 @@ each compiled request part: a multivoice segment can have separate instructions
 and provider options for each part.
 
 The existing `performance` tool names remain stable for client compatibility;
-the UI calls the stage **Speech direction review**.
+the UI calls the stage **Speakers & delivery**.
 
 1. Inspect `pandrator_get_generation_controls` and
    `pandrator_get_voice_catalog`. Update identities/casting with

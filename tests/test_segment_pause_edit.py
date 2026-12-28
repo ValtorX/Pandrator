@@ -23,8 +23,8 @@ from sqlalchemy import func, select
 
 from pandrator.web import models as m
 from pandrator.web import performance_entries, plan_blocks
+from pandrator.web.block_content import PAUSE_BEFORE_OVERRIDE_KEY
 from pandrator.web.performance_plans import adopted_plan_fits
-from pandrator.web.speech_boundaries import PAUSE_BEFORE_OVERRIDE_KEY
 from pandrator.web.speech_plan_context import plan_signature
 from pandrator.web.speech_plan_workspace import review_speech_plan
 from pandrator_mcp.schemas.generation import (
@@ -429,6 +429,8 @@ def test_a_pause_set_before_this_change_clears_to_its_kinds_setting(book, kind):
         }
         row.silence_after_ms = 900
     assert _rule_pause(book, kind) != 900
+    # Also when it was changed once more since.
+    _single(book, block_id, silence_after_ms=PAUSE_MS)
     _single(book, block_id, clear_silence_after=True)
     stored_after, plan = _pause_of(book, block_id)
     assert stored_after == _rule_pause(book, kind)
@@ -650,7 +652,9 @@ def test_mixed_batch_keeps_the_edit_copy(book):
     assert _pauses(book, generation_run_id=book["run_id"]) == FIRST_PLAYLIST
 
 
-def test_mixed_batch_without_an_edit_copy_follows_both_blocks_in_one_plan_judgement(case):
+def test_mixed_batch_without_an_edit_copy_follows_both_blocks_in_one_plan_judgement(
+    case, monkeypatch
+):
     """With no run and no review, a text edit is written on the active revision too; the adopted
     plan follows the text block and the pause-only block together and still fits."""
 
@@ -659,6 +663,11 @@ def test_mixed_batch_without_an_edit_copy_follows_both_blocks_in_one_plan_judgem
     pause_id, text_id = book["segment_ids"][EDITED], book["segment_ids"][3]
     before = _state(book)
     assert all(before["fits"].values())
+    moved: list[str] = []
+    monkeypatch.setattr(
+        "pandrator.web.workspace.unplace_edited_words",
+        lambda _session, _session_id, _revision_id, ids: moved.extend(ids),
+    )
     outcome = _batch(
         book,
         {
@@ -670,6 +679,8 @@ def test_mixed_batch_without_an_edit_copy_follows_both_blocks_in_one_plan_judgem
     assert (after["active"], after["revisions"]) == (before["active"], before["revisions"])
     assert [item["id"] for item in outcome.result["items"]] == [pause_id, text_id]
     assert not outcome.warnings
+    # The sounds of the block with only a new pause stay where they are.
+    assert moved == [text_id]
     assert _pause_of(book, pause_id)[1]["silence_override_ms"] == PAUSE_MS
     assert after["blocks"][text_id][1] == "The second chapter begins at once."
     revision_id = before["active"]
