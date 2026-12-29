@@ -2034,7 +2034,7 @@ class QuitRouteTests(unittest.TestCase):
             self.application,
             self.supervisor,
             client_secret=self.secret,
-            recovery_sessions=RecoverySessionManager(),
+            recovery_sessions=RecoverySessionManager(store=self.application.store),
             quit_callback=self.quit_callback,
             shutdown_event=self.shutdown_event,
         )
@@ -2169,7 +2169,7 @@ class QuitRouteTests(unittest.TestCase):
             self.application,
             self.supervisor,
             client_secret=self.secret,
-            recovery_sessions=RecoverySessionManager(),
+            recovery_sessions=RecoverySessionManager(store=self.application.store),
         )
         response = api.test_client().post(
             "/v1/runtime/quit",

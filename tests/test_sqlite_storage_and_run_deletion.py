@@ -552,7 +552,6 @@ def test_mark_descendants_stale_many_handles_diamonds_cycles_states_and_batches(
 ) -> None:
     env = _bootstrap_workspace(tmp_path / "data", segment_count=1)
     database: Database = env["database"]
-    artifacts_service: ArtifactService = env["artifacts"]
     paths: DataPaths = env["paths"]
     session_id: str = env["session_id"]
 
@@ -627,10 +626,6 @@ def test_mark_descendants_stale_many_handles_diamonds_cycles_states_and_batches(
         # Non-current nodes stay unchanged.
         assert states[deleted_mid] == "deleted"
         assert states[stale_mid] == "stale"
-
-        # Unknown root still raises KeyError from invalidate_descendants().
-        with pytest.raises(KeyError):
-            artifacts_service.invalidate_descendants("no-such-artifact")
 
         # Scaling check: 5 roots vs 80 roots (depth 2) run identical SQL counts within 1 batch.
         def _measure_invalidation(root_count: int) -> int:

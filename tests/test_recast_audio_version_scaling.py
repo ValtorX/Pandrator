@@ -1073,7 +1073,7 @@ def test_r10_legacy_v1_run_generation_pause_resume_reuse_and_manual_override(
         patch.object(
             handlers.tts_providers,
             "synthesis_capabilities",
-            return_value=TtsCapabilities(default_batch_size=1, max_batch_size=1),
+            return_value=TtsCapabilities(max_batch_size=1),
         ),
     ):
         # 1. Pause before generating any takes on legacy v1.
@@ -2295,7 +2295,7 @@ def test_f10_detached_run_null_ordinal_parity_and_over_500_resume_chunking(
             patch.object(
                 handlers.tts_providers,
                 "synthesis_capabilities",
-                return_value=TtsCapabilities(default_batch_size=1, max_batch_size=1),
+                return_value=TtsCapabilities(max_batch_size=1),
             ),
         ):
             # v2 resume uses SQL subquery (single query, 0 synth calls).

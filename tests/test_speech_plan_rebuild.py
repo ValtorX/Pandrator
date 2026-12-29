@@ -1542,7 +1542,6 @@ def test_segment_narration_records_carry_the_scene_marks(tmp_path):
         patch.object(
             text_preprocessor.nemo_normalizer, "normalize_text_for_tts", lambda text, _l, **_kw: text
         ),
-        patch.object(text_preprocessor.sentence_segmenter, "is_available", return_value=False),
         patch.object(text_preprocessor.sentence_segmenter, "split_text", side_effect=split),
     ):
         records = segment_narration(

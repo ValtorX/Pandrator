@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from pandrator.runtime import DataPaths
 from pandrator.web import database as database_module
@@ -153,7 +154,10 @@ def _stamped_backups(paths: DataPaths) -> list[Path]:
 
 
 def _behind_head(paths: DataPaths) -> None:
-    command.downgrade(_alembic_config(paths.database), "-1")
+    config = _alembic_config(paths.database)
+    # The fork's head joins two lines, so one step back has to name one of them.
+    parents = ScriptDirectory.from_config(config).get_revision(SCHEMA_HEAD).down_revision
+    command.downgrade(config, parents if isinstance(parents, str) else parents[0])
     assert _schema_version(paths.database) != SCHEMA_HEAD
 
 

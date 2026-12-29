@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .audiocpp import MODEL_PACKAGES
+from .audiocpp import model_packages
 
 SPEECH_CHECK_SENTENCES: dict[str, str] = {
     "en": "Hello! This is your new voice.",
@@ -227,7 +227,7 @@ def speech_check_voice(
     if family == "supertonic":
         return "M1"
     if family == "pocket_tts":
-        package = MODEL_PACKAGES.get(model_id)
+        package = model_packages().get(model_id)
         if package is not None:
             for name in package.files:
                 if "embeddings/" in name and name.endswith(".safetensors"):

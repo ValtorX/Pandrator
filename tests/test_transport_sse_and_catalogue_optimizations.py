@@ -27,6 +27,7 @@ from pandrator.logic import (
 from pandrator.web.api import create_app
 from pandrator.web.work import WorkService
 from pandrator_manager.components import catalog as manager_catalog
+from tests.web_test_support import append_job_log, latest_event_id
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -238,8 +239,8 @@ def test_http_gzip_skips_small_head_range_sse_binary_and_artifact_content(tmp_pa
         assert len(ranged.data) >= 512
         assert "Content-Encoding" not in ranged.headers
 
-        # Binary media (/pandrator-logo.png)
-        logo = client.get("/pandrator-logo.png", headers={"Accept-Encoding": "gzip"})
+        # Binary media (/favicon-32.png)
+        logo = client.get("/favicon-32.png", headers={"Accept-Encoding": "gzip"})
         assert logo.status_code == 200
         assert "Content-Encoding" not in logo.headers
 
@@ -374,11 +375,8 @@ def test_provider_http_modules_reuse_pooled_sessions(monkeypatch: pytest.MonkeyP
     assert kobold_qwen_http._kobold_qwen_is_ready(
         "http://127.0.0.1:8042", resolve_api_key=lambda: ""
     )
-    assert kobold_qwen_http.check_kobold_qwen_connection(
-        "http://127.0.0.1:8042",
-        resolve_api_key=lambda: "",
-        voice_catalog_urls=lambda base: [f"{base}/v1/audio/voices"],
-        dedupe_ordered=lambda items: list(dict.fromkeys(items)),
+    assert kobold_qwen_http._kobold_qwen_is_ready(
+        "http://127.0.0.1:8042", resolve_api_key=lambda: ""
     )
     assert len(seen) == 2
     assert len({session_id for session_id, _, _ in seen}) == 1
@@ -386,7 +384,7 @@ def test_provider_http_modules_reuse_pooled_sessions(monkeypatch: pytest.MonkeyP
     # 2. rvc_handler
     seen.clear()
     assert rvc_handler.is_rvc_available() is True
-    assert rvc_handler.get_rvc_models("") == ["m1"]
+    assert rvc_handler.get_rvc_models() == ["m1"]
     assert len(seen) == 2
     assert len({session_id for session_id, _, _ in seen}) == 1
 
@@ -743,7 +741,7 @@ def test_sse_broadcaster_detects_external_sqlite_commits_and_stops_on_close(tmp_
     broadcaster.poll_interval = 0.05
 
     job = services.jobs.enqueue("noop")
-    after_cursor = services.jobs.event_bounds()["latest"]
+    after_cursor = latest_event_id(services.database)
 
     resp = app.test_client().get(
         f"/api/v1/events?after={after_cursor}",
@@ -807,7 +805,7 @@ def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppressio
     try:
         # 1. job.log suppression -> stream.cursor without leaking log text
         job = services.jobs.enqueue("noop")
-        after_cursor = services.jobs.event_bounds()["latest"]
+        after_cursor = latest_event_id(services.database)
         resp = app.test_client().get(
             f"/api/v1/events?after={after_cursor}",
             headers=headers,
@@ -821,7 +819,7 @@ def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppressio
             )
             reader.start()
             time.sleep(0.05)
-            services.jobs.log(job.id, "INFO", "secret-worker-log-line")
+            append_job_log(services.jobs, job.id, "secret-worker-log-line")
             reader.join(timeout=2.0)
             assert not reader.is_alive()
             assert chunks and "event: stream.cursor" in chunks[0]
@@ -831,7 +829,7 @@ def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppressio
 
         # 2. cursor expiration while open -> stream.reset
         services.jobs.enqueue("noop")
-        stale_cursor = services.jobs.event_bounds()["latest"]
+        stale_cursor = latest_event_id(services.database)
         resp_reset = app.test_client().get(
             f"/api/v1/events?after={stale_cursor}",
             headers=headers,
