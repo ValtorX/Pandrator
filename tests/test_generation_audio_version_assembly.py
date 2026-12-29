@@ -222,7 +222,7 @@ def test_missing_baseline_or_artifact_rejects(rig, side):
             )
             .values(before_take_id=None, generated_take_id=None)
         )
-    with pytest.raises(ValueError, match="complete baseline"):
+    with pytest.raises(ValueError, match="no recording of passage"):
         queue(rig, side)
 
 

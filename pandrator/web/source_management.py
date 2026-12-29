@@ -322,16 +322,18 @@ def _extract_comparable_text(
         return None
     try:
         if extension == ".txt":
-            text = path.read_text(encoding="utf-8-sig")
+            from pandrator.logic.text_reading import read_text_file
+
+            text = read_text_file(path).text
         elif extension == ".epub":
             from pandrator.logic import file_handler
 
-            text = file_handler.extract_text_from_epub(
+            text, _ = file_handler.extract_text_from_epub_with_left_out(
                 str(path),
                 remove_footnotes=bool(settings.get("remove_footnotes", False)),
                 filter_citations=bool(settings.get("filter_citations", True)),
-                epub_table_mode=settings.get("epub_table_mode", "headers"),
-                epub_image_mode=settings.get("epub_image_mode", "descriptions"),
+                epub_table_mode=settings.get("epub_table_mode", "rows"),
+                epub_image_mode=settings.get("epub_image_mode", "skip"),
             )
         elif extension == ".pdf":
             if path.suffix.lower() != ".pdf":

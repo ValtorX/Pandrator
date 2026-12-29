@@ -5,12 +5,12 @@ from unittest.mock import patch
 
 from ebooklib import epub
 
-from pandrator.logic.source_cleaning.deterministic import extract_clean_epub
 from pandrator.logic.source_cleaning.deterministic.parser import (
     EPUBHTMLParser,
     unpack_epub_structure,
 )
 from pandrator.logic.text_preprocessor import preprocess_text
+from tests.epub_text import extract_clean_epub
 
 CHAPTER_BODY = """
   <div id="chapter-wrapper">

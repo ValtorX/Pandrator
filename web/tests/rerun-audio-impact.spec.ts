@@ -231,7 +231,7 @@ test('a counted re-run posts no settings, so it resolves the counted ones', asyn
   expect(bodies).toEqual([{}]);
 });
 
-test('settings mismatch dialog shows Segment narration labels and disables actions while run is pending', async ({
+test('settings mismatch dialog names the changed setting and starts one run', async ({
   page
 }) => {
   await login(page);
@@ -333,19 +333,16 @@ test('settings mismatch dialog shows Segment narration labels and disables actio
   });
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText('Segment narration');
-  await expect(dialog).toContainText('Join short paragraphs (words): 0 → 2');
+  await expect(dialog).toContainText(
+    'Changed since: join short paragraphs (words)'
+  );
 
   const refreshBtn = dialog.getByRole('button', { name: 'Refresh text first' });
-  const reuseBtn = dialog.getByRole('button', {
-    name: 'Generate with selected text'
-  });
   await refreshBtn.click();
   await expect.poll(() => runPosts.length).toBe(1);
-  await expect(refreshBtn).toBeDisabled();
-  await expect(reuseBtn).toBeDisabled();
-  await reuseBtn.click({ force: true });
+  await expect(dialog).toBeHidden();
+  await expect(genCard.getByRole('button', { name: 'Retry' })).toBeDisabled();
 
   runReply.release();
-  await expect(dialog).toBeHidden();
   expect(runPosts).toHaveLength(1);
 });

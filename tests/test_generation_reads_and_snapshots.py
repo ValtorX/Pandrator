@@ -1138,7 +1138,7 @@ def test_r7_scheduling_avoids_json_extract_and_blob_decodes_including_before_upd
         stmts, listener = _capture_sql(database.engine)
         try:
             with database.immediate_session() as session:
-                batons = regeneration_baton_descendants(session, root_id)
+                batons = regeneration_baton_descendants(session, root_id, env["session_id"])
                 assert [r.id for r in batons] == [child_id]
 
                 child_row = session.get(

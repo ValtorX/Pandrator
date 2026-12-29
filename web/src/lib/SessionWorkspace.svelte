@@ -15,7 +15,9 @@
   import WorkflowStageCard from './WorkflowStageCard.svelte';
   import SpeechPlanPicker from './SpeechPlanPicker.svelte';
   import TranslateIntoDialog from './TranslateIntoDialog.svelte';
-  import { translatesNothing } from './language-registry';
+  import { languageLabel, translatesNothing } from './language-registry';
+  import ChoiceDialog from './ChoiceDialog.svelte';
+  import { cleanedText, leftOutSummary } from './left-out';
   import WorkflowRunDialogs from './WorkflowRunDialogs.svelte';
   import GenerationStartDialog from './GenerationStartDialog.svelte';
   import GuidedTour from './GuidedTour.svelte';
@@ -23,7 +25,14 @@
   import { useSessionContext } from './session-context';
   import SpeechPlanSettings from './SpeechPlanSettings.svelte';
   import StageSettingsDialog from './StageSettingsDialog.svelte';
-  import { errorMessage, isConflict, needsVoiceChoice } from './errors';
+  import {
+    errorMessage,
+    isConflict,
+    needsVoiceChoice,
+    outdatedBlockSettings,
+    voiceToConfirm,
+    type VoiceQuestion
+  } from './errors';
   import { useProjectInterface } from './project-interface.svelte';
   import { jobApi, sessionApi } from './domain-api';
   import type {
@@ -214,6 +223,13 @@
   async function generateSelectedPlan(staleOnly = false) {
     if (planBusy) return;
     const chosen = speechPlan?.selected_revision_id;
+    // The dialog takes the plan that is shown, which a refresh can change meanwhile.
+    const stillChosen = () => {
+      if (!chosen || speechPlan?.selected_revision_id !== chosen)
+        throw new Error(
+          'The selected speech plan changed. Review its selection before generating.'
+        );
+    };
     planActions += 1;
     planBusy = true;
     error = '';
@@ -222,10 +238,7 @@
       const request = ++planRequest;
       const current = await speechPlanState(session.id, { summary: true });
       if (request === planRequest) speechPlan = current;
-      if (!chosen || current.selected_revision_id !== chosen)
-        throw new Error(
-          'The selected speech plan changed. Review its selection before generating.'
-        );
+      stillChosen();
       if (!current.can_generate)
         throw new Error(
           current.warning ||
@@ -234,6 +247,7 @@
         );
       const serviceProblem = await generationServiceProblem();
       if (serviceProblem) throw new Error(serviceProblem);
+      stillChosen();
       // Full-run starts always go through the explicit choice dialog: the
       // dialog previews the selection read-only and starts only on confirm.
       // The stale entry point preselects refresh; the run entry point
@@ -458,7 +472,8 @@
     stage: Stage,
     confirmed = false,
     reuseStages: string[] | null = null,
-    serviceChecked = false
+    serviceChecked = false,
+    rerunStages: string[] = []
   ) {
     if (stage.key === 'edit_media') {
       location.href = `/sessions/${session.id}/edit`;
@@ -483,7 +498,7 @@
     }
     runPending = true;
     try {
-      await sendRun(stage, confirmed, reuseStages, serviceChecked);
+      await sendRun(stage, confirmed, reuseStages, serviceChecked, rerunStages);
     } finally {
       runPending = false;
     }
@@ -493,7 +508,8 @@
     stage: Stage,
     confirmed: boolean,
     reuseStages: string[] | null,
-    serviceChecked: boolean
+    serviceChecked: boolean,
+    rerunStages: string[]
   ) {
     if (stage.key === 'generate_audio' && !serviceChecked) {
       const serviceProblem = await generationServiceProblem();
@@ -540,16 +556,63 @@
     }
     try {
       // The server takes the saved settings: a copy kept here could be older.
-      const body =
-        stage.key === 'generate_audio' && reuseStages?.length
-          ? { reuse_stages: reuseStages }
-          : {};
+      const body: Record<string, unknown> = {};
+      if (stage.key === 'generate_audio') {
+        body.ask_about_voice = true;
+        if (reuseStages?.length) body.reuse_stages = reuseStages;
+        if (rerunStages.length) body.rerun_stages = rerunStages;
+      }
       await sessionApi.runStage(session.id, stage.key, body);
       await load();
     } catch (caught) {
+      const changed = outdatedBlockSettings(caught);
+      if (changed) {
+        // An edited or reviewed plan is not cut again without a word.
+        pendingSettingsMismatch = {
+          stage,
+          mismatches: [
+            {
+              stage: 'prepare_text',
+              changed_fields: changed,
+              reasons: ['settings_changed']
+            }
+          ]
+        };
+        return;
+      }
+      const question = voiceToConfirm(caught);
+      if (question) {
+        voiceQuestion = {
+          ...question,
+          again: [stage, true, reuseStages ?? [], true, rerunStages]
+        };
+        return;
+      }
       error = errorMessage(caught);
       if (needsVoiceChoice(caught)) voiceChoiceError = error;
     }
+  }
+
+  // A dub in another language would speak with the voice of the defaults.
+  let voiceQuestion = $state<
+    (VoiceQuestion & { again: Parameters<typeof startStage> }) | null
+  >(null);
+  async function keepVoice() {
+    if (!voiceQuestion) return;
+    const { route, again } = voiceQuestion;
+    voiceQuestion = null;
+    try {
+      // Now it is the project's own choice, and nobody is asked again.
+      await persistSection(
+        'tts',
+        Object.fromEntries(Object.entries(route).filter(([, value]) => value))
+      );
+      settingsSaved += 1;
+    } catch (caught) {
+      error = errorMessage(caught);
+      return;
+    }
+    await run(...again);
   }
 
   // A project made without a translation has only the program's default
@@ -1249,6 +1312,7 @@
     <SessionSourceCard
       compact={simpleMode || Boolean(sourceCardStage)}
       {simpleMode}
+      leftOut={leftOutSummary(cleanedText(snapshot?.stages)?.metadata_json)}
       sessionId={session.id}
       refreshKey={JSON.stringify([
         session.revision,
@@ -1494,6 +1558,29 @@
     }}
   />{/if}
 
+{#if voiceQuestion}
+  {@const voice = voiceQuestion.route.voice ?? ''}
+  <ChoiceDialog
+    title={`Which voice speaks ${languageLabel(voiceQuestion.language)}?`}
+    description={`${
+      voice && !/^[0-9a-f-]{32,36}$/i.test(voice)
+        ? `The voice ${voice} was taken over from your defaults.`
+        : 'The voice was taken over from your defaults.'
+    } Pandrator does not know whether it speaks ${languageLabel(voiceQuestion.language)}.`}
+    oncancel={() => (voiceQuestion = null)}
+    choices={[
+      { label: 'Keep this one', onselect: keepVoice },
+      {
+        label: 'Choose a voice',
+        primary: true,
+        onselect: () => {
+          location.href = `/sessions/${session.id}/voice`;
+        }
+      }
+    ]}
+  />
+{/if}
+
 <WorkflowRunDialogs
   {pendingRun}
   {runPending}
@@ -1507,22 +1594,25 @@
     await run(stage, true);
   }}
   onreuse={async (pending) => {
-    try {
-      await run(
-        pending.stage,
-        true,
-        pending.mismatches.map((item) => item.stage)
-      );
-    } finally {
-      pendingSettingsMismatch = null;
-    }
+    // Closed first: the server may refuse this start too and ask again.
+    pendingSettingsMismatch = null;
+    await run(
+      pending.stage,
+      true,
+      pending.mismatches.map((item) => item.stage)
+    );
   }}
   onrefresh={async (pending) => {
-    try {
-      await run(pending.stage, true, []);
-    } finally {
-      pendingSettingsMismatch = null;
-    }
+    pendingSettingsMismatch = null;
+    await run(
+      pending.stage,
+      true,
+      [],
+      false,
+      pending.mismatches.some((item) => item.stage === 'prepare_text')
+        ? ['prepare_text']
+        : []
+    );
   }}
 />
 

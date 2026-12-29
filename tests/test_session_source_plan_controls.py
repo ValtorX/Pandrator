@@ -1457,8 +1457,8 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
 
         with patch.object(
             file_handler,
-            "extract_text_from_epub",
-            wraps=file_handler.extract_text_from_epub,
+            "extract_text_from_epub_with_left_out",
+            wraps=file_handler.extract_text_from_epub_with_left_out,
         ) as spy:
             changed = self._change(
                 book["base"], replacement["source_asset_id"], preview=preview
@@ -1590,7 +1590,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         real_session = self.services.database.session
         real_snapshot = self.services.database.snapshot_session
         real_immediate = self.services.database.immediate_session
-        real_extract = file_handler.extract_text_from_epub
+        real_extract = file_handler.extract_text_from_epub_with_left_out
 
         @contextmanager
         def tracked_session():
@@ -1642,7 +1642,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             ),
             patch.object(
                 file_handler,
-                "extract_text_from_epub",
+                "extract_text_from_epub_with_left_out",
                 side_effect=tracked_extract,
             ) as spy,
         ):

@@ -214,6 +214,7 @@ from .source_cleaning_dispatch import (
     SourceCleaningDispatchResultInput,
     SubmitSourceCleaningDispatchBatchInput,
 )
+from .source_left_out import SourceLeftOutInput
 from .speech_editor import ApplySpeechSelectionBatchInput, PreviewSpeechSelectionBatchInput
 from .speech_optimization_dispatch import (
     ClaimSpeechOptimizationDispatchBatchInput,
@@ -430,6 +431,7 @@ TOOL_INPUT_MODELS = (
     ReplaceSubtitleTextInput,
     PatchSubtitleCuesInput,
     PreviewSubtitlePassagesInput,
+    SourceLeftOutInput,
     PatchSubtitlePassagesInput,
     ImportSubtitlesInput,
     ListGenerationSegmentsInput,
@@ -475,6 +477,7 @@ __all__ = [
     "UserAccountChanges",
     "PatchSubtitlePassagesInput",
     "PreviewSubtitlePassagesInput",
+    "SourceLeftOutInput",
     "GetGenerationOperationInput", "GetGenerationRunCoverageInput",
     "ListPronunciationsInput", "CreatePronunciationInput",
     "UpdatePronunciationInput", "DeletePronunciationInput",

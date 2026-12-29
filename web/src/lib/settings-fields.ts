@@ -912,6 +912,8 @@ export function settingLabel(key: string): string {
     audiobook_dialogue_flow: 'Dialogue flow for new audiobooks',
     audiobook_short_paragraph_words: 'Join short paragraphs (words)',
     max_attempts: 'Maximum attempts per request',
+    pdf_remove_toc: 'Leave out the contents of a PDF',
+    pdf_remove_repeated_marginals: 'Leave out running heads of a PDF',
     retry_timeout_seconds: 'Retry time limit (seconds)',
     language_defaults: 'Automatic language limits',
     max_chars_per_line: 'Display units per line',

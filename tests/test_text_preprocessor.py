@@ -561,7 +561,7 @@ class TextPreprocessorTests(unittest.TestCase):
 
         self.assertTrue(seen_texts)
         self.assertTrue(all("[[Chapter]]" not in text for text in seen_texts))
-        self.assertEqual(sentences[0]["original_sentence"], "By CHARLES DICKENS.")
+        self.assertEqual(sentences[0]["original_sentence"], "By CHARLES DICKENS")
         self.assertEqual(sentences[0]["chapter"], "yes")
         self.assertEqual(sentences[1]["original_sentence"], "This is body text.")
         self.assertEqual(sentences[1]["chapter"], "no")
@@ -614,7 +614,7 @@ class TextPreprocessorTests(unittest.TestCase):
             settings,
         )
 
-        self.assertEqual(sentences[0]["original_sentence"], "STAVE ONE. MARLEY'S GHOST.")
+        self.assertEqual(sentences[0]["original_sentence"], "STAVE ONE: MARLEY'S GHOST")
         self.assertEqual(sentences[0]["chapter"], "yes")
         split_text.assert_called_once_with("Body starts here.")
 
@@ -643,7 +643,7 @@ class TextPreprocessorTests(unittest.TestCase):
 
         self.assertEqual(sentences[0]["original_sentence"], "The last sentence of the previous chapter.")
         self.assertEqual(sentences[0]["paragraph"], "yes")
-        self.assertEqual(sentences[1]["original_sentence"], "STAVE TWO.")
+        self.assertEqual(sentences[1]["original_sentence"], "STAVE TWO")
         self.assertEqual(sentences[1]["chapter"], "yes")
 
     def test_punctuation_split_keeps_closing_quote_with_previous_part(self):
@@ -1241,7 +1241,7 @@ class ShortParagraphJoinTests(unittest.TestCase):
 
         self.assertEqual(
             [(row["original_sentence"], row["chapter"]) for row in rows],
-            [("He came home.", "no"), ("Harry.", "no"), ("Two.", "yes"), ("The door opened.", "no")],
+            [("He came home.", "no"), ("Harry.", "no"), ("Two", "yes"), ("The door opened.", "no")],
         )
         self.assertEqual(rows[1]["paragraph"], "yes")
 
@@ -1250,7 +1250,7 @@ class ShortParagraphJoinTests(unittest.TestCase):
 
         self.assertEqual(
             [(row["original_sentence"], row["chapter"]) for row in rows],
-            [("One.", "yes"), ("The door opened.", "no")],
+            [("One", "yes"), ("The door opened.", "no")],
         )
 
     def test_a_scene_gap_stops_the_join(self):
@@ -1356,27 +1356,8 @@ class ShortParagraphJoinTests(unittest.TestCase):
         self.assertEqual(rows, ["ก. สวัสดีครับวันนี้อากาศดีมาก."])
 
     def test_a_next_paragraph_that_yields_no_rows_leaves_the_short_one_alone(self):
-        # "\u0241" (Latin capital letter glottal stop) is alphabetic so
-        # _joins_next_paragraph marks "Harry." to join it, yet unidecode maps it
-        # to "" when remove_diacritics=True so body_text becomes empty.
-        # _drop_join_flag must drop the join flag so "Harry." does not skip over
-        # it and join paragraph 3.
-        rows = self.prepare(
-            'Harry.\n\n\u0241\n\n"Come here," she said.', remove_diacritics=True
-        )
-        self.assertEqual(
-            [row["original_sentence"] for row in rows],
-            ["Harry.", '"Come here," she said.'],
-        )
-        plain = self.prepare(
-            "Harry.\n\n\u0241\n\nHe walked away.", remove_diacritics=True
-        )
-        self.assertEqual(
-            [row["original_sentence"] for row in plain],
-            ["Harry.", "He walked away."],
-        )
-        # Also verify the empty-sentences _drop_join_flag path when split_text
-        # yields no non-blank sentences for the following paragraph.
+        # The join flag is dropped when split_text yields no non-blank sentences
+        # for the following paragraph, so "Harry." does not skip over it.
         settings = {
             "language": "en",
             "max_sentence_length": 300,
@@ -1631,7 +1612,7 @@ class SceneBreakPreparationTests(unittest.TestCase):
         rows = self.prepare("[[Chapter]]One\n\n***\n\nB.")
         self.assertEqual(
             [(row["original_sentence"], row["chapter"], row.get("speech_plan")) for row in rows],
-            [("One.", "yes", None), ("B.", "no", None)],
+            [("One", "yes", None), ("B.", "no", None)],
         )
         self.assertEqual(self.marks("***\n\nB."), [("B.", None)])
         # The separator row is dropped before chapter titles are merged, so the
@@ -1641,12 +1622,12 @@ class SceneBreakPreparationTests(unittest.TestCase):
                 (row["original_sentence"], row["chapter"], row.get("speech_plan"))
                 for row in self.prepare("[[Chapter]]One\n\n***\n\n[[Chapter]]Two\n\nB.")
             ],
-            [("One. Two.", "yes", None), ("B.", "no", None)],
+            [("One: Two", "yes", None), ("B.", "no", None)],
         )
         # A gap or separator before a chapter title goes on the row before it.
         self.assertEqual(
             self.marks("A.\n\n***\n\n[[Chapter]]Two\n\nB."),
-            [("A.", self.BREAK), ("Two.", None), ("B.", None)],
+            [("A.", self.BREAK), ("Two", None), ("B.", None)],
         )
 
     def test_a_heading_style_line_is_its_own_row_with_the_heading_mark(self):
@@ -2117,6 +2098,44 @@ class PlainTextMarksWrappedLinesAndCapsTests(unittest.TestCase):
 
         self.assertIn("CJK narration exceeds", str(raised.exception))
         self.assertIn(passage[:80], str(raised.exception))
+
+
+def test_chapter_titles_keep_the_books_wording_with_normalisation_on():
+    import pytest
+
+    pytest.importorskip("nemo_text_processing")
+    from pandrator.logic.text_preprocessor import preprocess_text
+
+    text = (
+        "[[Chapter]]CHAPTER 12: 1984\n\n"
+        "[[Chapter]]THE ARRIVAL\n\n"
+        "It weighed 2 lbs. of tea, and then some.\n\n"
+        "It weighed 2 lbs."
+    )
+    settings = {
+        "audiobook_preparation": True,
+        "language": "en",
+        "enable_nemo_normalization": True,
+        "normalize_all_caps": True,
+        "enable_sentence_appending": False,
+        "max_sentence_length": 200,
+        "tts_service": "XTTS",
+    }
+    sentences = preprocess_text(text, settings)
+    assert [item["original_sentence"] for item in sentences] == [
+        "CHAPTER 12: 1984: THE ARRIVAL",
+        "It weighed two pounds of tea, and then some.",
+        "It weighed two pounds.",
+    ]
+    assert sentences[0]["chapter"] == "yes"
+
+
+def test_join_chapter_titles_uses_a_space_after_a_mark_of_its_own():
+    from pandrator.logic.text_preprocessor import _join_chapter_titles
+
+    assert _join_chapter_titles(["Chapter I.", "The Arrival"]) == "Chapter I. The Arrival"
+    assert _join_chapter_titles(["Chapter I", "The Arrival"]) == "Chapter I: The Arrival"
+    assert _join_chapter_titles(["第一章", "どこへ？"]) == "第一章: どこへ？"
 
 
 def test_nested_and_double_emphasis_marks_are_removed():

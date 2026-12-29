@@ -460,7 +460,16 @@ class WebWorkflowHandlerTests(unittest.TestCase):
         with self.database.session() as db:
             baseline = db.scalar(select(Artifact).where(Artifact.role == "extracted_text"))
             edges = set(db.execute(select(ArtifactEdge.parent_artifact_id, ArtifactEdge.child_artifact_id)).all())
-            self.assertEqual({(source.id, baseline.id), (source.id, clean.id), (baseline.id, clean.id)}, edges)
+            left_out = db.scalar(select(Artifact).where(Artifact.role == "left_out_list"))
+            self.assertEqual(
+                {
+                    (source.id, baseline.id),
+                    (source.id, clean.id),
+                    (baseline.id, clean.id),
+                    (clean.id, left_out.id),
+                },
+                edges,
+            )
         self.assertEqual(source_bytes, self.artifacts.resolve(baseline.id)[1].read_bytes())
 
     def test_prepare_text_uses_overridden_store_and_captured_progress_callback(self):
@@ -546,7 +555,7 @@ class WebWorkflowHandlerTests(unittest.TestCase):
 
     def test_prepared_narration_with_old_text_settings_stays_current(self):
         from pandrator.web.jobs import JobQueue
-        from pandrator.web.workflow_source import PREPARATION_SETTINGS_KEY
+        from pandrator.web.speech_plan_state import PREPARATION_SETTINGS_KEY
         from pandrator.web.workflows import WorkflowService
 
         source_path = self.session_dir / "legacy-text-settings.txt"
@@ -2302,13 +2311,15 @@ class WebWorkflowHandlerTests(unittest.TestCase):
                 self.assertEqual(plan.active_revision_id, revision.id)
                 frozen = run.settings_snapshot_json
                 self.assertEqual(revision.id, frozen["speech_plan_revision_id"])
-                self.assertEqual(bool(run_ids), bool(frozen.get("speech_plan_frozen")))
+                # Naming a revision guards against concurrent edits; it does not
+                # freeze an unedited, unreviewed plan. The second start names it.
+                self.assertNotIn("speech_plan_frozen", frozen)
+                self.assertEqual(
+                    plan_signature(db, revision.id) if run_ids else None,
+                    frozen.get("speech_plan_signature"),
+                )
                 self.assertEqual(len(run_ids) + 1, run.sequence_number)
                 revision_ids.append(revision.id)
-                if run_ids:
-                    self.assertEqual(plan_signature(db, revision.id), frozen["speech_plan_signature"])
-                else:
-                    self.assertNotIn("speech_plan_signature", frozen)
                 self.assertEqual(source.id, frozen["source_artifact_id"])
                 self.assertEqual("fr", frozen["tts"]["language"])
                 self.assertEqual(7, frozen["audio"]["fade_in_ms"])
@@ -2800,7 +2811,7 @@ class WebWorkflowHandlerTests(unittest.TestCase):
         return calls
 
     def _record_freeze(self):
-        """Record, for each freeze, a pre-freeze copy of the snapshot and the explicit flag."""
+        """Record, for each freeze, a pre-freeze copy of the snapshot and the guard flag."""
         from pandrator.web import speech_plan_workspace
 
         original = speech_plan_workspace.freeze_speech_snapshot
@@ -2809,7 +2820,7 @@ class WebWorkflowHandlerTests(unittest.TestCase):
         def recording(session, revision_id, snapshot, *args, **kwargs):
             recorded.append({
                 "revision_id": revision_id, "snapshot": deepcopy(snapshot),
-                "explicit": kwargs.get("explicit"),
+                "guard_revision": kwargs.get("guard_revision"),
             })
             return original(session, revision_id, snapshot, *args, **kwargs)
 
@@ -2921,19 +2932,20 @@ class WebWorkflowHandlerTests(unittest.TestCase):
         self.assertIn("no longer available", str(raised.exception))
         self.assertEqual(0, self._run_count())
 
-    def _assert_stored_like_single_writer(self, payload, explicit):
+    def _assert_stored_like_single_writer(self, payload, guard_revision):
         """Start the route, then rebuild its run in the old order from the pre-freeze snapshot.
 
         The old order is freeze, identities and hash inside one writer. The reference starts
-        from the snapshot the route passed into the freeze, with the expected ``explicit``.
+        from the snapshot the route passed into the freeze, with the expected ``guard_revision``.
         """
         from pandrator.web.generation_audio_identity import plan_audio_identities
+        from pandrator.web.generation_edit_audio import capture_selection_guards
         from pandrator.web.speech_plan_workspace import freeze_speech_snapshot
 
         recorded = self._record_freeze()
         self._start_reviewable(payload)
         self.assertEqual(1, len(recorded))
-        self.assertIs(explicit, recorded[0]["explicit"])
+        self.assertIs(guard_revision, recorded[0]["guard_revision"])
         with self.database.session() as db:
             run = db.scalar(select(GenerationRun))
             self.assertEqual(recorded[0]["revision_id"], run.plan_revision_id)
@@ -2944,10 +2956,13 @@ class WebWorkflowHandlerTests(unittest.TestCase):
         self.assertNotIn("generation_audio_identities", reference)
         with self.database.immediate_session() as session:
             freeze_speech_snapshot(
-                session, recorded[0]["revision_id"], reference, explicit=explicit
+                session, recorded[0]["revision_id"], reference, guard_revision=guard_revision
             )
             reference["generation_audio_identities"] = plan_audio_identities(
                 session, recorded[0]["revision_id"], reference
+            )
+            reference["generation_selection_guards"] = capture_selection_guards(
+                session, recorded[0]["revision_id"]
             )
         self.assertTrue(stored["generation_audio_identities"])
         self.assertEqual(reference, stored)
@@ -2960,12 +2975,12 @@ class WebWorkflowHandlerTests(unittest.TestCase):
 
     def test_reviewable_start_stores_what_the_single_writer_order_stored(self):
         payload, _revision_id = self._reviewable_plan_payload()
-        with self.subTest(source="json", explicit=True):
-            self._assert_stored_like_single_writer(payload, explicit=True)
-        with self.subTest(source="json", explicit=False):
+        with self.subTest(source="json", guard_revision=True):
+            self._assert_stored_like_single_writer(payload, guard_revision=True)
+        with self.subTest(source="json", guard_revision=False):
             implicit = {k: v for k, v in payload.items() if k != "speech_plan_revision_id"}
-            self._assert_stored_like_single_writer(implicit, explicit=False)
-        with self.subTest(source="srt", explicit=False):
+            self._assert_stored_like_single_writer(implicit, guard_revision=False)
+        with self.subTest(source="srt", guard_revision=False):
             srt = self.session_dir / "reviewable-start-source.srt"
             srt.write_text(
                 "1\n00:00:00,000 --> 00:00:02,000\nFirst cue.\n\n"
@@ -2978,7 +2993,7 @@ class WebWorkflowHandlerTests(unittest.TestCase):
             self._assert_stored_like_single_writer({
                 "session_id": self.session.id, "source_artifact_id": source.id,
                 "settings": {"service": "XTTS", "language": "en"},
-            }, explicit=False)
+            }, guard_revision=False)
 
     def test_reviewable_start_preserves_completed_run_after_reporting_failure(self):
         path, source_bytes, source = self._reviewable_start_source()
@@ -4793,7 +4808,7 @@ A single reviewed cue.
         observed = {}
 
         def progress(_value, detail=None):
-            if detail == "Generated segment 1 of 1":
+            if detail == "Generated passage 1 of 1":
                 generation.cancel(run_id)
                 with self.database.session() as db:
                     observed["updated_at"] = db.get(GenerationRun, run_id).updated_at
@@ -4870,7 +4885,7 @@ A single reviewed cue.
         observed = {}
 
         def progress(_value, detail=None):
-            if detail == "Generated segment 1 of 1":
+            if detail == "Generated passage 1 of 1":
                 response = (
                     service.request_pause(run_id) if action == "pause" else service.cancel(run_id)
                 )
@@ -5093,7 +5108,7 @@ A single reviewed cue.
         observed = {}
 
         def progress(_value, detail=None):
-            if detail == "Generated segment 1 of 2":
+            if detail == "Generated passage 1 of 2":
                 with self.database.session() as db:
                     segment = plan_blocks.block_by_id(db, segment_ids[0])
                     take = db.scalar(select(AudioTake).where(
@@ -5174,9 +5189,9 @@ A single reviewed cue.
             )
 
         self.assertEqual("completed", result["status"])
-        self.assertEqual(0.0, next(value for value, detail in updates if detail == "Generating speech: 1 of 2"))
-        self.assertEqual(0.5, next(value for value, detail in updates if detail == "Generated segment 1 of 2"))
-        self.assertEqual(1.0, next(value for value, detail in updates if detail == "Generated segment 2 of 2"))
+        self.assertEqual(0.0, next(value for value, detail in updates if detail == "Generating speech: passage 1 of 2"))
+        self.assertEqual(0.5, next(value for value, detail in updates if detail == "Generated passage 1 of 2"))
+        self.assertEqual(1.0, next(value for value, detail in updates if detail == "Generated passage 2 of 2"))
 
     def test_generation_streams_negotiated_batches_and_commits_each_take_in_order(self):
         revision_id, segment_ids = self.handlers._store_generation_plan(
