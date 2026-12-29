@@ -12,7 +12,7 @@ import json
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Any
 
 from . import audio_cpp_yue2_adapter as yue2_adapter
@@ -369,37 +369,11 @@ def _validate_generation_layout(
         )
 
 
-def _unavailable_reason(row: dict[str, Any]) -> str:
-    availability = row.get("availability")
-    availability = availability if isinstance(availability, dict) else {}
-    missing = availability.get("missing_files")
-    manifest = row.get("weight_manifest")
-    manifest = manifest if isinstance(manifest, dict) else {}
-    files = manifest.get("files")
-    unhashed = (
-        [
-            item.get("path", "unknown")
-            for item in files
-            if isinstance(files, list) and isinstance(item, dict)
-            if not isinstance(item.get("sha256"), str)
-            or not _SHA256_RE.fullmatch(item.get("sha256", ""))
-        ]
-        if isinstance(files, list)
-        else []
-    )
-    details: list[str] = []
-    if isinstance(missing, list) and missing:
-        details.append("missing files: " + ", ".join(str(item) for item in missing[:4]))
-    if unhashed:
-        details.append("files without SHA-256 pins: " + ", ".join(unhashed[:4]))
-    if not details:
-        details.append("the inventory does not verify the complete model package")
-    return "Unavailable because " + "; ".join(details) + "."
 
 
 def build_registry(
     inventory: dict[str, Any],
-) -> tuple[dict[str, ModelSpec], list[dict[str, str | bool]]]:
+) -> dict[str, ModelSpec]:
     """Build a registry from inventory data, rejecting unsafe eligible rows."""
 
     if not isinstance(inventory, dict) or not isinstance(inventory.get("packages"), list):
@@ -413,7 +387,6 @@ def build_registry(
         if isinstance(family, dict) and isinstance(family.get("id"), str)
     }
     models: dict[str, ModelSpec] = {}
-    unavailable: list[dict[str, str | bool]] = []
     for row in inventory["packages"]:
         if not isinstance(row, dict):
             continue
@@ -559,13 +532,12 @@ def build_registry(
             "Pinned inventory is missing verified Yue 2 or MiniMax H3 packages: "
             + ", ".join(sorted(missing_generation_ids))
         )
-    return models, sorted(unavailable, key=lambda item: item["id"])
+    return models
 
 
-def _load_inventory(path: Path | None = None) -> dict[str, Any]:
-    inventory_path = path or Path(__file__).with_name("audio_cpp_inventory.json")
+def _load_inventory() -> dict[str, Any]:
     try:
-        loaded = json.loads(inventory_path.read_text(encoding="utf-8"))
+        loaded = _shared_inventory()
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError("Could not read the pinned audio.cpp model inventory.") from error
     if not isinstance(loaded, dict):
@@ -574,19 +546,13 @@ def _load_inventory(path: Path | None = None) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
-def _registry() -> tuple[dict[str, ModelSpec], list[dict[str, str | bool]]]:
-    try:
-        loaded = _shared_inventory()
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError("Could not read the pinned audio.cpp model inventory.") from error
-    if not isinstance(loaded, dict):
-        raise ValueError("Pinned audio.cpp model inventory must be an object.")
-    return build_registry(loaded)
+def _registry() -> dict[str, ModelSpec]:
+    return build_registry(_load_inventory())
 
 
 @lru_cache(maxsize=1)
 def model_ids() -> tuple[str, ...]:
-    models, _ = _registry()
+    models = _registry()
     return tuple(
         sorted(
             models,
@@ -600,7 +566,7 @@ def model_ids() -> tuple[str, ...]:
 
 
 def get_model(model_id: str) -> ModelSpec:
-    models, _ = _registry()
+    models = _registry()
     try:
         return models[model_id]
     except KeyError:
@@ -611,9 +577,6 @@ def all_models() -> tuple[ModelSpec, ...]:
     return tuple(get_model(model_id) for model_id in model_ids())
 
 
-def unavailable_models() -> list[dict[str, str | bool]]:
-    _, unavailable = _registry()
-    return [dict(item) for item in unavailable]
 
 
 def seed_maximum(model_id: str) -> int:

@@ -14,8 +14,9 @@ from typing import Any
 import pandrator.logic.dubbing.cloud_stt as cloud_stt
 
 from ..cancellable_process import ProcessCancelled, run_cancellable
+from ..job_failures import without_ffmpeg_banner
 from ..media_input_policy import LOCAL_MEDIA_INPUT_OPTIONS
-from ..source_media import is_audio_source
+from ..timeline_audio import timeline_audio_filter, timeline_video_null_output
 from .crispasr import CrispASRTranscriptionResult, _BeforeIoOptions, transcribe
 from .srt_utils import renumber_subtitles
 from .subtitle_finalization import compose_from_transcript_json
@@ -24,11 +25,8 @@ logger = logging.getLogger(__name__)
 
 
 def _vocal_isolation_choice(settings: dict) -> str:
-    try:
-        from .qwen_asr import normalize_vocal_isolation
-    except ImportError:
-        raw = str(settings.get("transcription_vocal_isolation") or "off").strip().lower()
-        return "off" if raw in {"", "off", "none", "disabled"} else raw
+    from .qwen_asr import normalize_vocal_isolation
+
     return normalize_vocal_isolation(settings.get("transcription_vocal_isolation"))
 
 
@@ -98,15 +96,7 @@ def apply_vocal_isolation(
         return str(audio_path), None
     if cancel_event is not None and cancel_event.is_set():
         raise ProcessCancelled("Transcription was canceled.")
-    try:
-        from ..audio_cpp_processing import isolate_vocals
-    except ImportError as error:
-        raise QwenASRError(
-            "transcription_vocal_isolation="
-            f"{choice} was explicitly selected, but the shared native helper "
-            "(pandrator.logic.audio_cpp_processing.isolate_vocals) is not "
-            "installed yet. Refusing to silently transcribe the unprocessed mix."
-        ) from error
+    from ..audio_cpp_processing import isolate_vocals
     session_path = Path(session_dir)
     session_path.mkdir(parents=True, exist_ok=True)
     raw_output = session_path / f"{source_name}_vocals_raw.wav"
@@ -171,7 +161,7 @@ def apply_vocal_isolation(
     except subprocess.CalledProcessError as error:
         raise QwenASRError(
             "FFmpeg failed to normalize the isolated vocals: "
-            f"{safe_decode(getattr(error, 'stderr', None))}"
+            f"{without_ffmpeg_banner(safe_decode(error.stderr))}"
         ) from error
     if progress is not None:
         progress(0.22, "Vocals isolated for transcription")
@@ -223,6 +213,8 @@ def extract_audio(
         *LOCAL_MEDIA_INPUT_OPTIONS,
         "-i",
         str(source_path),
+        "-map",
+        "0:a:0",
         "-vn",
         "-acodec",
         "pcm_s16le",
@@ -231,9 +223,10 @@ def extract_audio(
         "-ac",
         "1",
         "-af",
-        "aresample,loudnorm",
+        timeline_audio_filter("loudnorm"),
         "-y",
         str(audio_path),
+        *timeline_video_null_output(source_path),
     ]
     try:
         if cancel_event is not None and run_func is subprocess.run:
@@ -247,7 +240,7 @@ def extract_audio(
             result = run_func(command, check=True, capture_output=True)
     except subprocess.CalledProcessError as error:
         raise ExternalToolError(
-            f"FFmpeg failed to extract audio: {safe_decode(getattr(error, 'stderr', None))}"
+            f"FFmpeg failed to extract audio: {without_ffmpeg_banner(safe_decode(error.stderr))}"
         ) from error
     if getattr(result, "stderr", None):
         logger.debug(
@@ -316,6 +309,8 @@ def extract_audio_excerpt(
         seconds(lead),
         "-t",
         seconds(duration),
+        "-map",
+        "0:a:0",
         "-vn",
         "-acodec",
         "pcm_s16le",
@@ -324,9 +319,12 @@ def extract_audio_excerpt(
         "-ac",
         "1",
         "-af",
-        "aresample,loudnorm",
+        timeline_audio_filter("loudnorm"),
         "-y",
         str(output_path),
+        *timeline_video_null_output(
+            source_path, limit_seconds=(lead + duration) / 1000
+        ),
     ]
     try:
         if cancel_event is not None and run_func is subprocess.run:
@@ -343,7 +341,7 @@ def extract_audio_excerpt(
             result = run_func(command, check=True, capture_output=True)
     except subprocess.CalledProcessError as error:
         raise ExternalToolError(
-            f"FFmpeg failed to extract audio excerpt: {safe_decode(getattr(error, 'stderr', None))}"
+            f"FFmpeg failed to extract audio excerpt: {without_ffmpeg_banner(safe_decode(error.stderr))}"
         ) from error
     except OSError as error:
         raise ExternalToolError(f"FFmpeg could not be started: {error}") from error
@@ -505,6 +503,7 @@ def _language_check_metadata(
     cancel_event: threading.Event | None,
     detector: Any,
     detector_unavailable: str | None,
+    used: str | None = None,
 ) -> dict[str, Any]:
     """Detect the language across a finished transcript; never fails the run."""
 
@@ -521,7 +520,7 @@ def _language_check_metadata(
         )
         windows = select_language_check_windows(spans, duration_ms)
         if not windows:
-            return summarize_language_check([])
+            return summarize_language_check([], used=used)
         if detector is None:
             return {
                 "status": "unavailable",
@@ -561,7 +560,7 @@ def _language_check_metadata(
         logger.info("Language check unavailable: every window failed")
         block = {"status": "unavailable", "reason": "language_detection_failed"}
     else:
-        block = summarize_language_check(results)
+        block = summarize_language_check(results, used=used)
     if skipped:
         block["skipped_windows"] = skipped
     if block.get("message"):
@@ -642,8 +641,6 @@ def transcribe_source_file_with_metadata(
         )
     if progress_callback is not None:
         progress_callback(0.18, "Source audio normalized")
-    if is_audio_source(str(source_path)):
-        logger.info("Normalized audio source for transcription: %s", audio_path)
     # Optional vocal isolation runs on a derivative only; the normalized
     # original above is retained for playback/export.
     if before_io is not None:
@@ -728,10 +725,6 @@ def transcribe_source_file_with_metadata(
         progress_callback(0.22, "Running speech recognition")
     if cancel_event is not None and cancel_event.is_set():
         raise ProcessCancelled("Transcription was canceled.")
-    # A request/session alias keeps compatibility with callers that already
-    # inject a transport function while making the cloud boundary explicit.
-    cloud_request_func = cloud_request_func or _legacy_kwargs.pop("request_func", None)
-    cloud_session = cloud_session or _legacy_kwargs.pop("session", None)
     if before_io is not None:
         before_io()
     if cloud_stt.is_cloud_stt_engine(configured_engine):
@@ -742,6 +735,12 @@ def transcribe_source_file_with_metadata(
             settings=resolved_settings,
             request_func=cloud_request_func,
             session=cloud_session,
+            cancel_event=cancel_event,
+            progress_callback=(
+                (lambda v, d=None: progress_callback(0.22 + 0.60 * v, d))
+                if progress_callback is not None
+                else None
+            ),
             **hook_options,
         )
     elif configured_engine == "qwen3":
@@ -778,6 +777,12 @@ def transcribe_source_file_with_metadata(
             run_func=run_func,
             cancel_event=cancel_event,
             require_word_timestamps=require_word_timestamps,
+            progress_callback=(
+                # It reports its downloads only; the recognition comes after them.
+                (lambda v, d=None: progress_callback(0.22 + 0.20 * v, d))
+                if progress_callback is not None
+                else None
+            ),
             **hook_options,
         )
     # Freeze the route before language-aware subtitle composition. Native
@@ -811,6 +816,7 @@ def transcribe_source_file_with_metadata(
             cancel_event=cancel_event,
             detector=detector,
             detector_unavailable=detector_unavailable,
+            used=effective_language,
         )
     if not isinstance(payload.get("metadata"), dict):
         payload["metadata"] = {}
@@ -878,19 +884,12 @@ def transcribe_source_file_with_metadata(
     )
 
 
-def transcribe_source_file(*args, **kwargs) -> str:
-    return transcribe_source_file_with_metadata(*args, **kwargs).srt_path
-
-
-def postprocess_transcribed_srt(
-    srt_path: str | os.PathLike[str], *, merge_threshold: int = 250
-) -> str:
+def postprocess_transcribed_srt(srt_path: str | os.PathLike[str]) -> str:
     """Normalize cue numbering without applying TTS-oriented merge heuristics.
 
-    ``merge_threshold`` remains accepted for compatibility with callers from the
-    Qt application. CrispASR word timings are composed directly into final
-    reading-oriented cues, so merging them afterwards could violate line and
-    reading-speed limits.
+    CrispASR word timings are composed directly into final reading-oriented
+    cues, so merging them afterwards could violate line and reading-speed
+    limits.
     """
     path = Path(srt_path)
     content = path.read_text(encoding="utf-8-sig")
@@ -900,7 +899,3 @@ def postprocess_transcribed_srt(
     output_path = path.with_name(f"{path.stem}_normalized{path.suffix}")
     output_path.write_text(renumbered, encoding="utf-8")
     return str(output_path)
-
-
-def transcribe_video_file(session_dir, video_file, settings, **kwargs) -> str:
-    return transcribe_source_file(session_dir, video_file, settings, **kwargs)

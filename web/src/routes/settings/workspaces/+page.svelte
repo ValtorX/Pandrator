@@ -184,7 +184,7 @@
   {:else}
     {#if error}<p
         role="alert"
-        class="rounded-xl border border-red-500/30 p-3 text-sm text-red-500"
+        class="rounded-xl border border-[var(--danger)]/40 p-3 text-sm text-[var(--danger)]"
       >
         {error}
       </p>{/if}
@@ -247,7 +247,7 @@
       >
         <label class="min-w-48 flex-1 text-sm font-semibold"
           >Workspace name<input
-            class="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 mt-2 w-full"
+            class="input mt-2 w-full"
             bind:value={name}
             maxlength="255"
             required
@@ -267,7 +267,7 @@
         >Manage workspace</label
       ><select
         id="managed-workspace"
-        class="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 mt-2 w-full"
+        class="input mt-2 w-full"
         value={workspace?.id ?? ''}
         onchange={select}
         disabled={busy || loading}
@@ -350,7 +350,17 @@
                       disabled={busy}
                       onclick={() => {
                         const current = workspace;
-                        if (current)
+                        // Nobody can give the role back to oneself.
+                        const givingUp =
+                          member.role === 'manager' &&
+                          member.user_id === appState.principal?.user_id;
+                        if (
+                          current &&
+                          (!givingUp ||
+                            confirm(
+                              'Make yourself a Member? You can no longer invite people or change this workspace, and only another Manager can give the role back.'
+                            ))
+                        )
                           void run(
                             () =>
                               workspaceApi.setRole(
@@ -403,7 +413,7 @@
               >
                 <label class="flex-1 text-sm"
                   >Name or login<input
-                    class="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 mt-2 w-full"
+                    class="input mt-2 w-full"
                     bind:value={query}
                     minlength="2"
                     maxlength="64"
@@ -435,7 +445,7 @@
                 >
                   <label class="flex-1 text-sm"
                     >User<select
-                      class="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 mt-2 w-full"
+                      class="input mt-2 w-full"
                       bind:value={selectedUser}
                       required
                       ><option value="">Choose a user</option
@@ -444,9 +454,7 @@
                         >{/each}</select
                     ></label
                   ><label class="text-sm"
-                    >Role<select
-                      class="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 mt-2 w-full"
-                      bind:value={role}
+                    >Role<select class="input mt-2 w-full" bind:value={role}
                       ><option value="member">Member</option><option
                         value="manager">Manager</option
                       ></select
@@ -496,7 +504,7 @@
             >
               <label class="flex-1 text-sm"
                 >Workspace name<input
-                  class="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 mt-2 w-full"
+                  class="input mt-2 w-full"
                   bind:value={rename}
                   maxlength="255"
                   required

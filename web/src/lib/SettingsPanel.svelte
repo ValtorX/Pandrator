@@ -79,10 +79,10 @@
   let narrationSettings = $state<{
     persist: () => Promise<void>;
     validate: () => void;
+    changed: () => boolean;
   }>();
   const common: Record<string, string[]> = {
     text: [
-      'enable_sentence_splitting',
       'max_sentence_length',
       'audiobook_sentence_packing',
       'audiobook_sentence_packing_threshold',
@@ -91,6 +91,10 @@
       'audiobook_short_paragraph_words',
       'enable_nemo_normalization',
       'normalize_all_caps',
+      'speech_optimization_mode',
+      'speech_plan_save_proposals',
+      'tts_optimization_model',
+      'llm_concurrent_calls',
       'llm_tts_document_optimization',
       'llm_tts_optimization',
       'apply_reviewed_pronunciations',
@@ -136,8 +140,7 @@
       'min_gap_ms',
       'phrase_gap_ms',
       'hard_gap_ms',
-      'sentence_boundary_threshold',
-      'boundary_correction_enabled'
+      'sentence_boundary_threshold'
     ],
     source_passages: [
       'min_chars',
@@ -286,14 +289,6 @@
       'language'
     ]
   };
-  common.text.splice(
-    7,
-    0,
-    'speech_optimization_mode',
-    'speech_plan_save_proposals',
-    'tts_optimization_model',
-    'llm_concurrent_calls'
-  );
   const value = (key: string, fallback: unknown) =>
     Object.prototype.hasOwnProperty.call(override, key)
       ? override[key]
@@ -645,7 +640,6 @@
         );
       if (key === 'tts_concurrent_requests')
         return Boolean(selectedTts?.supports_parallel_synthesis);
-      if (key === 'kokoro_default_voices') return selectedTts?.id === 'kokoro';
       const service = String(
         value('service', payload?.effective?.service ?? '')
       ).toLowerCase();
@@ -693,6 +687,9 @@
     applicable.filter(
       ([key]) => advanced || (common[section] ?? []).includes(key)
     )
+  );
+  const hasMore = $derived(
+    applicable.some(([key]) => !(common[section] ?? []).includes(key))
   );
   const stageResearchSection = $derived(
     section === 'correction' || section === 'translation'
@@ -755,7 +752,6 @@
         ([key]) =>
           advanced ||
           [
-            'enable_sentence_splitting',
             'max_sentence_length',
             'audiobook_sentence_packing',
             'audiobook_sentence_packing_threshold',
@@ -773,13 +769,7 @@
         ([key]) =>
           key.startsWith('llm_') ||
           key.startsWith('speech_') ||
-          [
-            'tts_optimization_model',
-            'combined_prompt',
-            'first_prompt',
-            'second_prompt',
-            'third_prompt'
-          ].includes(key)
+          key === 'tts_optimization_model'
       )
       .filter(([key]) => {
         if (
@@ -799,38 +789,33 @@
           )
         )
           return false;
-        const storedPlanningMode = String(
-          value(
-            'speech_optimization_mode',
-            payload?.effective?.speech_optimization_mode ?? 'guarded'
-          )
-        );
-        const planningMode =
-          storedPlanningMode === 'legacy' ? 'guarded' : storedPlanningMode;
-        if (key === 'speech_plan_min_retention')
-          return planningMode === 'flexible';
-        if (
-          [
-            'llm_multi_stage',
-            'combined_prompt',
-            'first_prompt',
-            'second_prompt',
-            'third_prompt'
-          ].includes(key) &&
-          planningMode !== 'legacy'
-        )
-          return false;
-        if (key === 'speech_plan_save_proposals' && planningMode === 'legacy')
-          return false;
-        const divided = Boolean(
-          value('llm_multi_stage', payload?.effective?.llm_multi_stage)
-        );
-        if (['first_prompt', 'second_prompt', 'third_prompt'].includes(key))
-          return divided;
-        if (key === 'combined_prompt') return !divided;
+        if (key === 'speech_plan_min_retention') {
+          const storedPlanningMode = String(
+            value(
+              'speech_optimization_mode',
+              payload?.effective?.speech_optimization_mode ?? 'guarded'
+            )
+          );
+          return storedPlanningMode === 'flexible';
+        }
         return true;
       })
   );
+  // An emptied field is a choice of its own where the default says something.
+  const contents = (settings: Record<string, unknown>) =>
+    JSON.stringify(
+      Object.entries(settings)
+        .filter(([, value]) => value !== undefined)
+        .sort(([one], [other]) => (one < other ? -1 : 1))
+    );
+  /** Whether something was changed here and not saved. */
+  export function changed() {
+    return (
+      Boolean(payload) &&
+      (contents(override) !== contents(payload?.override ?? {}) ||
+        Boolean(narrationSettings?.changed()))
+    );
+  }
   async function load() {
     loadError = '';
     try {
@@ -958,7 +943,7 @@
         Loading controls for the selected model…
       </p>
     {:else if modelDetailError}
-      <div class="mt-4 text-sm text-red-600" role="alert">
+      <div class="mt-4 text-sm text-[var(--danger)]" role="alert">
         Could not load model details: {modelDetailError}
         <button
           type="button"
@@ -1003,7 +988,7 @@
     title={deepLResearchConflict
       ? 'Resolve the translation backend and web research conflict first.'
       : ''}
-    class="tool bg-[var(--accent)] text-white"
+    class="tool bg-[var(--action-bg)] text-white"
     ><Save size={14} /> {saving ? 'Saving…' : 'Save'}</button
   >
 {/snippet}
@@ -1083,7 +1068,7 @@
             <ChevronDown class="settings-chevron muted mt-0.5" size={16} />
           </summary>
           <div class="mt-4 grid gap-4 sm:grid-cols-2">
-            {#each deterministicText as [key, fallback]}<div>
+            {#each deterministicText as [key, fallback] (key)}<div>
                 <SettingField
                   {section}
                   keyName={key}
@@ -1091,12 +1076,11 @@
                   onchange={(next) => set(key, next)}
                   compact
                 />{#if Object.prototype.hasOwnProperty.call(override, key)}<span
-                    class="mt-1 block text-[.65rem] text-[var(--accent)]"
+                    class="mt-1 block text-xs text-[var(--accent)]"
                     >Project override</span
-                  >{:else}<span class="muted mt-1 block text-[.65rem]"
-                    >Inherited</span
+                  >{:else}<span class="muted mt-1 block text-xs">Inherited</span
                   >{/if}{#if key === 'apply_reviewed_pronunciations'}<span
-                    class="muted mt-2 block text-[.68rem] leading-relaxed"
+                    class="muted mt-2 block text-xs leading-relaxed"
                     >Applies reviewed entries from the Pronunciation Library
                     directly to TTS text, even when LLM speech planning is off.
                     Display text stays unchanged.</span
@@ -1124,7 +1108,7 @@
             <ChevronDown class="settings-chevron muted mt-0.5" size={16} />
           </summary>
           <div class="mt-4 grid gap-4">
-            {#each llmText as [key, fallback]}<div>
+            {#each llmText as [key, fallback] (key)}<div>
                 <SettingField
                   {section}
                   keyName={key}
@@ -1132,7 +1116,7 @@
                   onchange={(next) => set(key, next)}
                   compact
                 /><span
-                  class="mt-1 block text-[.65rem] text-[var(--accent)]"
+                  class="mt-1 block text-xs text-[var(--accent)]"
                   class:muted={!Object.prototype.hasOwnProperty.call(
                     override,
                     key
@@ -1143,7 +1127,7 @@
                 >
               </div>{/each}
           </div>
-          {#if researchEnabled}<p class="muted mt-3 text-[.68rem]">
+          {#if researchEnabled}<p class="muted mt-3 text-xs">
               Web research settings belong to correction and translation; speech
               planning uses only the reviewed pronunciation library.
             </p>{/if}
@@ -1158,7 +1142,7 @@
       >
     {:else if stageResearchSection}
       <div class="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-        {#each standardVisible as [key, fallback]}
+        {#each standardVisible as [key, fallback] (key)}
           <div>
             <SettingField
               {section}
@@ -1168,10 +1152,9 @@
               compact
             />
             {#if Object.prototype.hasOwnProperty.call(override, key)}<span
-                class="mt-1 block text-[.65rem] text-[var(--accent)]"
+                class="mt-1 block text-xs text-[var(--accent)]"
                 >Project override</span
-              >{:else}<span class="muted mt-1 block text-[.65rem]"
-                >Inherited</span
+              >{:else}<span class="muted mt-1 block text-xs">Inherited</span
               >{/if}
           </div>
         {/each}
@@ -1202,7 +1185,7 @@
             onchange={(next) => set('web_research_enabled', next)}
             compact
           /><span
-            class="mt-1 block text-[.65rem] text-[var(--accent)]"
+            class="mt-1 block text-xs text-[var(--accent)]"
             class:muted={!Object.prototype.hasOwnProperty.call(
               override,
               'web_research_enabled'
@@ -1216,7 +1199,7 @@
           >
         </div>
         {#if deepLResearchConflict}<div
-            class="mt-4 flex gap-2 rounded-xl bg-amber-500/10 p-3 text-xs text-amber-700"
+            class="mt-4 flex gap-2 rounded-xl bg-[var(--warning-soft)] p-3 text-xs text-[var(--warning)]"
           >
             <TriangleAlert class="mt-0.5 shrink-0" size={14} />Web research can
             augment the LLM translation backend only. Choose LLM translation or
@@ -1226,7 +1209,7 @@
           <div
             class="mt-5 grid gap-4 border-t border-[var(--line)] pt-5 sm:grid-cols-2 xl:grid-cols-3"
           >
-            {#each researchVisible as [key, fallback]}
+            {#each researchVisible as [key, fallback] (key)}
               <div>
                 <SettingField
                   {section}
@@ -1235,7 +1218,7 @@
                   onchange={(next) => set(key, next)}
                   compact
                 /><span
-                  class="mt-1 block text-[.65rem] text-[var(--accent)]"
+                  class="mt-1 block text-xs text-[var(--accent)]"
                   class:muted={!Object.prototype.hasOwnProperty.call(
                     override,
                     key
@@ -1286,7 +1269,7 @@
             href={`/sessions/${sessionId}`}>speech plan</a
           >.
         </p>{/if}
-      {#if applicable.length > (common[section]?.length ?? 0)}<button
+      {#if hasMore}<button
           onclick={() => (advanced = !advanced)}
           class="muted mt-5 flex items-center gap-1 text-xs font-semibold"
           ><ChevronDown
@@ -1296,7 +1279,7 @@
         >{/if}
     {:else}
       <div class="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-        {#each visible as [key, fallback]}
+        {#each visible as [key, fallback] (key)}
           <div>
             {#if section === 'tts' && key === 'service'}<TtsServiceSelect
                 {sessionId}
@@ -1335,7 +1318,7 @@
               />{:else if section === 'tts' && key === 'model' && modelChoices.length}
               <label class="block text-xs font-semibold"
                 >Model<select
-                  class="tts-field"
+                  class="input mt-1.5 block w-full"
                   value={selectedModel}
                   onchange={(event) => changeModel(event.currentTarget.value)}
                   ><option value="">Choose a model</option
@@ -1347,7 +1330,7 @@
             {:else if section === 'tts' && key === 'voice' && selectedTts}
               <label class="block text-xs font-semibold"
                 >Voice<select
-                  class="tts-field"
+                  class="input mt-1.5 block w-full"
                   value={String(effectiveTts.voice ?? '')}
                   onchange={(event) => changeVoice(event.currentTarget.value)}
                   ><option value=""
@@ -1381,7 +1364,7 @@
             {:else if section === 'tts' && key === 'language'}
               <label class="block text-xs font-semibold"
                 >Language<select
-                  class="tts-field"
+                  class="input mt-1.5 block w-full"
                   value={String(effectiveTts.language ?? '')}
                   onchange={(event) =>
                     set('language', event.currentTarget.value)}
@@ -1401,10 +1384,9 @@
                 compact
               />{/if}
             {#if Object.prototype.hasOwnProperty.call(override, key)}<span
-                class="mt-1 block text-[.65rem] text-[var(--accent)]"
+                class="mt-1 block text-xs text-[var(--accent)]"
                 >Project override</span
-              >{:else}<span class="muted mt-1 block text-[.65rem]"
-                >Inherited</span
+              >{:else}<span class="muted mt-1 block text-xs">Inherited</span
               >{/if}
           </div>
         {/each}
@@ -1446,7 +1428,7 @@
             href={`/sessions/${sessionId}`}>speech plan</a
           >.
         </p>{/if}
-      {#if applicable.length > (common[section]?.length ?? 0)}<button
+      {#if hasMore}<button
           onclick={() => (advanced = !advanced)}
           class="muted mt-5 flex items-center gap-1 text-xs font-semibold"
           ><ChevronDown
@@ -1456,7 +1438,7 @@
         >{/if}
     {/if}
   {:else if loadError}
-    <div class="mt-4 text-sm text-red-600" role="alert">
+    <div class="mt-4 text-sm text-[var(--danger)]" role="alert">
       Could not load these settings: {loadError}
       <button type="button" class="tool ml-2" onclick={() => void load()}>
         Retry
@@ -1465,7 +1447,10 @@
   {:else}
     <p class="muted mt-4 text-sm" role="status">Loading settings…</p>
   {/if}
-  {#if modelTuningError}<p class="mt-4 text-sm text-red-500" role="alert">
+  {#if modelTuningError}<p
+      class="mt-4 text-sm text-[var(--danger)]"
+      role="alert"
+    >
       {modelTuningError}
     </p>{/if}
   {#if audiobook && section === 'tts'}
@@ -1480,7 +1465,7 @@
   {/if}
   {#if message}<p
       class="mt-4 text-xs"
-      class:text-red-500={message.includes('invalid') ||
+      class:text-[var(--danger)]={message.includes('invalid') ||
         message.includes('changed')}
     >
       {message}
@@ -1488,17 +1473,6 @@
 </svelte:element>
 
 <style>
-  .tts-field {
-    display: block;
-    margin-top: 0.4rem;
-    width: 100%;
-    border: 1px solid var(--line);
-    border-radius: 0.72rem;
-    background: var(--paper);
-    color: var(--ink);
-    padding: 0.65rem 0.72rem;
-    font-weight: 400;
-  }
   .tool {
     display: flex;
     align-items: center;
@@ -1506,7 +1480,7 @@
     border: 1px solid var(--line);
     border-radius: 0.65rem;
     padding: 0.5rem 0.65rem;
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
     font-weight: 700;
   }
   .research-card {

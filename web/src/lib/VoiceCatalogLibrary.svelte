@@ -32,6 +32,7 @@
     type VoiceProfile
   } from './voice-library-api';
   import ChoiceDialog from './ChoiceDialog.svelte';
+  import DialogError from './DialogError.svelte';
   import { guardEditorNavigation } from './editor-navigation';
   import VoiceManager from './VoiceManager.svelte';
   import VoiceProfileEditor from './VoiceProfileEditor.svelte';
@@ -49,6 +50,7 @@
   let {
     initialService = '',
     initialModel = '',
+    currentModel = '',
     initialVoice = '',
     initialView,
     embedded = false,
@@ -59,13 +61,18 @@
   }: {
     initialService?: string;
     initialModel?: string;
+    /** The model in use where the voice is chosen, not a filter. */
+    currentModel?: string;
     initialVoice?: string;
     initialView?: 'references' | 'prebuilt';
     embedded?: boolean;
     workspaceId?: string;
     sessionId?: string;
     onselect?: (voice: CatalogVoice) => void;
-    onvoicepublished?: (providerVoiceId: string) => void;
+    onvoicepublished?: (
+      providerVoiceId: string,
+      from?: { service_id: string; model?: string | null }
+    ) => void;
   } = $props();
   let query = $state('');
   let language = $state('');
@@ -163,6 +170,7 @@
     action: () => void;
     // The sample tools stay open, so what is unsaved there is not at stake.
     keepsSamples?: boolean;
+    error?: string;
   } | null>(null);
   let sampleTools = $state<VoiceManager>();
   let initialized = $state(false);
@@ -564,13 +572,17 @@
       onselect(voice);
       return;
     }
-    const registration = voice.compatibility.find(
+    const prepared = voice.compatibility.filter(
       (c) =>
         (!service || c.service_id === (selectedService?.id ?? service)) &&
         (!model || c.model === model) &&
         (c.prepared ?? c.ready)
     );
-    if (registration?.voice) onvoicepublished?.(registration.voice);
+    // Choosing a voice changes the model only where the chosen one lacks the voice.
+    const registration =
+      prepared.find((c) => c.model === currentModel) ?? prepared[0];
+    if (registration?.voice)
+      onvoicepublished?.(registration.voice, registration);
     else
       error =
         'Choose a compatible renderer and prepare this voice before assigning it.';
@@ -668,7 +680,7 @@
   {/if}
   {#if error}<p
       role="alert"
-      class="mb-4 rounded-xl border border-red-400/40 bg-red-500/10 p-4 text-sm"
+      class="mb-4 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 text-sm"
     >
       {error}
     </p>{/if}
@@ -879,14 +891,16 @@
                         {binding.catalogue.error}{/if}
                     </p>{/if}
                 </div>
-                {#if ['needs_reference', 'needs_transcript', 'needs_link'].includes(binding.status)}<button
+                {#if ['needs_reference', 'needs_transcript', 'needs_link', 'too_long'].includes(binding.status)}<button
                     class="btn btn-sm"
                     onclick={() => (samplesOpen = true)}
                     >{binding.status === 'needs_reference'
                       ? 'Add a sample'
                       : binding.status === 'needs_transcript'
                         ? 'Review transcript'
-                        : 'Prepare reference'}</button
+                        : binding.status === 'too_long'
+                          ? 'Crop the sample'
+                          : 'Prepare reference'}</button
                   >
                 {:else if !binding.ready}<a
                     class="btn btn-sm"
@@ -923,8 +937,8 @@
           detailOnly
           profileManaged
           referencesOnly
-          onvoicepublished={async (id) => {
-            onvoicepublished?.(id);
+          onvoicepublished={async (id, from) => {
+            onvoicepublished?.(id, from);
             await refreshDetail();
           }}
         />
@@ -991,7 +1005,7 @@
       </p>{/if}
     <div class="catalog-toolbar mb-4">
       <label
-        class="search-field flex min-w-0 items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper-strong)] px-3"
+        class="search-field flex min-w-0 items-center gap-2 rounded-xl border border-[var(--field-line)] bg-[var(--paper-strong)] px-3"
         ><Search size={17} class="muted" /><input
           class="min-h-12 min-w-0 flex-1 bg-transparent text-sm outline-none"
           type="search"
@@ -1575,6 +1589,7 @@
       <p class="muted mt-2 text-sm">
         Save the voice profile or discard the draft before leaving.
       </p>
+      <DialogError message={pendingClose.error ?? ''} />
       <div class="mt-5 flex flex-wrap justify-end gap-2">
         <button class="btn btn-secondary" onclick={() => (pendingClose = null)}
           >Keep editing</button
@@ -1588,8 +1603,10 @@
           class="btn btn-primary"
           disabled={saving}
           onclick={async () => {
-            await save();
+            if (pendingClose) pendingClose.error = '';
+            const saved = await save();
             if (!dirty) profileSettled();
+            else if (!saved && pendingClose) pendingClose.error = error;
           }}>Save and continue</button
         >
       </div>
@@ -1612,17 +1629,6 @@
   />{/if}
 
 <style>
-  .catalog-library :global(.input) {
-    min-width: 0;
-    max-width: 100%;
-    min-height: 2.65rem;
-    border: 1px solid var(--line);
-    border-radius: 0.65rem;
-    background: var(--paper);
-    padding: 0.55rem 0.7rem;
-    font-size: 0.875rem;
-    font-weight: 400;
-  }
   .catalog-library .catalog-mobile-only {
     display: none;
   }
@@ -1646,7 +1652,7 @@
   }
   .filter-label {
     display: block;
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     font-weight: 600;
   }
   .catalog-chip {
@@ -1656,7 +1662,7 @@
     border-radius: 0.5rem;
     background: var(--accent-soft);
     color: var(--ink);
-    font-size: 0.72rem;
+    font-size: 0.8125rem;
     overflow-wrap: anywhere;
   }
   @media (max-width: 1023px) {

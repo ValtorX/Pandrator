@@ -61,6 +61,12 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
         self.services = self.app.extensions["pandrator"]
         self.database = self.services["database"]
 
+    def subtitle_status(self, session_id):
+        from pandrator.web.subtitle_sources import subtitle_source_status_in_session
+
+        with self.database.session() as session:
+            return subtitle_source_status_in_session(session, session_id)
+
     def create_session(self, kind="voiceover"):
         response = self.client.post("/api/v1/sessions", json={"name": f"Subtitle-first regression {uuid.uuid4().hex[:8]}", "workflow_kind": kind}, headers=self.headers)
         self.assertEqual(response.status_code, 201, response.get_json())
@@ -431,6 +437,36 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
         cues = parse_subtitle_source("WEBVTT\n\ncue-one\n00:01.000 --> 00:03.000 align:start\nHello, world!\n", "vtt")
         self.assertEqual([(cue.start_ms, cue.end_ms, cue.text) for cue in cues], [(1000, 3000, "Hello, world!")])
 
+    def test_a_vtt_caption_keeps_an_arrow_and_the_words_before_a_colon(self):
+        cues = parse_subtitle_source(
+            "WEBVTT\n\n00:01.000 --> 00:02.000\n<v Ann>Warning: home --&gt; away\n\n"
+            "00:03.000 --> 00:04.000\n<v Ann>Warning: second\n",
+            "vtt",
+        )
+        self.assertEqual(
+            [("Ann", "Warning: home --> away"), ("Ann", "Warning: second")],
+            [(cue.speaker, cue.text) for cue in cues],
+        )
+
+    def test_a_drive_without_hard_links_keeps_a_file_written_in_between(self):
+        from pandrator.web.subtitle_sources import _publish_subtitle_derivative
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "imported.srt"
+
+            def refuse(*_args):
+                destination.write_text("somebody else", encoding="utf-8")
+                raise PermissionError("no hard links")
+
+            with (
+                patch("pandrator.web.subtitle_sources.os.link", side_effect=refuse),
+                patch("pandrator.web.subtitle_sources.os.rename", side_effect=refuse),
+                self.assertRaises(ValueError),
+            ):
+                _publish_subtitle_derivative(destination, "mine")
+            self.assertEqual("somebody else", destination.read_text(encoding="utf-8"))
+            self.assertEqual([destination], list(Path(directory).iterdir()))
+
     def test_two_cue_vtt_upload_is_idempotent_and_flows_through_correction_and_translation(self):
         session_id = self.create_session("subtitles")
         uploaded = self.upload(session_id, VTT, "source.vtt")
@@ -683,7 +719,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
         session_id = self.create_session()
         uploaded = self.upload(session_id)
         media = self.attach_media(session_id)
-        status = self.client.get(f"/api/v1/sessions/{session_id}/sources/subtitle-status").get_json()
+        status = self.subtitle_status(session_id)
         self.assertTrue(status["can_align"], status)
         self.assertTrue(status["has_video"], status)
         self.assertFalse(status["adoption_required"], status)
@@ -700,11 +736,11 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
         session_id = self.create_session()
         uploaded = self.upload(session_id)
         endpoint = f"/api/v1/sessions/{session_id}/sources/align-subtitles"
-        status = self.client.get(f"/api/v1/sessions/{session_id}/sources/subtitle-status").get_json()
+        status = self.subtitle_status(session_id)
         missing = self.client.post(endpoint, json={"expected_revision": status["session_revision"]}, headers=self.headers)
         self.assertEqual(missing.status_code, 422, missing.get_json())
         self.attach_media(session_id)
-        status = self.client.get(f"/api/v1/sessions/{session_id}/sources/subtitle-status").get_json()
+        status = self.subtitle_status(session_id)
         request = {"method": "ctc", "expected_revision": status["session_revision"]}
         response = self.client.post(endpoint, json=request, headers=self.headers)
         self.assertEqual(response.status_code, 202, response.get_json())
@@ -769,9 +805,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
                 media_b["artifact_id"],
             )
 
-        subtitle_status = self.client.get(
-            f"/api/v1/sessions/{session_id}/sources/subtitle-status"
-        ).get_json()
+        subtitle_status = self.subtitle_status(session_id)
         self.assertEqual(subtitle_status["media_artifact_id"], media_b["artifact_id"])
         self.assertIsNone(subtitle_status["word_timing_artifact_id"])
 
@@ -863,7 +897,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
         self.assertEqual(f'"{revision + 1}"', first.headers["ETag"])
         second = self.client.post(endpoint, headers=headers, json={"role": "media", "source_asset_id": media_c["source_asset_id"]})
         self.assertEqual(409, second.status_code, second.get_json())
-        status = self.client.get(f"/api/v1/sessions/{session_id}/sources/subtitle-status").get_json()
+        status = self.subtitle_status(session_id)
         self.assertEqual(media_b["artifact_id"], status["media_artifact_id"])
 
     def test_queued_alignment_for_old_media_is_rejected_before_ctc(self):
@@ -871,9 +905,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
         self.upload(session_id)
         self.attach_media(session_id)
         endpoint = f"/api/v1/sessions/{session_id}/sources/align-subtitles"
-        status = self.client.get(
-            f"/api/v1/sessions/{session_id}/sources/subtitle-status"
-        ).get_json()
+        status = self.subtitle_status(session_id)
         queued = self.client.post(
             endpoint,
             json={"method": "ctc", "expected_revision": status["session_revision"]},
@@ -902,8 +934,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
             subtitle["attachment"]["subtitle_revision"]["artifact_id"],
             media["artifact_id"],
         )
-        endpoint = f"/api/v1/sessions/{session_id}/sources/subtitle-status"
-        status = self.client.get(endpoint).get_json()
+        status = self.subtitle_status(session_id)
         self.assertEqual(status["word_timing_artifact_id"], history["word_timing_id"])
 
         with self.database.session() as session:
@@ -912,7 +943,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
                 **dict(aligned.metadata_json or {}),
                 "source_artifact_id": "a-different-media-artifact",
             }
-        self.assertIsNone(self.client.get(endpoint).get_json()["word_timing_artifact_id"])
+        self.assertIsNone(self.subtitle_status(session_id)["word_timing_artifact_id"])
 
         with self.database.session() as session:
             aligned = session.get(Artifact, history["aligned_id"])
@@ -921,7 +952,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
                 "source_artifact_id": media["artifact_id"],
             }
             session.get(Artifact, history["word_timing_id"]).state = "stale"
-        self.assertIsNone(self.client.get(endpoint).get_json()["word_timing_artifact_id"])
+        self.assertIsNone(self.subtitle_status(session_id)["word_timing_artifact_id"])
 
         with self.database.session() as session:
             session.get(Artifact, history["word_timing_id"]).state = "current"
@@ -931,7 +962,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
                 for key, value in dict(aligned.metadata_json or {}).items()
                 if key != "aligned_word_timestamps_artifact_id"
             }
-        self.assertIsNone(self.client.get(endpoint).get_json()["word_timing_artifact_id"])
+        self.assertIsNone(self.subtitle_status(session_id)["word_timing_artifact_id"])
 
     def test_legacy_subtitle_requires_adoption_instead_of_false_ready_stage(self):
         session_id = self.create_session()
@@ -991,7 +1022,7 @@ class SubtitleFirstWorkflowTests(unittest.TestCase):
         self.services["source_library"].detach(session_id, attachment_id, revision)
         with self.database.session() as session:
             self.assertFalse(resolve_media_source(session, session_id).has_audio)
-        status = self.client.get(f"/api/v1/sessions/{session_id}/sources/subtitle-status").get_json()
+        status = self.subtitle_status(session_id)
         self.assertFalse(status["can_align"])
         self.assertIsNone(status["media_artifact_id"])
         with self.assertRaisesRegex(ValueError, "requires an attached"):

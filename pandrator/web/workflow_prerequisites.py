@@ -26,7 +26,9 @@ from .models import (
     SessionSetting,
     SessionSource,
     SourceAsset,
+    WorkspaceSetting,
 )
+from .settings_identity import settings_workspace_id
 from .source_resolution import resolve_primary_source
 from .workflow_fingerprints import (
     _stage_settings_fingerprint,
@@ -34,6 +36,7 @@ from .workflow_fingerprints import (
     dispatch_settings_fingerprint,
 )
 from .workflow_inputs import workflow_transformations
+from .workflow_stages import _STAGE_SECTIONS, _stage_settings
 
 # Saved reviews of one stage form a chain; a longer one is not plausible.
 _REVISION_CHAIN_LIMIT = 50
@@ -131,12 +134,12 @@ class WorkflowPrerequisiteService:
                 session.expunge(result)
             return result
 
-    def _persisted_translation_input(
+    def _requested_translation_input(
         self, session_id: str, artifact_id: str, *,
         authorization_guard: Callable[[Session], None] | None = None,
         authorize_input: Callable[[Session, str], None] | None = None,
     ) -> Artifact | None:
-        """Return a safe persisted translation input, never a foreign artifact.
+        """Return the translation input a run names, never a foreign artifact.
 
         Forked sessions may use a source attached from the source library, but
         no other cross-session artifact is a valid workflow input.  Invalid
@@ -321,6 +324,7 @@ class WorkflowPrerequisiteService:
             existing.settings_hash == expected_settings_hash
             or str(metadata.get("requested_settings_hash") or "") == expected_settings_hash
         )
+        hydrated = None
         if not raw_settings_match and stage_key in {"correct", "translate"}:
             stage_alias = "correction" if stage_key == "correct" else "translation"
             try:
@@ -331,9 +335,16 @@ class WorkflowPrerequisiteService:
                 hydrated = None
             if hydrated is not None:
                 expected_hashes.add(_settings_hash(hydrated))
+        if stage_key == "translate" and source is not None:
+            # Up to 0.22.0 the settings named the input as well.
+            expected_hashes |= {
+                _settings_hash({**known, "source_artifact_id": source.id})
+                for known in (settings, hydrated)
+                if known is not None
+            }
         fallback = bool(
             existing.settings_hash in expected_hashes
-            or str(metadata.get("requested_settings_hash") or "") == expected_settings_hash
+            or str(metadata.get("requested_settings_hash") or "") in expected_hashes
         )
         stored = metadata.get("settings_fingerprint")
         current = None
@@ -478,6 +489,29 @@ class WorkflowPrerequisiteService:
                 changed_fields = ["target_language"]
                 stored = {"target_language": stored_language}
                 current = {"target_language": expected_language}
+        if (
+            not settings_match
+            and settings_reason is None
+            and stage_key in {"clean_source", "transcribe"}
+        ):
+            recorded = metadata.get("requested_settings")
+            current = _stage_settings_fingerprint(stage_key, settings)
+            if isinstance(recorded, dict):
+                stored = _stage_settings_fingerprint(stage_key, recorded)
+                # A key that only one side has follows from another that differs.
+                changed_fields = sorted(
+                    key for key in set(stored) & set(current) if stored[key] != current[key]
+                )
+                if changed_fields:
+                    settings_reason = "settings_changed"
+                    stored = {key: stored[key] for key in changed_fields}
+                    current = {key: current[key] for key in changed_fields}
+                else:
+                    settings_match = True
+                    settings_evidence = "recorded_settings"
+            elif self._settings_untouched_since(session_id, stage_key, current, existing):
+                settings_match = True
+                settings_evidence = "settings_untouched"
         if not settings_match and settings_reason is None:
             # A legacy artifact can still be safely reused when its exact raw
             # hash matches. Without that evidence, continuation will rerun it.
@@ -526,6 +560,42 @@ class WorkflowPrerequisiteService:
             "settings_evidence": settings_evidence,
         }
 
+    def _settings_untouched_since(
+        self, session_id: str, stage_key: str, current: dict[str, Any], existing: Artifact
+    ) -> bool:
+        """Whether nobody saved the stage's settings after its result was made.
+
+        An update of Pandrator adds, removes and changes defaults. That alone is
+        no reason to make a finished text again.
+        """
+        from .workspace_settings import WorkspaceSettingsService
+
+        sections = _STAGE_SECTIONS[stage_key]
+        saved, _ = WorkspaceSettingsService(self.database).resolve(session_id, list(sections))
+        if _stage_settings_fingerprint(stage_key, _stage_settings(stage_key, saved)) != current:
+            # This run asks for other settings than the saved ones.
+            return False
+        with self.database.session() as session:
+            workspace_id = settings_workspace_id(session, session_id=session_id)
+            saved_since = session.scalar(
+                select(SessionSetting.section)
+                .where(
+                    SessionSetting.session_id == session_id,
+                    SessionSetting.section.in_(sections),
+                    SessionSetting.updated_at > existing.created_at,
+                )
+                .limit(1)
+            ) or session.scalar(
+                select(WorkspaceSetting.key)
+                .where(
+                    WorkspaceSetting.workspace_id == workspace_id,
+                    WorkspaceSetting.key.in_([f"defaults.{section}" for section in sections]),
+                    WorkspaceSetting.updated_at > existing.created_at,
+                )
+                .limit(1)
+            )
+        return saved_since is None
+
     def _preparation_settings(
         self, session_id: str, settings: dict[str, Any], existing: Artifact
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -545,7 +615,13 @@ class WorkflowPrerequisiteService:
             stored = (existing.metadata_json or {}).get(PREPARATION_SETTINGS_KEY)
             # Fork versions up to 0.20.5+fork.1 recorded other fields, the chunk
             # budget among them. Those texts are read from their plan as well.
-            if not isinstance(stored, dict) or "audiobook_chunk_budget" in stored:
+            if isinstance(stored, dict) and "audiobook_chunk_budget" not in stored:
+                stored = {
+                    key: value
+                    for key, value in stored.items()
+                    if key not in {"enable_sentence_splitting", "disable_paragraph_detection"}
+                }
+            else:
                 run_settings = self._recovered_run_settings(session_id, existing)
                 if run_settings is None:
                     return None
@@ -646,11 +722,11 @@ class WorkflowPrerequisiteService:
         One entry per prerequisite stage that has a selected artifact, in
         workflow order.  ``settings_evidence`` states what a reuse rests on:
         ``settings_hash``, ``settings_fingerprint``, ``dispatch_result``,
-        ``preparation_settings``, ``current_settings_unavailable``, or ``None``
+        ``preparation_settings``, ``recorded_settings``, ``settings_untouched``
+        (nobody saved them since), ``current_settings_unavailable``, or ``None``
         when nothing matched.
         """
-        from .settings_policy import adapt_runtime_settings
-        from .workflows import AUDIOBOOK_STAGES, DUBBING_STAGES, MEDIA_EDIT_STAGES
+        from .workflow_stages import AUDIOBOOK_STAGES, DUBBING_STAGES, MEDIA_EDIT_STAGES
         from .workspace_settings import WorkspaceSettingsService
 
         record = self._session_record(session_id)
@@ -690,16 +766,6 @@ class WorkflowPrerequisiteService:
             outcome_value = dict(outcome.value_json or {}) if outcome else {}
             transformations = workflow_transformations(session, session_id, outcome, self.database)
             selected = selected_artifacts(session, session_id)
-            translation_setting = session.get(
-                SessionSetting,
-                (session_id, "translation"),
-            )
-            persisted_translation_settings = (
-                dict(translation_setting.value_json or {})
-                if translation_setting is not None
-                and isinstance(translation_setting.value_json, dict)
-                else {}
-            )
         raw_input_choices = outcome_value.get("inputs")
         input_choices = raw_input_choices if isinstance(raw_input_choices, dict) else {}
         required = self._continuation_required_stages(
@@ -718,30 +784,18 @@ class WorkflowPrerequisiteService:
             and definition.job_kind
             and definition.key in stage_keys
         ]
-        section_map: dict[str, tuple[str, ...]] = {
-            "clean_source": ("source_cleaning", "text"),
-            "transcribe": ("stt", "subtitles"),
-            "correct": ("correction", "subtitles"),
-            "translate": ("translation", "subtitles"),
-            "optimize_tts": ("text",),
-            "prepare_text": ("text", "audio"),
-            "generate_audio": ("text", "tts", "audio", "rvc", "output"),
-            "export": ("output", "audio", "subtitles"),
-        }
         settings_service = WorkspaceSettingsService(self.database)
         sections = list(
             dict.fromkeys(
                 section
                 for definition in runnable
-                for section in section_map.get(definition.key, ())
+                for section in _STAGE_SECTIONS.get(definition.key, ())
             )
         )
         resolved, _ = settings_service.resolve(session_id, sections)
         evaluated: list[dict[str, Any]] = []
         for definition in runnable:
-            stage_settings: dict[str, Any] = {}
-            for section in section_map.get(definition.key, ()):
-                stage_settings.update(adapt_runtime_settings(section, resolved.get(section, {})))
+            stage_settings = _stage_settings(definition.key, resolved)
             input_roles = self._continuation_input_roles(
                 definition.key,
                 definition.prerequisite_roles,
@@ -749,19 +803,7 @@ class WorkflowPrerequisiteService:
                 input_choices,
                 transformations,
             )
-            source = None
-            if definition.key == "translate":
-                for persisted_source_id in (
-                    str(stage_settings.get("source_artifact_id") or ""),
-                    str(persisted_translation_settings.get("source_artifact_id") or ""),
-                ):
-                    if source is None and persisted_source_id:
-                        source = self._persisted_translation_input(
-                            session_id,
-                            persisted_source_id,
-                        )
-            if source is None:
-                source = self._latest_stage_input(session_id, input_roles)
+            source = self._latest_stage_input(session_id, input_roles)
             existing = selected.get(definition.key)
             if existing is None:
                 continue

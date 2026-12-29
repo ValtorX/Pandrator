@@ -24,7 +24,7 @@ from ..audio_cpp_assets import resolve_executable as resolve_audio_cpp_executabl
 from ..audio_cpp_execution import native_audio_cpp_guard
 from ..audio_cpp_processing import native_error_tail
 from ..cancellable_process import ProcessCancelled, run_cancellable
-from .stt_languages import PARAKEET_V3_LANGUAGE_CODES, normalize_stt_language
+from .stt_languages import PARAKEET_V3_LANGUAGE_CODES, alias_stt_language
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +93,6 @@ VOCAL_ISOLATION_CHOICES = ("off", "bs_roformer", "mel_band_roformer", "htdemucs"
 # language in the 11-language Qwen forced aligner) or via the existing
 # Canary CTC fallback where its coverage intersects the ASR 30.
 # Union, kept in ASR30 order so frontend can render one honest list.
-_TIMED_VIA_QWEN = tuple(qwen_alignment.LANGUAGES)
 _TIMED_VIA_CANARY = tuple(
     code for code in PARAKEET_V3_LANGUAGE_CODES if code in QWEN3_ASR_LANGUAGE_CODES
 )
@@ -110,12 +109,6 @@ TRANSCRIPT_ONLY_LANGUAGES = tuple(
 # model download. Never the translation target.
 REQUIRES_EXPLICIT_LANGUAGE_FOR_TIMESTAMPS = True
 TIMING_FALLBACK = "canary_ctc_where_supported"
-
-
-def recognizer_languages() -> tuple[str, ...]:
-    """All 30 transcript-only recognizer codes."""
-
-    return QWEN3_ASR_LANGUAGE_CODES
 
 
 def alignment_languages() -> tuple[str, ...]:
@@ -151,20 +144,6 @@ _BACKENDS = ("auto", "cpu", "cuda", "vulkan", "metal")
 
 class QwenASRError(RuntimeError):
     """Raised when Qwen3 ASR cannot safely produce a transcript."""
-
-
-def is_qwen3_engine(raw_value: str | None) -> bool:
-    return (
-        str(raw_value or "").strip().lower().replace("-", "_").replace(" ", "_")
-        in STT_ENGINE_QWEN3_ALIASES
-    )
-
-
-def normalize_qwen3_engine(raw_value: str | None) -> str:
-    normalized = (
-        str(raw_value or "").strip().lower().replace("-", "_").replace(" ", "_")
-    )
-    return STT_ENGINE_QWEN3 if normalized in STT_ENGINE_QWEN3_ALIASES else normalized
 
 
 def normalize_qwen_asr_model(raw_value: str | None) -> str:
@@ -218,7 +197,7 @@ def normalize_qwen_asr_language(language: str | None) -> str:
     # would fold related tags, so guard it first.
     if raw.strip().lower().replace("_", "-") in {"fil", "filipino"}:
         return "fil"
-    normalized = normalize_stt_language(raw)
+    normalized = alias_stt_language(raw, STT_ENGINE_QWEN3)
     base = normalized.split("-", 1)[0]
     # The shared normalizer maps Chinese display names to ``zh-cn``; Qwen
     # coverage is expressed as bare ``zh``.
@@ -233,44 +212,6 @@ def normalize_qwen_asr_language(language: str | None) -> str:
             f"{', '.join(QWEN3_ASR_LANGUAGE_CODES)}."
         )
     return code
-
-
-def asr_language_label(code: str) -> str:
-    """Return the legacy display label without changing the CLI language code."""
-
-    return QWEN3_ASR_LANGUAGE_LABELS.get(code, "")
-
-
-def qwen_word_alignment_supported(code: str) -> bool:
-    """Word timestamps need the *source* language in aligner coverage."""
-
-    return code in qwen_alignment.LANGUAGES
-
-
-def qwen_alignment_language_problem(settings: dict, text: str = "") -> str | None:
-    """Reject Qwen word alignment for unsupported *source* languages.
-
-    The translation target is deliberately never consulted here.
-    """
-
-    code = qwen_alignment.source_language(settings, text)
-    if code in {"", "auto", "und", "unknown"}:
-        return (
-            "unvalidated_qwen_alignment_language:auto: Qwen word timestamps need "
-            "a validated source/audio language. Set an explicit source language "
-            "in the 11-language aligner coverage (zh, en, yue, fr, de, it, ja, "
-            "ko, pt, ru, es); automatic detection was not reported by the "
-            "recognizer for this run."
-        )
-    if code not in qwen_alignment.LANGUAGES:
-        return (
-            f"unsupported_qwen_alignment_language:{code}: Qwen word timestamps "
-            f"support only {', '.join(qwen_alignment.LANGUAGES)}. The translation "
-            "target is not used for alignment. Transcript-only Qwen ASR remains "
-            "available; use an explicitly compatible CTC/Whisper alignment or "
-            "another engine for precise word timing."
-        )
-    return None
 
 
 def _setting(settings: dict, name: str, default: Any) -> Any:
@@ -335,7 +276,7 @@ def _normalize_chunk_mode(settings: dict) -> str:
             f"Unknown qwen_asr_chunk_mode {mode!r}; use one of "
             f"{', '.join(QWEN3_CHUNK_MODES)}."
         )
-    return mode
+    return "fixed" if mode == "none" else mode
 
 
 def resolve_chunk_mode(settings: dict, chunk_seconds: float) -> str:

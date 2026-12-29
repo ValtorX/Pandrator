@@ -7,21 +7,22 @@ from sqlalchemy.orm import Session
 
 from ..models import SessionRecord
 from .contracts import AccessContext, ProjectAccess, ProjectAction, ProjectNotFound
+from .not_found import NotFound
 from .project_policy import require_project_access, visible_project_ids_statement
 
 
-class SessionNotFound(KeyError):
+class SessionNotFound(NotFound):
     """An unknown, invisible or mismatched session has the same safe result."""
 
     def __init__(self) -> None:
-        super().__init__("Session not found.")
+        super().__init__("Project not found.")
 
 
 def visible_session_ids_statement(
     session: Session,
     context: AccessContext,
     action: ProjectAction = ProjectAction.READ,
-) -> Select[tuple[str]]:
+) -> Select[str]:
     """Filter in SQL before pagination; execute in the same caller transaction.
 
     Source and language sessions inherit one project grant. Lifecycle filters

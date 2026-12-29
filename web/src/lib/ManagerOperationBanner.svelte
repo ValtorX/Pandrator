@@ -53,7 +53,7 @@
   >
     <div class="flex flex-wrap items-center gap-3">
       {#if terminal && operation.state !== 'succeeded'}
-        <CircleAlert class="shrink-0 text-amber-600" size={18} />
+        <CircleAlert class="shrink-0 text-[var(--warning)]" size={18} />
       {:else}
         <LoaderCircle
           class={`shrink-0 ${!terminal ? 'animate-spin' : ''}`}
@@ -105,6 +105,6 @@
         ></div>
       </div>
     {/if}
-    {#if error}<p class="mt-2 text-xs text-red-600">{error}</p>{/if}
+    {#if error}<p class="mt-2 text-xs text-[var(--danger)]">{error}</p>{/if}
   </aside>
 {/if}

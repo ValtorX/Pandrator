@@ -220,33 +220,6 @@ test('correction and translation cards expose independent reasoning levels', asy
   expect(created.ok()).toBeTruthy();
   const session = await created.json();
 
-  const translationSource = {
-    artifact_id: 'correction-v1',
-    role: 'correction',
-    stage: 'correction',
-    version: 1,
-    document_id: 'document-correction-v1',
-    revision_id: 'revision-correction-v1',
-    revision: 1,
-    reviewed: false,
-    language: 'de',
-    segment_count: 75,
-    state: 'current',
-    created_at: '2026-01-01T12:00:00Z'
-  };
-  await page.route(
-    `**/api/v1/sessions/${session.id}/subtitles/catalog`,
-    async (route) => {
-      await route.fulfill({
-        contentType: 'application/json',
-        body: JSON.stringify({
-          session_id: session.id,
-          items: [translationSource]
-        })
-      });
-    }
-  );
-
   await page.goto(`/sessions/${session.id}`);
   const correctionCard = page
     .getByRole('heading', { name: 'Correct', exact: true })
@@ -295,7 +268,7 @@ test('correction and translation cards expose independent reasoning levels', asy
     .fill('Keep the acronym IARF unchanged.');
   await dialog.getByRole('button', { name: 'All correction settings' }).click();
   dialog = page.getByRole('dialog', {
-    name: 'correction settings',
+    name: 'Correction settings',
     exact: true
   });
   await expect(dialog).toBeVisible();
@@ -348,9 +321,8 @@ test('correction and translation cards expose independent reasoning levels', asy
   await dialog
     .getByRole('combobox', { name: 'Reasoning level' })
     .selectOption('low');
-  await dialog
-    .getByLabel('Translate from')
-    .selectOption(translationSource.artifact_id);
+  // The input is chosen on the card; without subtitles this can be saved too.
+  await expect(dialog.getByLabel('Translate from')).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Save settings' }).click();
   await expect(dialog).toHaveCount(0);
 
@@ -885,19 +857,9 @@ test('provider defaults and restartable tours are keyboard reachable', async ({
   await expect(page.locator(':focus')).toBeVisible();
 });
 
-test('theme and setup dock remain available after navigation', async ({
-  page
-}) => {
+test('the theme can be changed on every page', async ({ page }) => {
   await signIn(page);
-  await page.getByRole('link', { name: 'Review setup' }).click();
-  await expect(
-    page.getByText('Return to setup', { exact: true })
-  ).toBeVisible();
-  await page.getByRole('link', { name: 'Continue setup' }).click();
-  await expect(
-    page.getByRole('heading', { name: 'Set up Pandrator' })
-  ).toBeVisible();
-  await page.getByRole('button', { name: 'Close setup checklist' }).click();
+  await page.getByRole('link', { name: 'Voices', exact: true }).click();
   await page.getByRole('button', { name: /Dark mode|Light mode/ }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 });
@@ -1497,7 +1459,7 @@ test('generation segments support Ctrl and Shift multi-selection in both review 
   await page.getByRole('button', { name: 'Display options' }).click();
   await page.getByRole('button', { name: 'Reading view', exact: true }).click();
   const sentences = page.locator('.reading-sentence');
-  const heading = page.locator('.reading-heading button');
+  const heading = page.locator('.reading-title');
   await heading.click();
   await sentences.nth(0).dispatchEvent('click', { ctrlKey: true });
   await expect(page.locator('.reading-heading.selected-heading')).toHaveCount(
@@ -2573,13 +2535,27 @@ test('editorial workspace visual smoke', async ({ page }) => {
       }
     })
   );
+  await page.route('**/api/v1/readiness*', (route) => {
+    const ready = { state: 'ready', by: [] };
+    return route.fulfill({
+      json: {
+        speech: ready,
+        transcription: ready,
+        language_model: ready,
+        manager: { configured: true },
+        workspace_id: 'workspace',
+        can_manage: true,
+        can_refresh: true
+      }
+    });
+  });
   await page.route('**/api/v1/events?after=*', (route) => route.abort());
   await signIn(page);
   await expect(
     page.getByText('A sample audiobook', { exact: true })
   ).toBeVisible();
   await expect(page).toHaveScreenshot('workspace.png', {
-    fullPage: true,
+    // The window alone: the height of the whole page follows the fonts.
     animations: 'disabled',
     maxDiffPixelRatio: 0.12
   });

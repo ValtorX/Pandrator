@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { remember as storeLocally, remembered } from '$lib/browser-storage';
   // An upload goes on after its page is left. Only the last one started is
   // the way back, whichever finishes last.
   let uploads = 0;
@@ -7,7 +8,7 @@
 </script>
 
 <script lang="ts">
-  import { ApiError, createId } from '$lib/api';
+  import { ApiError, createId, wasAnswered } from '$lib/api';
   import LanguageSelect from '$lib/LanguageSelect.svelte';
   import { sttLanguageOptions } from '$lib/stt-language-policy';
   import { onDestroy, onMount, untrack } from 'svelte';
@@ -22,6 +23,8 @@
   } from '@lucide/svelte';
   import QuickRecorder from '$lib/QuickRecorder.svelte';
   import QwenTranscriptionControls from '$lib/QwenTranscriptionControls.svelte';
+  import TranscriptionStart from '$lib/TranscriptionStart.svelte';
+  import type { TranscriptionAnswer } from '$lib/transcription-readiness-api';
   import VocalIsolationControl from '$lib/VocalIsolationControl.svelte';
   import {
     quickTranscriptionApi as api,
@@ -35,6 +38,7 @@
   import { guardEditorNavigation } from '$lib/editor-navigation';
 
   import { sessionApi } from '$lib/domain-api';
+  import { ACCEPT_RECORDINGS } from '$lib/source-types';
   import {
     qwenTimedLanguageProblem,
     sttLanguageProblem
@@ -76,8 +80,18 @@
         ? qwenTimedLanguageProblem(capabilities, language)
         : '')
   );
+  // What the server says about these choices, before anything is uploaded.
+  let answer = $state<TranscriptionAnswer | null>(null);
+  let checking = $state(true);
+  const checkedSettings = $derived({
+    stt_language: language,
+    ...(engine ? { stt_engine: engine } : {}),
+    ...(isQwen && qwenModel ? { qwen_asr_model: qwenModel } : {})
+  });
   let services = $state<SttService[]>([]);
   let job = $state<QuickTranscription | null>(null);
+  // The finished result of an earlier file, put aside for the one chosen now.
+  let earlier = $state<QuickTranscription | null>(null);
   let uploading = $state(false);
   let uploadPercent = $state(0);
   let deleting = $state(false);
@@ -125,6 +139,7 @@
       return;
     }
     if (previewUrl) URL.revokeObjectURL(previewUrl);
+    putResultAside();
     file = source;
     recordingWaits = recorded;
     submitted = null;
@@ -132,24 +147,39 @@
     attempt = null;
   }
 
-  // The way back for the menu entry, which carries no address of a job.
-  const LAST_JOB = 'pandrator.quick-transcription';
-  function store(id: string | null) {
-    try {
-      if (id) sessionStorage.setItem(LAST_JOB, id);
-      else sessionStorage.removeItem(LAST_JOB);
-    } catch {
-      // Without storage the address of the page still leads back.
-    }
+  function putResultAside() {
+    if (timer) clearTimeout(timer);
+    resultGeneration += 1;
+    if (job?.result_available) earlier = job;
+    job = null;
+    preview = '';
+    loadingResult = false;
   }
 
-  function stored() {
-    try {
-      return sessionStorage.getItem(LAST_JOB);
-    } catch {
-      return null;
-    }
+  function openEarlier() {
+    if (!earlier) return;
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = '';
+    file = null;
+    attempt = null;
+    error = '';
+    notice = '';
+    const opened = earlier;
+    earlier = null;
+    // The one shown now takes its place, and nothing of it stays on the page.
+    putResultAside();
+    job = opened;
+    if (job.available_formats && !job.available_formats.includes(format))
+      format = 'txt';
+    remember(job.id);
+    void refresh(job.id);
   }
+
+  // The way back for the menu entry, which carries no address of a job.
+  const LAST_JOB = 'pandrator.quick-transcription';
+  const store = (id: string | null) =>
+    storeLocally(LAST_JOB, id || null, 'sessionStorage');
+  const stored = () => remembered(LAST_JOB, 'sessionStorage');
 
   function remember(id: string | null) {
     store(id);
@@ -187,8 +217,6 @@
       const result = await api.get(id, format);
       if (destroyed || job?.id !== id) return;
       job = result;
-      if (['failed', 'canceled', 'interrupted'].includes(result.status))
-        attempt = null;
       if (result.error) error = result.error.message;
       if (
         ['queued', 'running', 'cancel_requested', 'deleting'].includes(
@@ -207,12 +235,13 @@
 
   async function transcribe() {
     if (!file || busy || recording || languageProblem) return;
+    if (checking || answer?.state === 'missing') return;
     error = '';
     notice = '';
     uploading = true;
     uploadStarted = true;
     uploadPercent = 0;
-    preview = '';
+    putResultAside();
     const upload = ++uploads;
     attempt ??= {
       key: createId(),
@@ -237,6 +266,7 @@
           uploadPercent = percent;
         }
       );
+      attempt = null;
       if (destroyed) {
         if (upload === uploads) {
           store(result.id);
@@ -249,7 +279,9 @@
       remember(result.id);
       await refresh(result.id);
     } catch (caught) {
-      error = `${errorMessage(caught)} Retry with the same file and options to resume safely.`;
+      error = errorMessage(caught);
+      if (wasAnswered(caught)) attempt = null;
+      else error += ' Retry with the same file and options to resume safely.';
     } finally {
       uploading = false;
     }
@@ -453,7 +485,7 @@
         <input
           type="file"
           aria-label="Audio or video file"
-          accept="audio/*,video/*,.mkv,.opus"
+          accept={ACCEPT_RECORDINGS}
           disabled={busy}
           onchange={(event) => {
             const selected = event.currentTarget.files?.[0];
@@ -492,23 +524,18 @@
         type="button"
         class="mt-4 text-sm font-semibold text-[var(--accent)]"
         onclick={() => {
-          if (timer) clearTimeout(timer);
-          resultGeneration += 1;
-          job = null;
-          remember(null);
+          putResultAside();
           attempt = null;
-          preview = '';
           format = 'srt';
-          notice =
-            'Ready for a new timed transcription. The previous text result remains available until its retention period ends.';
+          notice = 'Ready for a new timed transcription.';
         }}>Prepare a timed transcription of this file</button
       >
     {/if}
     <div class="mt-6 grid gap-4 sm:grid-cols-3">
-      <label class="text-sm"
+      <label class="text-sm font-semibold"
         >Output format
         <select
-          class="mt-2 w-full"
+          class="input mt-2 w-full"
           bind:value={format}
           disabled={busy || loadingResult}
           onchange={(event) => {
@@ -540,10 +567,10 @@
           disabled={busy}
           onchange={() => (attempt = null)}
         />{/if}
-      <label class="text-sm"
+      <label class="text-sm font-semibold"
         >Transcription service
         <select
-          class="mt-2 w-full"
+          class="input mt-2 w-full"
           bind:value={engine}
           disabled={busy}
           onchange={() => (attempt = null)}
@@ -620,7 +647,10 @@
         }
       />
     </fieldset>
-    {#if languageProblem}<p class="mt-3 text-sm text-red-600" role="alert">
+    {#if languageProblem}<p
+        class="mt-3 text-sm text-[var(--danger)]"
+        role="alert"
+      >
         {languageProblem}
       </p>{:else if capabilitiesPending && file}<p
         class="muted mt-3 inline-flex items-center gap-2 text-sm"
@@ -629,6 +659,18 @@
         <LoaderCircle size={15} class="animate-spin" /> Checking which languages the
         recognizers support…
       </p>{/if}
+    <TranscriptionStart
+      settings={checkedSettings}
+      wordTimes={format !== 'txt'}
+      languageSaid={Boolean(languageProblem)}
+      onuse={(id) => {
+        engine = id;
+        attempt = null;
+      }}
+      privately
+      bind:answer
+      bind:checking
+    />
     <div class="mt-6 flex flex-wrap items-center gap-4">
       <button
         class="action inline-flex items-center gap-2"
@@ -636,6 +678,8 @@
           busy ||
           recording ||
           capabilitiesPending ||
+          checking ||
+          answer?.state === 'missing' ||
           Boolean(languageProblem)}
         onclick={transcribe}
       >
@@ -659,6 +703,16 @@
         </div>{/if}
     </div>
   </section>
+  {#if earlier && !busy && !unsent}<p class="muted text-sm">
+      Your earlier transcript can be opened until {new Date(
+        earlier.expires_at
+      ).toLocaleTimeString([], { timeStyle: 'short' })}.
+      <button
+        type="button"
+        class="ml-1 font-semibold text-[var(--accent)] underline"
+        onclick={openEarlier}>Open it</button
+      >
+    </p>{/if}
   {#if job}
     <section
       class="surface rounded-2xl p-6 sm:p-8"
@@ -725,7 +779,7 @@
             ? 'Transcript preview (download for the complete result)'
             : 'Transcript'}
           <textarea
-            class="mt-2 min-h-72 w-full font-mono text-sm leading-relaxed"
+            class="input mt-2 min-h-72 w-full font-mono text-sm leading-relaxed"
             readonly
             value={loadingResult ? 'Loading transcript…' : preview}></textarea>
         </label>
@@ -748,10 +802,9 @@
   .source-mode.selected {
     background: var(--accent-soft);
     border-color: var(--accent);
-    color: var(--accent);
   }
   .action {
-    background: var(--accent);
+    background: var(--action-bg);
     color: white;
     border-radius: 0.75rem;
     padding: 0.8rem 1.5rem;

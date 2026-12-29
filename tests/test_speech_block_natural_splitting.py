@@ -17,7 +17,6 @@ from pandrator.logic.dubbing.natural_boundaries import (
 from pandrator.logic.dubbing.speech_blocks import (
     UnsplittableSpeechBlockError,
     _break_cost,
-    _split_further,
     create_speech_blocks,
 )
 
@@ -137,25 +136,7 @@ def test_hindi_danda_marks_are_sentence_boundaries(left, following):
     assert (offset, "sentence") in candidates
     assert classify_boundary(left, following, language_code="hi") == 0
     assert speech_blocks._sentence_is_complete(left)
-    assert speech_blocks._TERMINAL_SENTENCE_RE.search(left)
     assert _break_cost(text, offset, set()) < 0
-
-
-@pytest.mark.parametrize(
-    "text,expected,max_chars",
-    [
-        ("आज का दिन बहुत सुंदर है। कल फिर मिलेंगे।", ["आज का दिन बहुत सुंदर है।", "कल फिर मिलेंगे।"], 30),
-        ("उन्होंने कहा, “यह बिल्कुल ठीक है।” फिर हम आगे चले।", ["उन्होंने कहा, “यह बिल्कुल ठीक है।”", "फिर हम आगे चले।"], 40),
-        ("पहला वचन पूरा हुआ ॥ दूसरा वचन अब शुरू हुआ।", ["पहला वचन पूरा हुआ ॥", "दूसरा वचन अब शुरू हुआ।"], 30),
-    ],
-)
-def test_hindi_fallback_splits_after_danda_marks(text, expected, max_chars, monkeypatch):
-    monkeypatch.setattr(speech_blocks, "SentenceSplitter", None)
-
-    assert speech_blocks._split_subtitle_text(text, "hi", 5, max_chars) == expected
-
-
-# -- speech blocks -------------------------------------------------------------
 
 
 def test_single_token_beyond_cap_raises_actionable_error():
@@ -163,7 +144,7 @@ def test_single_token_beyond_cap_raises_actionable_error():
     with pytest.raises(UnsplittableSpeechBlockError) as excinfo:
         create_speech_blocks(content, target_language="en", min_chars=10, max_chars=220)
     assert isinstance(excinfo.value, ValueError)
-    assert "220" in str(excinfo.value)
+    assert "Caption 1 is longer than a voice can speak at once" in str(excinfo.value)
     assert excinfo.value.details["subtitles"] == [1]
     assert excinfo.value.details["speech_length"] == 300
 
@@ -224,13 +205,6 @@ def test_safe_conjunction_bonus_is_tiered_and_conservative():
     ) == _break_cost(long_text, 24, set()) - 21.0  # 18 onset + 3 bare
 
 
-def test_bare_conjunction_needs_substantial_sides_in_hint_split():
-    assert _split_further("Tom and Jerry", "en", 60, 5) == ["Tom and Jerry"]
-    assert _split_further("Go although rain falls", "en", 60, 5) == [
-        "Go although rain falls"
-    ]
-
-
 def test_partition_avoids_tiny_fragments_when_a_natural_option_exists():
     content = _srt(
         [("00:00:00,000", "00:00:05,000", "First sentence ends. Second carries on.")]
@@ -288,7 +262,10 @@ def test_hindi_safe_conjunctions_are_recognized():
 ])
 def test_words_are_not_a_fallback_for_an_unsplittable_utterance(text):
     content = _srt([("00:00:00,000", "00:00:20,000", text)])
-    with pytest.raises(UnsplittableSpeechBlockError, match="natural boundary"):
+    with pytest.raises(
+        UnsplittableSpeechBlockError,
+        match="Caption 1 is longer than a voice can speak at once",
+    ):
         create_speech_blocks(content, target_language="en", max_chars=40)
 
 

@@ -9,7 +9,6 @@ import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
 
 from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.orm import Session
@@ -28,7 +27,6 @@ from .models import (
     Artifact,
     ArtifactEdge,
     AudioTake,
-    ExportRecord,
     Job,
     OutputAssembly,
     SessionRecord,
@@ -131,18 +129,6 @@ def link_or_copy(source: Path, destination: Path) -> bool:
         shutil.copy2(source, destination)
         return False
     return True
-
-
-def copy_stream_and_hash(source: BinaryIO, destination: Path, chunk_size: int = 1024 * 1024) -> tuple[int, str]:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256()
-    size = 0
-    with destination.open("xb") as output:
-        while chunk := source.read(chunk_size):
-            output.write(chunk)
-            digest.update(chunk)
-            size += len(chunk)
-    return size, digest.hexdigest()
 
 
 class ArtifactService:
@@ -420,12 +406,6 @@ class ArtifactService:
         """Invalidate derived artifacts while preserving every file for review."""
         ArtifactService._mark_descendants_stale_many(session, (artifact_id,))
 
-    def invalidate_descendants(self, artifact_id: str) -> None:
-        with self.database.session() as session:
-            if session.get(Artifact, artifact_id) is None:
-                raise KeyError(artifact_id)
-            self._mark_descendants_stale(session, artifact_id)
-
     def resolve(self, artifact_id: str) -> tuple[Artifact, Path]:
         with self.database.session() as session:
             artifact = session.get(Artifact, artifact_id)
@@ -506,10 +486,6 @@ class ArtifactService:
                 "deleted_at": removed_at.isoformat(),
             }
             artifact.updated_at = removed_at
-            for export in session.scalars(
-                select(ExportRecord).where(ExportRecord.artifact_id == artifact.id)
-            ).all():
-                export.status = "deleted"
             self._retire_output_references(session, session_id, artifact, removed_at)
         return {"artifact_id": artifact_id, "state": "deleted"}
 
@@ -530,14 +506,14 @@ class ArtifactService:
         record = session.get(SessionRecord, session_id)
         if record is None:
             raise ValueError(
-                "This output cannot be removed without its session record."
+                "This output cannot be removed without its project."
             )
         storage_root = (self.paths.sessions / record.storage_key).resolve()
         try:
             path.relative_to(storage_root)
         except ValueError:
             raise ValueError(
-                "This output can only be removed from its own session storage."
+                "This output can only be removed from its own project storage."
             ) from None
 
     @staticmethod
@@ -587,7 +563,7 @@ class ArtifactService:
         )
         if shared_selection is not None:
             raise ValueError(
-                "This output is selected in another session and cannot be removed."
+                "This output is selected in another project and cannot be removed."
             )
         shared_assembly_id = session.scalar(
             select(OutputAssembly.id)
@@ -600,7 +576,7 @@ class ArtifactService:
         )
         if shared_assembly_id is not None:
             raise ValueError(
-                "This output is still referenced by another session and cannot be removed."
+                "This output is still referenced by another project and cannot be removed."
             )
         shared_child_id = session.scalar(
             select(Artifact.id)
@@ -617,7 +593,7 @@ class ArtifactService:
         )
         if shared_child_id is not None:
             raise ValueError(
-                "This output is still referenced by another session and cannot be removed."
+                "This output is still referenced by another project and cannot be removed."
             )
         active_job_id = session.scalar(
             select(Job.id)
@@ -635,7 +611,7 @@ class ArtifactService:
         )
         if active_job_id is not None:
             raise ValueError(
-                "An assembly or export job is still running for this session; "
+                "An assembly or export job is still running for this project; "
                 "remove this output after it finishes."
             )
         live_assembly_id = session.scalar(

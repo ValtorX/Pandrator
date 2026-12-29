@@ -272,7 +272,7 @@
         {:else if job.status === 'succeeded'}
           <CheckCircle2 class="text-[var(--success)]" size={19} />
         {:else}
-          <CircleAlert class="text-red-500" size={19} />
+          <CircleAlert class="text-[var(--danger)]" size={19} />
         {/if}
         <div class="min-w-0 flex-1">
           <button
@@ -304,8 +304,9 @@
                 {currentDetail(job)}
               </p>{/if}
             {#if job.error_message}<p
-                class="mt-1 break-words text-xs [overflow-wrap:anywhere]"
-                class:text-red-500={!storageWait}
+                class="mt-1 whitespace-pre-line text-xs [overflow-wrap:anywhere]"
+                class:line-clamp-4={!expanded[job.id]}
+                class:text-[var(--danger)]={!storageWait}
                 class:muted={storageWait}
                 role={storageWait ? 'status' : undefined}
               >
@@ -363,7 +364,7 @@
                 style={`width:${progressPercent(job)}%`}
               ></div>
             </div>
-            <div class="muted mt-1 text-right text-[.65rem]">
+            <div class="muted mt-1 text-right text-xs">
               {progressPercent(job)}%
             </div>
           </div>
@@ -396,7 +397,7 @@
                 onclick={() => cancel(job)}
                 disabled={canceling[job.id] ||
                   job.status === 'cancel_requested'}
-                class="btn btn-sm border-red-400/40 text-red-500"
+                class="btn btn-sm border-[var(--danger)]/40 text-[var(--danger)]"
                 ><Ban size={14} />
                 {canceling[job.id] || job.status === 'cancel_requested'
                   ? 'Canceling...'
@@ -411,8 +412,7 @@
           class="job-log border-t border-[var(--line)] bg-[var(--paper)] px-4 py-3"
         >
           <div class="mb-2 flex items-center justify-between gap-3">
-            <strong class="text-xs uppercase tracking-wider">Job log</strong
-            ><button
+            <strong class="text-xs">Job log</strong><button
               onclick={() => loadLogs(job.id, true)}
               disabled={loading[job.id]}
               class="btn btn-sm btn-quiet"
@@ -452,7 +452,10 @@
                 </p>{/if}
             </section>
           {/if}
-          {#if errors[job.id]}<p class="text-xs text-red-500" role="alert">
+          {#if errors[job.id]}<p
+              class="text-xs text-[var(--danger)]"
+              role="alert"
+            >
               {errors[job.id]}
             </p>
           {:else if loading[job.id] && !logs[job.id]}<p
@@ -462,7 +465,7 @@
             </p>
           {:else if logs[job.id]?.length}
             <div
-              class="max-h-96 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--paper-strong)] font-mono text-[.72rem] leading-5"
+              class="max-h-96 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--paper-strong)] font-mono text-xs leading-5"
             >
               {#each logs[job.id] as event (event.id)}
                 <div
@@ -475,7 +478,7 @@
                   ><span class="font-bold">{eventLevel(event)}</span><span
                     class="whitespace-pre-wrap break-words"
                     >{eventLabel(event)}{#if event.payload_json.trace}<span
-                        class="mt-1 block whitespace-pre-wrap text-red-500"
+                        class="mt-1 block whitespace-pre-wrap text-[var(--danger)]"
                         >{String(event.payload_json.trace)}</span
                       >{/if}</span
                   >
@@ -508,11 +511,11 @@
 
 <style>
   .error-line {
-    background: color-mix(in srgb, #ef4444 8%, transparent);
-    color: #dc2626;
+    background: color-mix(in srgb, var(--danger) 8%, transparent);
+    color: var(--danger);
   }
   .warning-line {
-    background: color-mix(in srgb, #f59e0b 8%, transparent);
+    background: color-mix(in srgb, var(--warning) 8%, transparent);
   }
   @media (max-width: 640px) {
     .log-line {

@@ -160,7 +160,7 @@
   </header>
   {#if error}<p
       role="alert"
-      class="mt-4 rounded-xl border border-red-400/40 bg-red-500/10 p-3 text-sm text-red-600"
+      class="mt-4 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 text-sm text-[var(--danger)]"
     >
       {error}
     </p>{/if}
@@ -183,7 +183,7 @@
             <div class="flex flex-wrap items-center gap-2">
               <h3 class="font-semibold">{item.label}</h3>
               <span
-                class="rounded-full border border-[var(--line)] px-2 py-0.5 text-[.62rem] font-bold uppercase"
+                class="rounded-full border border-[var(--line)] px-2 py-0.5 text-xs font-bold"
                 >{item.credential_configured
                   ? `Key: ${item.credential_source}`
                   : 'No key'}</span
@@ -218,7 +218,7 @@
           >{#if item.credential_configured}<button
               onclick={() => remove(item)}
               disabled={busy === item.id}
-              class="btn btn-secondary text-red-500"
+              class="btn btn-secondary text-[var(--danger)]"
               ><Trash2 size={14} /> Remove credential</button
             >{/if}
         </div>

@@ -46,8 +46,12 @@ from .database import current_write_scope, database_problem, is_sqlite_busy
 from .http_compression import register_http_compression
 from .inline_settings_reach import require_inline_session_reach
 from .public_links.contracts import ProjectLinkContext, PublicLinkError
+from .request_errors import (
+    IMPOSSIBLE_RESPONSE_MESSAGE,
+    not_found_response,
+    validation_error_message,
+)
 from .review_holds import ReviewHoldActive
-from .update_maintenance import update_maintenance_active
 
 ViewFunction = TypeVar("ViewFunction", bound=Callable[..., Any])
 # Flask reuses the app context (and therefore ``g``) for nested request
@@ -119,6 +123,9 @@ def load_or_create_flask_secret(paths) -> str:
     return secret
 
 
+_PDF_WORKER = re.compile(r"/_app/immutable/(?:[\w-]+/)+pdf\.worker[\w.-]*\.mjs")
+
+
 def frontend_script_policy(static_dir: Path) -> str:
     """Build CSP hashes for the small inline bootstrap scripts in the SPA shell."""
 
@@ -159,7 +166,6 @@ _AMBIENT_READ_ENDPOINTS = frozenset(
         "frontend_asset",
         "manager_status",
         "pandrator_favicon",
-        "pandrator_logo_png",
         "pandrator_logo_webp",
         "spa",
         "static",
@@ -435,10 +441,7 @@ class ApiGuards:
         if method == "POST" and path in {
             "/api/v1/rvc/models",
             "/api/v1/services/tts/xtts/models",
-            "/api/v1/training",
         }:
-            return True
-        if method == "POST" and path.startswith("/api/v1/training/") and path.endswith("/retry"):
             return True
         return method == "DELETE" and path.startswith(
             "/api/v1/services/tts/xtts/models/"
@@ -507,7 +510,7 @@ class ApiGuards:
             return "app.run"
         if (
             path.endswith("/cancel")
-            or endpoint in {"job_cancel", "work_cancel", "training_cancel"}
+            or endpoint in {"job_cancel", "work_cancel"}
         ):
             return "app.cancel"
         if endpoint == "job_video_tail_decision":
@@ -531,7 +534,6 @@ class ApiGuards:
             "/agent-runs",
             "/preview",
             "/transcribe",
-            "/training",
             "/rvc/convert",
             "/sources/url",
             "/pdf/apply",
@@ -626,7 +628,11 @@ class ApiGuards:
             with self.services.database.snapshot_session() as db_session:
                 require_route_access(db_session, self.access_context(), rule, arguments, scopes)
         except KeyError as error:
-            return self.error_response("not_found", str(error.args[0]), 404)
+            return not_found_response(
+                error,
+                str(error.args[0]) if error.args else "Resource not found.",
+                self.error_response,
+            )
         return None
 
     def _private_job_access(self, principal: Principal, arguments: dict):
@@ -666,7 +672,6 @@ class ApiGuards:
         """Install lifecycle hooks and error handlers on the Flask app."""
 
         app = self.app
-        paths = self.services.paths
 
         @app.before_request
         def _request_context():
@@ -727,25 +732,6 @@ class ApiGuards:
                         if key != "project_link_id"
                     )
             if (
-                update_maintenance_active(paths.root)
-                and request.method in {"POST", "PUT", "PATCH", "DELETE"}
-                and endpoint
-                not in {
-                    "auth_login",
-                    "auth_logout",
-                    "auth_bootstrap",
-                    "auth_manager_bootstrap",
-                    "job_cancel",
-                    "work_cancel",
-                    "training_cancel",
-                }
-            ):
-                return self.error_response(
-                    "maintenance",
-                    "Pandrator is draining work for an update. Try again after it restarts.",
-                    503,
-                )
-            if (
                 request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 and endpoint
                 not in {
@@ -754,6 +740,7 @@ class ApiGuards:
                     "auth_manager_bootstrap",
                     "auth_automation_authorize",
                     "auth_automation_token",
+                    "account_password_reset_check",
                     "account_password_reset_redeem",
                     "public_link_redeem",
                     "health",
@@ -828,6 +815,11 @@ class ApiGuards:
                 "connect-src 'self'; style-src 'self' 'unsafe-inline'; "
                 f"script-src {self.script_policy}"
             )
+            if _PDF_WORKER.fullmatch(request.path):
+                # pdf.js decodes JPEG 2000 and JBIG2 scans with WebAssembly. A
+                # worker follows the policy of its own file, so the pages
+                # themselves stay without it.
+                response.headers["Content-Security-Policy"] += " 'wasm-unsafe-eval'"
             if _endpoint_name() == "artifact_content":
                 # Project files are untrusted documents, even when an account
                 # with broader authority opens them. A script-src 'self' policy
@@ -888,7 +880,7 @@ class ApiGuards:
         def _validation_error(error):
             return self.error_response(
                 "validation_error",
-                "The request payload is invalid.",
+                validation_error_message(error),
                 422,
                 error.errors(include_input=False, include_context=False),
             )
@@ -993,6 +985,6 @@ class ApiGuards:
             )
             return self.error_response(
                 "internal_error",
-                "An unexpected error occurred.",
+                IMPOSSIBLE_RESPONSE_MESSAGE,
                 500,
             )

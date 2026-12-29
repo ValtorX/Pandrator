@@ -176,15 +176,18 @@ def test_admission_replay_projects_full_receipt_without_duplicate_run(app_case, 
     assert second.headers["Idempotency-Replayed"] == "true"
     full = first.get_json() if first_view == "full" else second.get_json()
     compact = first.get_json() if first_view == "compact" else second.get_json()
+    # Only the long record of the settings is left out; what spoke is named instead.
     assert "settings_snapshot" in full
+    assert compact.pop("speech_settings").keys() == {"service", "model", "voice"}
     assert compact == {key: value for key, value in full.items() if key != "settings_snapshot"}
     with services["database"].session() as session:
         assert session.scalar(select(func.count()).select_from(GenerationRun).where(GenerationRun.session_id == session_id)) == 1
     full_list = client.get(url).get_json()["items"]
     compact_list = client.get(f"{url}?view=compact").get_json()["items"]
-    assert compact_list == [{key: value for key, value in item.items() if key != "settings_snapshot"} for item in full_list]
     limited_full = client.get(f"{url}?limit=25").get_json()["items"]
     limited_compact = client.get(f"{url}?view=compact&limit=25").get_json()["items"]
+    assert all(item.pop("speech_settings")["service"] for item in [*compact_list, *limited_compact])
+    assert compact_list == [{key: value for key, value in item.items() if key != "settings_snapshot"} for item in full_list]
     assert limited_compact == [
         {key: value for key, value in item.items() if key != "settings_snapshot"}
         for item in limited_full
@@ -286,6 +289,31 @@ def test_discovery_failure_preserves_health_and_redacts_catalogue_error(app_case
     assert "catalogue-secret-value" not in str(row)
     assert "another-secret" not in str(row)
     assert health.call_count == discovery.call_count == 1
+
+
+def test_optional_voice_discovery_warning_keeps_commercial_health_unknown(app_case, monkeypatch):
+    _client, _headers, services = app_case
+    config = configure_old_native(services)
+    with services["database"].session() as session:
+        workspace_id = initial_personal_workspace(session).id
+        session.get(WorkspaceSetting, (workspace_id, "services.tts")).value_json = config
+    catalogue = services["tts_catalogue"]
+    monkeypatch.setattr(
+        catalogue.providers, "health", Mock(return_value=TtsHealth(None, None))
+    )
+    monkeypatch.setattr(
+        catalogue.providers,
+        "enrich_catalog",
+        Mock(return_value={"voice_catalogue_warning": "Some voices could not be listed."}),
+    )
+
+    fresh, _ = catalogue.snapshot(refresh=True, service_ids=["audio_cpp"], include_profiles=False)
+    row = fresh["services"][0]
+    assert row["online"] is None
+    assert row["available"] is None
+    assert not row["availability_reason"]
+    assert row["voice_catalogue_warning"] == "Some voices could not be listed."
+    assert row["catalogue"]["complete"] is False
 
 
 @pytest.mark.parametrize(
@@ -480,22 +508,67 @@ def test_installed_models_are_known_without_a_refresh(app_case, monkeypatch):
     assert refused is not None and "not advertised" in str(refused)
 
 
-def test_a_kept_discovery_still_wins_and_installed_models_follow_it(app_case, monkeypatch):
-    client, _headers, services = app_case
-    catalogue = managed_audio_cpp(services, monkeypatch, INSTALLED, default=INSTALLED[0])
+def test_installed_models_decide_what_is_offered_after_a_refresh(app_case, monkeypatch):
+    client, headers, services = app_case
+    installed = [INSTALLED[0]]
+    catalogue = managed_audio_cpp(services, monkeypatch, installed, default=INSTALLED[0])
     clock = [100.0]
     monkeypatch.setattr("pandrator.web.tts_catalogue_service.monotonic", lambda: clock[0])
     monkeypatch.setattr(catalogue.providers, "health", lambda _service: TtsHealth(True, True))
     monkeypatch.setattr(
         tts_handler,
         "get_audio_cpp_model_catalog",
-        Mock(return_value=[{"id": BREEZE, "task": "vdes", "loaded": False}]),
+        Mock(
+            return_value=[
+                {"id": BREEZE, "task": "vdes", "loaded": False},
+                {"id": INSTALLED[1], "task": "tts", "loaded": True},
+            ]
+        ),
     )
     monkeypatch.setattr(tts_handler, "get_audio_cpp_voice_catalog", lambda *_a, **_k: [])
 
-    catalogue.snapshot(refresh=True, service_ids=["audio_cpp"], include_profiles=False)
+    refreshed, _ = catalogue.snapshot(
+        refresh=True, service_ids=["audio_cpp"], include_profiles=False
+    )
+    service = refreshed["services"][0]
+    assert service["models"] == [INSTALLED[0]]
+    assert BREEZE not in service["models"]
+
     kept, _ = catalogue.snapshot(service_ids=["audio_cpp"], include_profiles=False)
-    assert kept["services"][0]["models"] == [BREEZE]
+    kept_service = kept["services"][0]
+    assert kept_service["models"] == [INSTALLED[0]]
+    assert BREEZE not in kept_service["models"]
+
+    installed.append(INSTALLED[1])
+    full_service = catalogue.snapshot(
+        service_ids=["audio_cpp"], include_profiles=False
+    )[0]["services"][0]
+    live_row = next(
+        item for item in full_service["model_catalog"] if item["id"] == INSTALLED[1]
+    )
+    assert live_row.get("loaded") is True
+    page = client.get(
+        "/api/v1/services/tts",
+        query_string={"view": "compact", "service_id": "audio_cpp"},
+        headers=headers,
+    ).get_json()
+    page_service = next(item for item in page["services"] if item["id"] == "audio_cpp")
+    assert set(page_service["models"]) == set(INSTALLED)
+    assert BREEZE not in page_service["models"]
+    assert configure_through_app(client, INSTALLED[1]) is None
+    refused = configure_through_app(client, BREEZE)
+    assert refused is not None and "not advertised" in str(refused)
+
+    monkeypatch.setattr(
+        tts_handler,
+        "get_audio_cpp_model_catalog",
+        Mock(return_value=[{"id": BREEZE, "task": "vdes", "loaded": False}]),
+    )
+    shorter, _ = catalogue.snapshot(
+        refresh=True, service_ids=["audio_cpp"], include_profiles=False
+    )
+    assert set(shorter["services"][0]["models"]) == set(INSTALLED)
+    assert BREEZE not in shorter["services"][0]["models"]
 
     clock[0] += 400.0
     assert configure_through_app(client, INSTALLED[1]) is None

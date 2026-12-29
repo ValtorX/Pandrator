@@ -99,12 +99,15 @@
     >
   </div>
 {/if}
-{#if speechCatalogues.error}<p role="alert" class="text-sm text-red-600">
+{#if speechCatalogues.error}<p
+    role="alert"
+    class="text-sm text-[var(--danger)]"
+  >
     Could not refresh speech services: {speechCatalogues.error}
   </p>{/if}
 {#if speechCatalogues.serviceErrors[ttsSelection.selectedTtsService?.id ?? '']}<p
     role="alert"
-    class="text-sm text-red-600"
+    class="text-sm text-[var(--danger)]"
   >
     Could not check the selected provider: {speechCatalogues.serviceErrors[
       ttsSelection.selectedTtsService?.id ?? ''
@@ -127,7 +130,7 @@
   <select
     value={ttsSelection.selectedTtsService?.id ?? draft.ttsService}
     onchange={(event) => actions.chooseTtsService(event.currentTarget.value)}
-    class="w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+    class="input w-full"
     aria-label="TTS service"
     >{#if ttsSelection.availableTtsServices.length}<optgroup label="Available"
         >{#each ttsSelection.availableTtsServices as service}<option
@@ -155,7 +158,7 @@
       class="muted text-xs"
       role="status">Provider availability has not been checked yet.</span
     >{:else if ttsSelection.selectedTtsService && !ttsSelection.selectedTtsServiceUsable}<span
-      class="text-xs font-semibold text-red-500"
+      class="text-xs font-semibold text-[var(--danger)]"
       role="status"
       >{ttsSelection.selectedTtsService.availability_reason ||
         `${ttsSelection.selectedTtsService.name} is unavailable. Refresh availability or choose another provider.`}</span
@@ -204,7 +207,7 @@
       : 'Model'}<select
       value={draft.ttsModel}
       onchange={(event) => actions.chooseTtsModel(event.currentTarget.value)}
-      class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+      class="input mt-2 w-full"
       aria-label="TTS model"
       >{#each ttsSelection.ttsModels as item}<option value={item}>{item}</option
         >{/each}</select
@@ -245,7 +248,7 @@
       >
     </div>
     {#if activity.xttsModelsCompatibility}<p
-        class="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+        class="mt-3 rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--warning)]"
         role="status"
       >
         {activity.xttsModelsCompatibility}
@@ -287,7 +290,7 @@
                   type="button"
                   onclick={() => actions.removeXttsModel(model)}
                   disabled={Boolean(activity.deletingXttsModelId)}
-                  class="rounded-lg border border-red-300 px-3 py-2 text-xs font-semibold text-red-700 disabled:opacity-50"
+                  class="rounded-lg border border-[var(--danger)]/40 px-3 py-2 text-xs font-semibold text-[var(--danger)] disabled:opacity-50"
                   >{activity.deletingXttsModelId === model.id
                     ? 'Removing…'
                     : 'Remove'}</button
@@ -304,7 +307,7 @@
             bind:value={activity.xttsModelId}
             placeholder="custom/my-narrator-v1"
             disabled={activity.uploadingXttsModel}
-            class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm font-normal"
+            class="input mt-1 w-full"
           /></label
         ><label class="text-xs font-semibold"
           >Bundle files<input
@@ -333,14 +336,14 @@
           onclick={actions.uploadXttsModel}
           disabled={activity.uploadingXttsModel ||
             !ttsSelection.selectedTtsServiceUsable}
-          class="flex items-center gap-2 rounded-lg bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+          class="flex items-center gap-2 rounded-lg bg-[var(--action-bg)] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
           >{#if activity.uploadingXttsModel}<LoaderCircle
               class="animate-spin"
               size={14}
             /> Uploading model…{:else}<CloudUpload size={14} /> Upload and select{/if}</button
         >
         {#if activity.xttsModelUploadError}<p
-            class="basis-full rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
+            class="basis-full rounded-lg border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 text-xs text-[var(--danger)]"
             role="alert"
           >
             {activity.xttsModelUploadError}
@@ -362,7 +365,7 @@
             >
           </div>
           <progress
-            class="h-2 w-full overflow-hidden rounded-full accent-[var(--accent)]"
+            class="w-full"
             max="1"
             value={activity.xttsModelUploadProgress}
             aria-label="XTTS model upload progress"
@@ -399,7 +402,10 @@
         )?.id ?? '';
   }}
 />
-{#if ttsSelection.ttsLanguageIssue}<p class="text-sm text-red-600" role="alert">
+{#if ttsSelection.ttsLanguageIssue}<p
+    class="text-sm text-[var(--danger)]"
+    role="alert"
+  >
     {ttsSelection.ttsLanguageIssue}
   </p>{:else if !ttsSelection.selectedTtsLanguageSupport || ttsSelection.selectedTtsLanguageSupport.coverage !== 'exact'}
   <p class="muted text-xs" role="note">
@@ -414,9 +420,7 @@
 {#if ttsSelection.supportsPrebuiltVoices || ttsSelection.showClonedVoices}
   {#if !ttsSelection.audioCppLinkedReferences || !ttsSelection.showClonedVoices}
     <label class="text-sm font-semibold"
-      >Voice<select
-        bind:value={draft.voiceName}
-        class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+      >Voice<select bind:value={draft.voiceName} class="input mt-2 w-full"
         >{#if !ttsSelection.showClonedVoices || ttsSelection.selectedModelAllowsReferenceFree}<option
             value=""
             disabled={!ttsSelection.selectedModelAllowsReferenceFree &&
@@ -467,7 +471,11 @@
           ><Library size={14} /> Manage Voice Library</button
         >{:else}<button
           type="button"
-          onclick={() => actions.openVoiceLibrary('prebuilt')}
+          onclick={() =>
+            actions.openVoiceLibrary(
+              'prebuilt',
+              ttsSelection.selectedTtsServiceId
+            )}
           class="flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)]"
           ><Library size={14} /> Browse pre-built voices</button
         >{/if}
@@ -548,7 +556,7 @@
         >
           <LoaderCircle size={14} class="animate-spin" /> Loading saved voices…
         </p>{:else if speechCatalogues.voiceError}<p
-          class="mt-3 text-sm text-red-600"
+          class="mt-3 text-sm text-[var(--danger)]"
           role="alert"
         >
           Could not load saved voices: {speechCatalogues.voiceError}
@@ -655,8 +663,8 @@
       bind:value={draft.generationPrompt}
       rows="4"
       placeholder="For example: Warm, intimate narration with measured pacing and subtle excitement."
-      class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-    ></textarea><span class="muted mt-2 block text-xs"
+      class="input mt-2 w-full"></textarea><span
+      class="muted mt-2 block text-xs"
       >Sent with every segment as performance guidance. It does not rewrite the
       transcript and should not be spoken aloud.</span
     ></label
@@ -685,10 +693,7 @@
   <div class="rounded-xl border border-[var(--line)] p-4">
     <label class="block text-sm font-semibold">
       Text context
-      <select
-        bind:value={draft.ttsContextMode}
-        class="mt-2 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-      >
+      <select bind:value={draft.ttsContextMode} class="input mt-2 w-full">
         <option value="off">Off</option>
         <option value="before">Preceding text</option>
         <option value="both">Preceding and following text</option>
@@ -713,7 +718,7 @@
             max="20"
             step="1"
             bind:value={draft.performanceContextBefore}
-            class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+            class="input mt-1 w-full"
           />
         </label>
         {#if draft.ttsContextMode === 'both'}
@@ -725,7 +730,7 @@
               max="20"
               step="1"
               bind:value={draft.performanceContextAfter}
-              class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+              class="input mt-1 w-full"
             />
           </label>
         {/if}
@@ -737,13 +742,13 @@
             max="16000"
             step="1"
             bind:value={draft.performanceContextMaxChars}
-            class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+            class="input mt-1 w-full"
           />
         </label>
       </div>
     {/if}
     {#if ttsSelection.invalidTextContext}
-      <p class="mt-2 text-xs text-red-500" role="status">
+      <p class="mt-2 text-xs text-[var(--danger)]" role="status">
         Use 0–20 context blocks and a budget of 0–16,000 characters.
       </p>
     {/if}
@@ -763,7 +768,7 @@
       max="20"
       step="1"
       bind:value={draft.ttsMaxAttempts}
-      class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+      class="input mt-2 w-full"
     />
     <span class="muted mt-2 block text-xs font-normal"
       >Includes the first call. Use 1 to disable provider retries.</span
@@ -788,7 +793,7 @@
       max="3600"
       step="1"
       bind:value={draft.ttsRetryTimeoutSeconds}
-      class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+      class="input mt-2 w-full"
     />
     <span class="muted mt-2 block text-xs font-normal"
       >Includes retry waits. The default is 15 minutes per request.</span
@@ -796,7 +801,7 @@
   </label>
 </div>
 {#if ttsSelection.invalidTtsRetries}
-  <p class="text-xs text-red-500" role="status">
+  <p class="text-xs text-[var(--danger)]" role="status">
     Use 1–20 speech attempts and a retry time limit of 1–3600 seconds.
   </p>
 {/if}
@@ -809,7 +814,7 @@
       max="8"
       step="1"
       bind:value={draft.ttsConcurrentRequests}
-      class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+      class="input mt-2 w-full"
     />
     <span class="muted mt-2 block text-xs font-normal">
       Send 1–8 segment requests at once. Start with 2 if your provider quota
@@ -837,7 +842,7 @@
         min="1"
         max={ttsSelection.maximumTtsBatchSize}
         bind:value={draft.ttsBatchSize}
-        class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+        class="input mt-1 w-full"
       /></label
     >
   </div>

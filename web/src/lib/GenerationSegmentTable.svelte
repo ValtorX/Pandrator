@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { choose } from './stored-choice';
   import {
     Pencil,
     Bell,
@@ -45,6 +46,7 @@
 
   let {
     items,
+    activePlayingId = '',
     pendingGeneration = {},
     selectedRows,
     loading,
@@ -99,20 +101,15 @@
     previewSegmentId = '',
     onpreviewrequest,
     scrollRoot = null,
-    overscan = 6,
-    estimatedRowHeight = 280,
-    boundaryRowHeight = 13,
-    virtualizeThreshold = 50,
     activeSegmentId = '',
     pinnedSegmentIds = [],
-    onshowallchange,
     soundCues = {},
     onsound,
     onsoundedit,
-    onvisiblesegments,
-    showAll = $bindable(false)
+    onvisiblesegments
   }: {
     items: GenerationSegment[];
+    activePlayingId?: string;
     pendingGeneration?: Record<string, string>;
     selectedRows: string[];
     loading: boolean;
@@ -188,22 +185,11 @@
     ) => void;
     topologyDisabled?: boolean;
     textMode?: 'display' | 'speech';
-    /** Explicit scroll host. Defaults to the closest scrollable ancestor. */
+    /** Explicit scroll host. */
     scrollRoot?: HTMLElement | null;
-    /** Rendered rows kept above/below the viewport on each side. */
-    overscan?: number;
-    /** Slot height estimate until a row is measured. */
-    estimatedRowHeight?: number;
-    /** Height folded into each slot for its boundary row. */
-    boundaryRowHeight?: number;
-    /** Item counts at or below this render fully (no virtualization). */
-    virtualizeThreshold?: number;
     /** Playing row pinned alongside the preview row (playlist controller). */
     activeSegmentId?: string;
     pinnedSegmentIds?: string[];
-    onshowallchange?: (showAll: boolean) => void;
-    /** Accessible non-virtualized fallback; drawer may bind to own it. */
-    showAll?: boolean;
     soundCues?: Record<string, ProjectSoundCue[]>;
     onsound?: (item: GenerationSegment) => void;
     onsoundedit?: (cue: ProjectSoundCue) => void;
@@ -386,9 +372,13 @@
   // tested under plain node); this component owns scroll listeners,
   // measured row heights, and rendering with top/bottom spacer rows so the
   // scrollbar and total counts keep loaded-data semantics.
+  const OVERSCAN = 6;
+  const ESTIMATED_ROW_HEIGHT = 280;
+  const BOUNDARY_ROW_HEIGHT = 13;
+  const VIRTUALIZE_THRESHOLD = 50;
+  let showAll = $state(false);
   let tableEl = $state<HTMLElement | null>(null);
   let tbodyEl = $state<HTMLElement | null>(null);
-  let hostEl = $state<HTMLElement | null>(null);
   let scrollPos = $state(0);
   let viewportH = $state(0);
   let focusedSegmentId = $state('');
@@ -408,7 +398,7 @@
   let scrollRaf = 0;
 
   const virtualEnabled = $derived(
-    items.length > virtualizeThreshold && !showAll
+    items.length > VIRTUALIZE_THRESHOLD && !showAll
   );
 
   const indexById = $derived(
@@ -439,8 +429,8 @@
       slotHeights(
         items.length,
         (index) => measured.get(items[index].id),
-        estimatedRowHeight,
-        compactRows ? 0 : boundaryRowHeight
+        ESTIMATED_ROW_HEIGHT,
+        compactRows ? 0 : BOUNDARY_ROW_HEIGHT
       )
     )
   );
@@ -451,7 +441,7 @@
       offsets,
       scrollPos,
       viewportH,
-      overscan,
+      OVERSCAN,
       virtualEnabled ? pinnedIndexes : []
     )
   );
@@ -463,28 +453,12 @@
     onvisiblesegments?.(visibleIndexes.map((index) => items[index].id));
   });
 
-  function findScrollHost(node: HTMLElement | null): HTMLElement | null {
-    let ancestor = node?.parentElement ?? null;
-    while (ancestor) {
-      const overflowY = getComputedStyle(ancestor).overflowY;
-      if (overflowY === 'auto' || overflowY === 'scroll') return ancestor;
-      ancestor = ancestor.parentElement;
-    }
-    return null;
-  }
-
   function updateViewport() {
-    if (!tbodyEl) return;
-    const host = scrollRoot ?? hostEl;
-    if (host) {
-      const hostRect = host.getBoundingClientRect();
-      const bodyRect = tbodyEl.getBoundingClientRect();
-      scrollPos = Math.max(0, hostRect.top - bodyRect.top);
-      viewportH = host.clientHeight;
-    } else if (typeof window !== 'undefined') {
-      scrollPos = Math.max(0, -tbodyEl.getBoundingClientRect().top);
-      viewportH = window.innerHeight;
-    }
+    if (!tbodyEl || !scrollRoot) return;
+    const hostRect = scrollRoot.getBoundingClientRect();
+    const bodyRect = tbodyEl.getBoundingClientRect();
+    scrollPos = Math.max(0, hostRect.top - bodyRect.top);
+    viewportH = scrollRoot.clientHeight;
   }
 
   function handleViewportScroll() {
@@ -581,13 +555,17 @@
 
   function setShowAll(value: boolean) {
     showAll = value;
-    onshowallchange?.(value);
   }
 
   // Reveal API for the drawer (keyboard arrows, playlist navigation):
   // call scrollToSegment(id) BEFORE falling back to querySelector, because
   // offscreen rows are not mounted until revealed. The target row is pinned
   // while scrolling so measurement passes cannot unmount it mid-reveal.
+  /** The person scrolls: a reveal still under way must not pull the list back. */
+  export function stopReveal() {
+    revealToken += 1;
+    revealId = '';
+  }
   // Returns false when the id is not loaded.
   export async function scrollToSegment(
     segmentId: string,
@@ -604,7 +582,7 @@
     const current = () => token === revealToken;
     try {
       if (virtualEnabled) {
-        const host = scrollRoot ?? hostEl ?? findScrollHost(tableEl);
+        const host = scrollRoot;
         const rowTop = offsets[index];
         const rowHeight = offsets[index + 1] - offsets[index];
         const view = viewportH || 600;
@@ -617,10 +595,6 @@
             scrollPos < min ? min : scrollPos > rowTop ? rowTop : scrollPos;
         } else target = rowTop + rowHeight / 2 - view / 2;
         if (host) host.scrollTop = Math.max(0, target);
-        else if (typeof window !== 'undefined')
-          window.scrollTo({
-            top: window.scrollY + target - scrollPos
-          });
         updateViewport();
         await tick();
         await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -654,13 +628,6 @@
       // unmount the row a newer call just pinned.
       if (current()) revealId = '';
     }
-  }
-
-  // Profiler/test hook: ids currently mounted (window union pinned rows).
-  export function getRenderedSegmentIds(): string[] {
-    return visibleIndexes
-      .map((index) => items[index]?.id)
-      .filter((id): id is string => Boolean(id));
   }
 
   $effect(() => {
@@ -713,30 +680,18 @@
   });
 
   $effect(() => {
-    // Resolve lazily so late drawer layout still finds its scroll host.
-    if (!scrollRoot && !hostEl && tableEl) {
-      hostEl = findScrollHost(tableEl);
-    }
-  });
-
-  $effect(() => {
-    // Scroll/resize listeners follow the resolved host (explicit prop wins).
-    // Host layout changes (drawer panels opening, window zoom) do not fire
-    // window resize, so the host gets its own ResizeObserver.
-    const host = scrollRoot ?? hostEl;
+    // Scroll/resize listeners follow the explicit scroll host. Host layout
+    // changes (panels opening, window zoom) do not fire window resize, so the
+    // host gets its own ResizeObserver.
+    const host = scrollRoot;
     host?.addEventListener('scroll', handleViewportScroll, { passive: true });
     window.addEventListener('resize', handleViewportScroll);
     const hostResize = new ResizeObserver(handleViewportScroll);
     if (host) hostResize.observe(host);
-    if (!host)
-      window.addEventListener('scroll', handleViewportScroll, {
-        passive: true
-      });
     updateViewport();
     return () => {
       host?.removeEventListener('scroll', handleViewportScroll);
       window.removeEventListener('resize', handleViewportScroll);
-      if (!host) window.removeEventListener('scroll', handleViewportScroll);
       hostResize.disconnect();
     };
   });
@@ -818,6 +773,7 @@
         use:measureRow={item.id}
         onclick={(event) => onselect(item, event)}
         class:selected={selectedRows.includes(item.id)}
+        class:now-playing={item.id === activePlayingId}
         class:removed={item.removed}
         data-segment-id={item.id}
         data-segment-ordinal={item.ordinal}
@@ -849,7 +805,7 @@
         <td class="narrative-cell">
           {#if item.speaker && multiVoice}
             <span
-              class="mb-1 inline-flex rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[.62rem] font-semibold text-[var(--accent)]"
+              class="mb-1 inline-flex rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-semibold text-[var(--accent)]"
               >{speakerNames[item.speaker] ?? item.speaker}</span
             >
           {/if}
@@ -857,7 +813,7 @@
               class="mb-1 mr-1 inline-flex gap-1"
               data-testid="scene-mark-badges"
               >{#each sceneMarkOptions.filter((option) => item[option.key]) as option (option.key)}<span
-                  class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[.62rem] font-semibold text-amber-800"
+                  class="rounded-full bg-[var(--warning-soft)] px-2 py-0.5 text-xs font-semibold text-[var(--warning)]"
                   >{option.label}</span
                 >{/each}</span
             >
@@ -946,7 +902,7 @@
           {:else}
             {#if textMode === 'speech'}
               <div
-                class="mb-1 flex items-center gap-1.5 text-[.65rem] font-medium text-[var(--accent)]"
+                class="mb-1 flex items-center gap-1.5 text-xs font-medium text-[var(--accent)]"
               >
                 <span class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5"
                   >Spoken override (TTS only)</span
@@ -1051,7 +1007,7 @@
               ></textarea>
               {#if item.optimized_text && item.optimized_text !== item.text}
                 <p
-                  class="muted mt-0.5 mb-1 truncate text-[.65rem]"
+                  class="muted mt-0.5 mb-1 truncate text-xs"
                   title={`Spoken: ${item.optimized_text}`}
                 >
                   <span class="font-medium text-[var(--accent)]">Spoken:</span>
@@ -1102,6 +1058,7 @@
                   ></span
                 >
                 <textarea
+                  class="input input-sm"
                   rows="1"
                   readonly
                   value={instruction}
@@ -1241,7 +1198,7 @@
                         event.stopPropagation();
                         onreview(item);
                       }}
-                      class="mb-2 flex max-w-full items-center gap-1.5 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1.5 text-left text-[.68rem] font-semibold text-[var(--accent)]"
+                      class="mb-2 flex max-w-full items-center gap-1.5 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--accent)]"
                     >
                       <WandSparkles size={12} />
                       <span class="truncate"
@@ -1250,14 +1207,14 @@
                           : 'Compare speech delivery'}</span
                       >
                       <span
-                        class="rounded-full bg-[var(--paper)] px-1.5 py-0.5 text-[.58rem] uppercase"
+                        class="rounded-full bg-[var(--paper)] px-1.5 py-0.5 text-xs"
                         >{item.speech_plan?.mode_used ??
                           item.optimization_status ??
                           'generated'}</span
                       >
                       {#if item.speech_plan?.proposals?.length}
                         <span
-                          class="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[.58rem] uppercase text-amber-700"
+                          class="rounded-full bg-[var(--warning-soft)] px-1.5 py-0.5 text-xs text-[var(--warning)]"
                           >{item.speech_plan.proposals.length} proposed</span
                         >
                       {/if}
@@ -1283,7 +1240,7 @@
                             .value as GenerationSegment['node_kind']
                         })}
                       aria-label="Segment role"
-                      class="mini"
+                      class="input input-sm"
                     >
                       <option value="paragraph">Paragraph</option>
                       <option value="heading">Heading</option>
@@ -1361,7 +1318,7 @@
                         onlanguagechange(item, event.currentTarget.value)}
                       aria-label={`Language for segment ${item.ordinal + 1}`}
                       disabled={speechOptionsLoading}
-                      class="mini max-w-48"
+                      class="input input-sm max-w-48"
                     >
                       <option value=""
                         >Inherited · {onlanguagelabel(
@@ -1392,8 +1349,12 @@
                   onfocus={() => ontakehistory?.(item)}
                   onpointerdown={() => ontakehistory?.(item)}
                   onchange={(event) =>
-                    onselecttake(item, event.currentTarget.value)}
-                  class="mini mt-1 w-full"
+                    choose(
+                      event.currentTarget,
+                      (id) => onselecttake(item, id),
+                      () => onactivetake(item)?.id
+                    )}
+                  class="input input-sm mt-1 w-full"
                 >
                   {#each item.takes as take}
                     <option value={take.id}
@@ -1460,7 +1421,7 @@
       </tr>
     {/if}
   </tbody>
-  {#if items.length > virtualizeThreshold}
+  {#if items.length > VIRTUALIZE_THRESHOLD}
     <tfoot>
       <tr>
         <td
@@ -1489,7 +1450,7 @@
   .block-instruction-field {
     display: block;
     margin: 0.65rem 0.65rem 0.45rem;
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
     color: var(--muted);
   }
   .block-instruction-field > span {
@@ -1500,19 +1461,8 @@
   }
   .block-instruction-field textarea {
     width: 100%;
-    min-height: 2rem;
-    padding: 0.45rem 0.6rem;
-    border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
-    border-radius: 0.5rem;
-    background: color-mix(in srgb, var(--paper-strong) 85%, var(--accent-soft));
-    color: var(--ink);
-    font-size: 0.8rem;
     field-sizing: content;
     resize: vertical;
-  }
-  .block-instruction-field textarea:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
   }
   table {
     min-width: 680px;
@@ -1539,7 +1489,7 @@
     border-radius: 0.35rem;
     background: var(--accent-soft);
     color: var(--accent);
-    font-size: 0.65rem;
+    font-size: 0.8125rem;
   }
   .mark-toggle {
     appearance: none;
@@ -1618,9 +1568,14 @@
   tr.selected {
     background: var(--accent-soft);
   }
+  tr.now-playing > td {
+    background: var(--accent-soft);
+  }
+  tr.now-playing > td:first-child {
+    box-shadow: inset 4px 0 0 var(--accent);
+  }
   .status {
-    font-size: 0.68rem;
-    text-transform: uppercase;
+    font-size: 0.8125rem;
     color: var(--muted);
   }
   .mini {
@@ -1628,26 +1583,25 @@
     border-radius: 0.45rem;
     background: var(--paper);
     padding: 0.3rem 0.45rem;
-    font-size: 0.68rem;
+    font-size: 0.8125rem;
   }
   .verification-badge {
     display: inline-flex;
     margin-top: 0.35rem;
     border-radius: 999px;
     padding: 0.2rem 0.45rem;
-    font-size: 0.6rem;
+    font-size: 0.8125rem;
     font-weight: 750;
-    text-transform: uppercase;
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
   }
   .verification-badge.warning {
     background: rgba(245, 158, 11, 0.13);
-    color: #b45309;
+    color: var(--warning);
   }
   .verification-badge.failed {
     background: rgba(239, 68, 68, 0.13);
-    color: #dc2626;
+    color: var(--danger);
   }
   .action {
     display: flex;
@@ -1656,7 +1610,7 @@
     border: 1px solid var(--line);
     border-radius: 0.55rem;
     padding: 0.4rem 0.6rem;
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
     font-weight: 700;
   }
   .action:disabled {

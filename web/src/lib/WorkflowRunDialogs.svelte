@@ -205,7 +205,7 @@
       {/if}
       {#if pendingRun.impact.dependent_selections?.length}
         <div
-          class="mt-4 rounded-xl border border-amber-400/40 bg-amber-500/10 p-4 text-sm"
+          class="mt-4 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-4 text-sm"
         >
           <strong>Selections that will need a compatible new version</strong>
           <div class="mt-2 flex flex-wrap gap-2">
@@ -248,7 +248,7 @@
         <button
           onclick={() => onrerun(pendingRun.stage)}
           disabled={runPending}
-          class="flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
+          class="flex items-center gap-2 rounded-xl bg-[var(--action-bg)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
         >
           <Play size={16} />
           {pendingRun.countingAudio
@@ -305,7 +305,7 @@
       <div class="mt-4 space-y-2">
         {#each pendingMismatch.mismatches as mismatch}
           <div
-            class="rounded-xl border border-amber-400/40 bg-amber-500/10 p-4 text-sm"
+            class="rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-4 text-sm"
           >
             <strong>{mismatchStageLabel(mismatch.stage)}</strong>
             {#if mismatch.reasons?.length}
@@ -345,7 +345,7 @@
           data-generate-selected-text
           onclick={() => onreuse(pendingMismatch)}
           disabled={runPending}
-          class="flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
+          class="flex items-center gap-2 rounded-xl bg-[var(--action-bg)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
         >
           <Play size={16} /> Generate with selected text
         </button>

@@ -325,15 +325,21 @@ test('refusals sort into the remedies the dialog shows', () => {
   });
 });
 
+/** Answers like the server, but the first answer of request `lost` never arrives. */
+function answersExcept(lost, requests, answer = () => Response.json({})) {
+  return async (url, request) => {
+    requests.push({ url: String(url), request });
+    if (requests.length === lost) throw new TypeError('connection lost');
+    return answer();
+  };
+}
+
 test('preview and apply post to the scene break routes and replay an unchanged apply', async (t) => {
   const requests = [];
-  t.mock.method(globalThis, 'fetch', async (url, request) => {
-    requests.push({ url: String(url), request });
-    return Response.json({});
-  });
+  t.mock.method(globalThis, 'fetch', answersExcept(2, requests));
   await sceneBreakApi.preview('project one');
   const attempt = new ApiMutationAttempt();
-  await sceneBreakApi.apply('project one', 'sb1:hash', attempt);
+  await assert.rejects(sceneBreakApi.apply('project one', 'sb1:hash', attempt));
   await sceneBreakApi.apply('project one', 'sb1:hash', attempt);
   await sceneBreakApi.apply('project one', 'sb1:other', attempt);
 
@@ -359,10 +365,7 @@ test('preview and apply post to the scene break routes and replay an unchanged a
 
 test('apply sends the accepted proposals only when there are some', async (t) => {
   const requests = [];
-  t.mock.method(globalThis, 'fetch', async (url, request) => {
-    requests.push({ url: String(url), request });
-    return Response.json({});
-  });
+  t.mock.method(globalThis, 'fetch', answersExcept(3, requests));
   await sceneBreakApi.apply('project', 'sb1:hash', new ApiMutationAttempt(), {
     jobId: 'job-1',
     segmentIds: ['p3', 'p6']
@@ -381,10 +384,12 @@ test('apply sends the accepted proposals only when there are some', async (t) =>
   });
   // The accepted ids are part of the request: another selection is another request.
   const attempt = new ApiMutationAttempt();
-  await sceneBreakApi.apply('project', 'sb1:hash', attempt, {
-    jobId: 'job-1',
-    segmentIds: ['p3']
-  });
+  await assert.rejects(
+    sceneBreakApi.apply('project', 'sb1:hash', attempt, {
+      jobId: 'job-1',
+      segmentIds: ['p3']
+    })
+  );
   await sceneBreakApi.apply('project', 'sb1:hash', attempt, {
     jobId: 'job-1',
     segmentIds: ['p3']
@@ -402,13 +407,13 @@ test('apply sends the accepted proposals only when there are some', async (t) =>
 
 test('propose posts the optional range with an idempotency key', async (t) => {
   const requests = [];
-  t.mock.method(globalThis, 'fetch', async (url, request) => {
-    requests.push({ url: String(url), request });
-    return Response.json(
-      { job_id: 'job-1', status: 'queued' },
-      { status: 202 }
-    );
-  });
+  t.mock.method(
+    globalThis,
+    'fetch',
+    answersExcept(3, requests, () =>
+      Response.json({ job_id: 'job-1', status: 'queued' }, { status: 202 })
+    )
+  );
   const queued = await sceneBreakApi.propose('project one', {
     firstChapter: 1,
     lastChapter: 6
@@ -416,7 +421,9 @@ test('propose posts the optional range with an idempotency key', async (t) => {
   assert.deepEqual(queued, { job_id: 'job-1', status: 'queued' });
   await sceneBreakApi.propose('project one');
   const attempt = new ApiMutationAttempt();
-  await sceneBreakApi.propose('project one', { firstChapter: 2 }, attempt);
+  await assert.rejects(
+    sceneBreakApi.propose('project one', { firstChapter: 2 }, attempt)
+  );
   await sceneBreakApi.propose('project one', { firstChapter: 2 }, attempt);
   for (const { url, request } of requests) {
     assert.equal(request.method, 'POST');

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 import shutil
 import threading
@@ -25,11 +26,17 @@ from pandrator.logic.dubbing.crispasr import (
     validate_model_quantization,
 )
 from pandrator.logic.dubbing.stt_backends import normalize_stt_backend
-from pandrator.logic.dubbing.stt_languages import validate_stt_language
+from pandrator.logic.dubbing.stt_languages import (
+    alias_stt_language,
+    validate_stt_language,
+)
 from pandrator.logic.dubbing.stt_provider_profiles import CLOUD_STT_ENGINE_IDS, is_cloud_stt_engine
 from pandrator.logic.dubbing.transcript_normalization import load_transcript
 from pandrator.logic.dubbing.transcription import transcribe_source_file_with_metadata
+from pandrator.logic.job_failures import explain_job_failure
 from pandrator.logic.media_input_policy import LOCAL_MEDIA_INPUT_OPTIONS
+from pandrator.logic.model_acquisition import ModelAcquisitionDenied
+from pandrator.logic.timeline_audio import timeline_audio_filter, timeline_video_null_output
 from pandrator.runtime import DataPaths
 
 from .access.contracts import AccessContext, AccessDenied
@@ -37,19 +44,18 @@ from .access.private_transcription_policy import (
     PrivateTranscriptionNotFound,
     PrivateWorkAction,
     get_private_transcription,
-    private_job_visibility_clause,
     require_private_workspace,
 )
+from .accounts.administration import AdministratorRequired
 from .accounts.execution_actor import UserActor, actor_from_principal, current_execution_actor
 from .accounts.private_work_models import QuickTranscriptionOwner
 from .auth import Principal
 from .connection_fields import HostFieldRefused, reach_fields
 from .credential_identity import credential_namespace
-from .credentials import SecretRedactor, hydrate_stt_settings
+from .credentials import SecretRedactor
 from .database import Database
 from .host_field_trust import require_trusted_host_fields
 from .idempotency import IdempotencyService
-from .job_identity import job_ownership
 from .jobs import JobQueue
 from .maintenance_threads import MaintenanceThread
 from .media_process import resolve_ffmpeg_executable
@@ -69,6 +75,8 @@ from .quick_transcription_schemas import (
 )
 from .settings_identity import workspace_setting_in_workspace
 from .stt_resources import stt_resource_keys
+
+logger = logging.getLogger(__name__)
 
 TERMINAL = {"succeeded", "failed", "canceled", "interrupted"}
 MIME_TYPES = {
@@ -242,7 +250,7 @@ def _transcription_warnings(metadata: Any) -> list[str]:
     """The advisories a finished transcript should carry to its reader."""
 
     check = metadata.get("language_check") if isinstance(metadata, dict) else None
-    message = check.get("message") if isinstance(check, dict) and check.get("mixed") else None
+    message = check.get("message") if isinstance(check, dict) else None
     return [message] if isinstance(message, str) and message.strip() else []
 
 
@@ -356,6 +364,94 @@ class TranscriptionError(ValueError):
         self.status = status
 
 
+# The five causes told on the base branch, with their exact codes and sentences.
+_BASE_TOLD_CODES = frozenset(
+    {"disk_full", "ffmpeg_missing", "media_too_long", "no_audio_track", "service_unreachable"}
+)
+_SERVICE_UNREACHABLE_MESSAGE = (
+    "The transcription service does not answer. Start it or choose another engine, "
+    "then try again."
+)
+# Safe sentences for the new causes. None carries a recording's words, a file
+# name, a path, or a provider's answer.
+_SAFE_FAILURES: dict[str, str] = {
+    "media_unreadable": "The recording could not be read. Check the file and try again.",
+    "engine_missing": (
+        "The selected speech recognition engine is not installed. "
+        "Install it or choose another engine, then try again."
+    ),
+    "model_download_not_allowed": (
+        "The selected model is not on this computer and only an Administrator may "
+        "download it. Ask an Administrator to install it, or choose another model."
+    ),
+    "provider_refused": (
+        "The speech service refused the request. Check the provider's settings or try again later."
+    ),
+}
+_TOLD_FAILURES = _BASE_TOLD_CODES | frozenset(_SAFE_FAILURES)
+_GENERIC_FAILURE_MESSAGE = (
+    "Transcription failed. Check that the media is readable and the selected STT service is available."
+)
+_BASE_GENERIC_FAILURE = "Transcription failed. Check the media and configured STT service."
+_MEDIA_SUFFIXES = frozenset(
+    {".wav", ".mp3", ".mp4", ".m4a", ".flac", ".ogg", ".mkv", ".webm", ".mov", ".avi"}
+)
+# cloud_stt.py:984 puts the HTTP status into this fixed form.
+_CLOUD_STT_STATUS = re.compile(r"Azure Speech request failed with HTTP (401|403|429)\.")
+_REFUSED_HTTP_STATUSES = frozenset({401, 403, 429})
+
+
+def _response_status(error: Exception) -> int | None:
+    response = getattr(error, "response", None)
+    if response is None:
+        return None
+    try:
+        return int(response.status_code)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _classify_failure(error: Exception) -> str | None:
+    """A new safe code from explicit exception types or a fixed HTTP status, else None."""
+
+    if isinstance(error, (ModelAcquisitionDenied, AdministratorRequired)):
+        return "model_download_not_allowed"
+    status = _response_status(error)
+    if status in _REFUSED_HTTP_STATUSES or _CLOUD_STT_STATUS.search(str(error)):
+        return "provider_refused"
+    if isinstance(error, (ModuleNotFoundError, ImportError)):
+        return "engine_missing"
+    if isinstance(error, FileNotFoundError):
+        missing = str(error.filename or "")
+        suffix = Path(missing).suffix.casefold()
+        if suffix in _MEDIA_SUFFIXES:
+            return "media_unreadable"
+        return "engine_missing" if missing else "media_unreadable"
+    known = explain_job_failure(error)
+    if known is not None and known.code not in _BASE_TOLD_CODES:
+        return "media_unreadable"
+    return None
+
+
+def _told_failure(error: Exception) -> Exception:
+    if isinstance(error, TranscriptionError):
+        return error
+    known = explain_job_failure(error)
+    if known is not None and known.code in _BASE_TOLD_CODES:
+        message = (
+            _SERVICE_UNREACHABLE_MESSAGE
+            if known.code == "service_unreachable"
+            else known.message
+        )
+        return TranscriptionError(known.code, message)
+    code = _classify_failure(error)
+    if code is None:
+        # Outside the filtered job log, and without any text of the recording.
+        logger.warning("Quick transcription failed with %s.", type(error).__name__)
+        return RuntimeError(_BASE_GENERIC_FAILURE)
+    return TranscriptionError(code, _SAFE_FAILURES[code])
+
+
 def _aware(value):
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
@@ -394,15 +490,6 @@ class QuickTranscriptionService:
     def _directory(self, identifier: str) -> Path:
         # Identifiers come from a database record, never a caller's path.
         return self.root / identifier
-
-    def hidden_job_ids(self, context: AccessContext, identifiers) -> set[str]:
-        """Compatibility for bounded callers; external lists filter before their limit."""
-        candidates = [identifier for identifier in identifiers if identifier]
-        if not candidates:
-            return set()
-        with self.database.snapshot_session() as session:
-            allowed = private_job_visibility_clause(session, context)
-            return set(session.scalars(select(Job.id).where(Job.id.in_(candidates), ~allowed)))
 
     @staticmethod
     def _context(principal: Principal) -> AccessContext:
@@ -532,8 +619,11 @@ class QuickTranscriptionService:
                 try:
                     settings["stt_language"] = validate_stt_language(
                         canonical_engine,
-                        settings.get("stt_language")
-                        or settings.get("whisper_language"),
+                        alias_stt_language(
+                            settings.get("stt_language")
+                            or settings.get("whisper_language"),
+                            canonical_engine,
+                        ),
                     )
                 except ValueError as error:
                     raise TranscriptionError(
@@ -779,10 +869,15 @@ class QuickTranscriptionService:
                 }
                 result["inline_result"] = True
         if status in {"failed", "interrupted"}:
-            result["error"] = {
-                "code": "transcription_failed",
-                "message": "Transcription failed. Check that the media is readable and the selected STT service is available.",
-            }
+            code = job.error_code if job is not None else None
+            message = job.error_message if job is not None else None
+            if code in _TOLD_FAILURES and message:
+                result["error"] = {"code": code, "message": message}
+            else:
+                result["error"] = {
+                    "code": "transcription_failed",
+                    "message": _GENERIC_FAILURE_MESSAGE,
+                }
         return result
 
     def get(
@@ -858,21 +953,32 @@ class QuickTranscriptionService:
                     self._erase(session, record, "deleted")
             return self._snapshot(session, record, include_result=False)
 
+    def _remove_path(self, path: Path):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            # Report the class only; nothing about the file's name or contents.
+            logger.warning("Quick transcription cleanup could not remove an item: %s", type(error).__name__)
+
     def _remove_inputs(self, identifier: str):
         directory = self._directory(identifier)
         if directory.is_dir():
             for child in directory.iterdir():
                 if not child.name.startswith("result."):
-                    if child.is_dir():
-                        shutil.rmtree(child)
-                    else:
-                        child.unlink(missing_ok=True)
+                    self._remove_path(child)
 
     def _erase(self, session, record, state):
         directory = self._directory(record.id)
+        removed = True
         if directory.exists():
-            shutil.rmtree(directory)
-        record.state = state
+            self._remove_path(directory)
+            removed = not directory.exists()
+        # A held-open folder stays in "deleting" so maintenance tries again,
+        # while its settings, hash and job text are cleared immediately.
+        record.state = state if removed else "deleting"
         record.settings_json = {}
         record.sha256 = ""
         record.source_suffix = ""
@@ -918,7 +1024,7 @@ class QuickTranscriptionService:
             known = set(session.scalars(select(QuickTranscription.id)).all())
             for directory in self.root.iterdir():
                 if directory.is_dir() and directory.name not in known:
-                    shutil.rmtree(directory)
+                    self._remove_path(directory)
 
     def start_maintenance(self):
         if self._thread is not None:
@@ -952,37 +1058,17 @@ class QuickTranscriptionService:
         execution = prepare_private_transcription_execution(
             self.database, self.paths, payload, cancel_event
         )
-        if execution is None:
-            with self.database.session() as session:
-                record = session.get(QuickTranscription, identifier)
-                if (
-                    not record
-                    or record.job_id is None
-                    or record.job_id != payload.get("_job_id")
-                    or record.state != "submitted"
-                ):
-                    raise ProcessCancelled("This transcription is no longer active.")
-                settings = copy.deepcopy(record.settings_json)
-                job = session.get(Job, record.job_id)
-                if job is None:
-                    raise ProcessCancelled("This transcription has no retained job.")
-                workspace_id = job_ownership(session, job).workspace_id
-                source_suffix = record.source_suffix
-                transcript_format = record.format
-            generation = payload.get("_lease_generation", 0)
-        else:
-            header = execution.header
-            identifier = header.transcription_id
-            settings = copy.deepcopy(execution.settings)
-            workspace_id = header.workspace_id
-            source_suffix = header.source_suffix
-            transcript_format = header.format
-            generation = header.lease[2]
+        header = execution.header
+        identifier = header.transcription_id
+        settings = copy.deepcopy(execution.settings)
+        source_suffix = header.source_suffix
+        transcript_format = header.format
+        generation = header.lease[2]
         initial_selection = settings.pop(_SELECTION_KEY, None)
         settings.pop(_WARNINGS_KEY, None)
         require_word_timestamps = transcript_format != "txt"
         directory = self._directory(identifier)
-        suffix = f"-{new_id()}" if execution is not None else ""
+        suffix = f"-{new_id()}"
         scratch = directory / f"attempt-{generation}{suffix}"
         scratch_owned = False
         committed = False
@@ -990,43 +1076,38 @@ class QuickTranscriptionService:
         original_progress = progress
 
         def report_progress(value, detail=None):
-            if execution is not None:
-                if committed:
-                    with self.database.snapshot_session() as unit:
-                        execution.check_in_session(unit, allow_finished=True)
-                else:
-                    execution.before_io()
+            if committed:
+                with self.database.snapshot_session() as unit:
+                    execution.check_in_session(unit, allow_finished=True)
+            else:
+                execution.before_io()
             original_progress(value, detail)
 
-        if execution is not None:
-            progress = report_progress
+        progress = report_progress
 
         def output_path(value):
             path = Path(value)
-            if execution is not None:
-                execution.before_io()
-                resolved = path.resolve()
-                if (
-                    path.is_symlink()
-                    or not resolved.is_relative_to(scratch.resolve())
-                    or not resolved.is_file()
-                ):
-                    raise ValueError(
-                        "The transcription output is missing or outside its temporary directory."
-                    )
-                path = resolved
-            return path
+            execution.before_io()
+            resolved = path.resolve()
+            if (
+                path.is_symlink()
+                or not resolved.is_relative_to(scratch.resolve())
+                or not resolved.is_file()
+            ):
+                raise ValueError(
+                    "The transcription output is missing or outside its temporary directory."
+                )
+            return resolved
 
         try:
-            if execution is not None:
-                execution.check_source()
-                execution.before_io()
-            scratch.mkdir(mode=0o700, exist_ok=execution is None)
+            execution.check_source()
+            execution.before_io()
+            scratch.mkdir(mode=0o700)
             scratch_owned = True
             progress(0.05, "Preparing audio")
             normalized = scratch / "audio.wav"
-            if execution is not None:
-                execution.before_io()
+            source_path = directory / f"source{source_suffix}"
+            execution.before_io()
             run_cancellable(
                 [
                     resolve_ffmpeg_executable(),
@@ -1036,7 +1117,9 @@ class QuickTranscriptionService:
                     "-y",
                     *LOCAL_MEDIA_INPUT_OPTIONS,
                     "-i",
-                    str(directory / f"source{source_suffix}"),
+                    str(source_path),
+                    "-map",
+                    "0:a:0",
                     "-t",
                     "7201",
                     "-vn",
@@ -1044,61 +1127,45 @@ class QuickTranscriptionService:
                     "1",
                     "-ar",
                     "16000",
+                    "-af",
+                    timeline_audio_filter(),
                     "-c:a",
                     "pcm_s16le",
                     str(normalized),
+                    *timeline_video_null_output(source_path, limit_seconds=7201),
                 ],
                 cancel_event=cancel_event,
                 check=True,
                 capture_output=True,
             )
-            if execution is not None:
-                execution.before_io()
+            execution.before_io()
             with wave.open(str(normalized), "rb") as audio:
                 if audio.getnframes() / audio.getframerate() > 7200:
                     raise TranscriptionError(
                         "media_too_long",
                         "Quick transcription supports media up to two hours.",
                     )
-            if execution is not None:
-                settings = execution.runtime_settings(settings)
-            else:
-                settings = hydrate_stt_settings(
-                    self.database, self.paths, settings, workspace_id=workspace_id
-                )
+            settings = execution.runtime_settings(settings)
 
             def report(value, _detail=None):
                 progress(0.15 + 0.8 * value, "Transcribing audio")
 
-            if execution is not None:
-                execution.before_io()
-                output = transcribe_source_file_with_metadata(
-                    scratch,
-                    normalized,
-                    settings,
-                    source_is_normalized=True,
-                    require_word_timestamps=require_word_timestamps,
-                    cancel_event=cancel_event,
-                    progress_callback=report,
-                    before_io=execution.before_io,
-                    cloud_request_func=execution.cloud_request,
-                )
-            else:
-                output = transcribe_source_file_with_metadata(
-                    scratch,
-                    normalized,
-                    settings,
-                    source_is_normalized=True,
-                    require_word_timestamps=require_word_timestamps,
-                    cancel_event=cancel_event,
-                    progress_callback=report,
-                )
+            execution.before_io()
+            output = transcribe_source_file_with_metadata(
+                scratch,
+                normalized,
+                settings,
+                source_is_normalized=True,
+                require_word_timestamps=require_word_timestamps,
+                cancel_event=cancel_event,
+                progress_callback=report,
+                before_io=execution.before_io,
+                cloud_request_func=execution.cloud_request,
+            )
             words_path = output_path(output.word_timestamps_path)
-            if execution is not None:
-                execution.before_io()
+            execution.before_io()
             native_payload = json.loads(words_path.read_text(encoding="utf-8-sig"))
-            if execution is not None:
-                execution.before_io()
+            execution.before_io()
             transcript = load_transcript(words_path)
             canonical = transcript.to_dict()
             canonical["engine"] = output.engine
@@ -1122,39 +1189,24 @@ class QuickTranscriptionService:
             )
             canonical["selection"] = selection
             warnings = _transcription_warnings(canonical.get("metadata"))
-            if execution is not None:
-                execution.before_io()
+            execution.before_io()
             (scratch / "result.json").write_text(
                 json.dumps(canonical, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            if execution is not None:
-                execution.before_io()
+            execution.before_io()
             (scratch / "result.txt").write_text(canonical["text"], encoding="utf-8")
             available_formats = self._available_formats(transcript_format)
             if require_word_timestamps:
                 srt_path = output_path(output.srt_path)
-                if execution is not None:
-                    execution.before_io()
+                execution.before_io()
                 shutil.copyfile(srt_path, scratch / "result.srt")
             with self.database.immediate_session() as session:
-                if execution is not None:
-                    execution.check_in_session(session)
+                execution.check_in_session(session)
                 record = session.get(QuickTranscription, identifier)
-                if execution is None:
-                    job = session.get(Job, payload["_job_id"])
-                    if (
-                        cancel_event.is_set()
-                        or not record
-                        or record.state != "submitted"
-                        or not job
-                        or job.status != "running"
-                        or job.lease_generation != payload.get("_lease_generation")
-                    ):
-                        raise ProcessCancelled("Transcription was canceled.")
-                elif cancel_event.is_set():
+                if cancel_event.is_set():
                     raise ProcessCancelled("Transcription was canceled.")
                 assert record is not None
-                if execution is not None and any(
+                if any(
                     (directory / f"result.{format}").exists()
                     for format in available_formats
                 ):
@@ -1172,27 +1224,23 @@ class QuickTranscriptionService:
                 record.settings_json = saved_settings
                 record.expires_at = utcnow() + timedelta(hours=1)
                 record.state = "finished"
-                if execution is not None:
-                    if cancel_event.is_set():
-                        raise ProcessCancelled("Transcription was canceled.")
-                    execution.check_in_session(session, allow_finished=True)
+                if cancel_event.is_set():
+                    raise ProcessCancelled("Transcription was canceled.")
+                execution.check_in_session(session, allow_finished=True)
             committed = True
             progress(1, "Transcript ready")
             return {}  # Transcript content is deliberately absent from generic job/event history.
         except ProcessCancelled:
             raise
-        except Exception:
-            if execution is not None:
-                execution.raise_if_failed()
-                if cancel_event.is_set():
-                    raise ProcessCancelled("Transcription was canceled.") from None
-            raise RuntimeError(
-                "Transcription failed. Check the media and configured STT service."
-            ) from None
+        except Exception as error:
+            execution.raise_if_failed()
+            if cancel_event.is_set():
+                raise ProcessCancelled("Transcription was canceled.") from None
+            raise _told_failure(error) from None
         finally:
             if scratch_owned:
                 shutil.rmtree(scratch, ignore_errors=True)
-            if execution is not None and moved_outputs and not committed:
+            if moved_outputs and not committed:
                 retain = True
                 try:
                     with self.database.snapshot_session() as unit:
@@ -1202,20 +1250,10 @@ class QuickTranscriptionService:
                 if not retain:
                     for path in moved_outputs:
                         path.unlink(missing_ok=True)
-            if execution is not None:
-                try:
-                    with self.database.immediate_session() as unit:
-                        if execution.may_cleanup_inputs(unit):
-                            self._remove_inputs(identifier)
-                except Exception:
-                    # Uncertain ownership cannot authorize removing uploaded inputs.
-                    pass
-            else:
-                # Do not delete a source still in use by a newer worker lease.
-                with self.database.immediate_session() as session:
-                    job = session.get(Job, payload.get("_job_id"))
-                    current = job and job.lease_generation == payload.get(
-                        "_lease_generation"
-                    )
-                    if current:
+            try:
+                with self.database.immediate_session() as unit:
+                    if execution.may_cleanup_inputs(unit):
                         self._remove_inputs(identifier)
+            except Exception:
+                # Uncertain ownership cannot authorize removing uploaded inputs.
+                pass

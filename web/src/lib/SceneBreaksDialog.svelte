@@ -312,12 +312,12 @@
                   {opening.ordinal + 1}</span
                 >
                 {#if opening.cleared}<span
-                    class="text-xs text-amber-800"
+                    class="text-xs text-[var(--warning)]"
                     data-testid="scene-break-cleared"
                     >mark cleared earlier, unticked</span
                   >{/if}
                 {#if opening.manualPause}<span
-                    class="text-xs text-amber-800"
+                    class="text-xs text-[var(--warning)]"
                     data-testid="scene-break-manual-pause"
                     >manual pause set, the mark has no effect</span
                   >{/if}
@@ -340,7 +340,7 @@
                     · already marked{/if}
                 </div>
               {:else if opening.skippedReason}
-                <div class="mt-1 text-xs text-amber-800">
+                <div class="mt-1 text-xs text-[var(--warning)]">
                   No break marked: {skipReasonLabel(opening.skippedReason)}
                 </div>
               {:else if opening.continues}
@@ -373,7 +373,7 @@
         <div class="mt-2 flex flex-wrap items-end gap-2">
           <label class="text-xs font-semibold"
             >First chapter<input
-              class="field mt-1 w-24"
+              class="input mt-1 w-24"
               inputmode="numeric"
               placeholder="all"
               bind:value={firstChapter}
@@ -383,7 +383,7 @@
           >
           <label class="text-xs font-semibold"
             >Last chapter<input
-              class="field mt-1 w-24"
+              class="input mt-1 w-24"
               inputmode="numeric"
               placeholder="all"
               bind:value={lastChapter}
@@ -415,7 +415,7 @@
         {#if suggestFailure}
           <p
             role="alert"
-            class="mt-2 text-sm text-red-700"
+            class="mt-2 text-sm text-[var(--danger)]"
             data-testid="scene-break-suggest-failure"
             data-failure-kind={suggestFailure.kind}
           >
@@ -476,12 +476,12 @@
                         >Proposed opening · segment {proposal.ordinal + 1}</span
                       >
                       {#if proposal.breakBlock?.cleared}<span
-                          class="text-xs text-amber-800"
+                          class="text-xs text-[var(--warning)]"
                           data-testid="scene-break-proposal-cleared"
                           >mark cleared earlier</span
                         >{/if}
                       {#if proposal.breakBlock?.manualPause}<span
-                          class="text-xs text-amber-800"
+                          class="text-xs text-[var(--warning)]"
                           data-testid="scene-break-proposal-manual-pause"
                           >manual pause set, the mark has no effect</span
                         >{/if}
@@ -504,7 +504,7 @@
                         >”</span
                       >{/if}
                     {#if proposal.skippedReason}<span
-                        class="mt-1 block text-xs text-amber-800"
+                        class="mt-1 block text-xs text-[var(--warning)]"
                         >Cannot be accepted: {proposalSkipLabel(
                           proposal.skippedReason
                         )}</span
@@ -541,16 +541,22 @@
             </li>{/each}
         </ul>{/if}{/if}
     {#if failure?.kind === 'changed' || failure?.kind === 'proposals_changed'}
-      <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
+      <p role="alert" class="mt-3 text-sm text-[var(--danger)]">
+        {failure.message}
+      </p>
       <button
         class="btn mt-2"
         disabled={loading}
         onclick={() => void load().then(resumeIfRunning)}>Preview again</button
       >
     {:else if failure?.kind === 'no_plan'}
-      <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
+      <p role="alert" class="mt-3 text-sm text-[var(--danger)]">
+        {failure.message}
+      </p>
     {:else if failure}
-      <p role="alert" class="mt-3 text-sm text-red-700">{failure.message}</p>
+      <p role="alert" class="mt-3 text-sm text-[var(--danger)]">
+        {failure.message}
+      </p>
       <button
         class="btn mt-2"
         disabled={loading}

@@ -2,7 +2,8 @@ import type { components, paths } from './api.generated';
 import {
   activeProjectLink,
   projectLinkApiPath,
-  projectLinkHeaders
+  projectLinkHeaders,
+  projectLinkUrl
 } from './project-link-context';
 
 type ApiPath = keyof paths;
@@ -48,6 +49,32 @@ export type TypedApiOptions<P extends ApiPath, M extends ApiMethod<P>> = Omit<
   body?: RequestBody<P, M> | FormData | Blob | ArrayBuffer;
 };
 
+export type ServerState = 'ready' | 'starting' | 'away';
+
+/** Whether Pandrator answers, asked without anything that could start work. */
+export async function askServer(): Promise<{
+  state: ServerState;
+  version: string;
+}> {
+  try {
+    const response = await fetch(projectLinkUrl('/api/v1/health'), {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5_000)
+    });
+    if (!response.ok) return { state: 'away', version: '' };
+    const health = (await response.json()) as {
+      ready?: boolean;
+      version?: string;
+    };
+    return {
+      state: health.ready === false ? 'starting' : 'ready',
+      version: health.version ?? ''
+    };
+  } catch {
+    return { state: 'away', version: '' };
+  }
+}
+
 let csrfToken = '';
 
 export class ApiError extends Error {
@@ -72,7 +99,14 @@ export class ApiError extends Error {
   }
 }
 
-/** One user-confirmed mutation: an unchanged retry must replay its first acceptance. */
+/** The attempts whose answer has not arrived, by their key. */
+const openAttempts = new Map<string, ApiMutationAttempt>();
+
+/**
+ * One user-confirmed mutation. While nobody knows whether the server has it,
+ * the same request carries the same key, so it is done once. Once the server
+ * has answered, the same button asks for the work again, under a new key.
+ */
 export class ApiMutationAttempt {
   private signature = '';
   private key = '';
@@ -80,10 +114,46 @@ export class ApiMutationAttempt {
   headersFor(target: string, body: unknown): Record<string, string> {
     const signature = JSON.stringify([target, body]);
     if (signature !== this.signature) {
+      this.answered();
       this.signature = signature;
       this.key = createId();
+      openAttempts.set(this.key, this);
     }
     return { 'Idempotency-Key': this.key };
+  }
+
+  answered() {
+    openAttempts.delete(this.key);
+    this.signature = '';
+  }
+}
+
+/**
+ * Whether the server has decided about a request that failed. After a lost
+ * connection, a fault in the server or while it still works on the first copy
+ * nobody knows.
+ */
+export function wasAnswered(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.code !== 'idempotency_in_progress'
+  );
+}
+
+async function endingAttempt<T>(
+  init: RequestInit,
+  send: () => Promise<T>
+): Promise<T> {
+  const key = new Headers(init.headers).get('Idempotency-Key') ?? '';
+  try {
+    const result = await send();
+    openAttempts.get(key)?.answered();
+    return result;
+  } catch (caught) {
+    if (wasAnswered(caught)) openAttempts.get(key)?.answered();
+    throw caught;
   }
 }
 
@@ -210,19 +280,25 @@ function serializeBody(body: unknown, headers: Headers) {
 }
 
 const XHR_NETWORK_ERROR_MESSAGE =
-  'The upload connection was interrupted. Check free disk space and the Pandrator Manager + XTTS logs, then retry.';
+  'The upload was interrupted. Check your connection and the free disk space, then try again.';
 
 // A server that has just started answers every API request with 503
 // `starting` while it gets ready (an upgrade can take minutes). Its own page
 // shows the progress and opens the app when it is ready, and after an
-// upgrade only a reload loads the new app, so a page of the app that meets it
-// reloads into that page. The app's unsaved-change prompts still ask first;
-// if someone stays, the next attempt waits 30 s.
+// upgrade only a reload loads the new app, so a page that opens then reloads
+// into that page. A page that was open before may hold something typed: it
+// stays, waits and offers the reload if the version has changed.
 const STARTING_RELOAD_INTERVAL_MS = 30_000;
 let startingReloadAt = Number.NEGATIVE_INFINITY;
 
+let pageStays: (() => boolean) | undefined;
+
+export function keepPageWhileStarting(stays: () => boolean) {
+  pageStays = stays;
+}
+
 function reloadIntoStartupPage() {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || pageStays?.()) return;
   const now = Date.now();
   if (now - startingReloadAt < STARTING_RELOAD_INTERVAL_MS) return;
   startingReloadAt = now;
@@ -275,7 +351,11 @@ function authorizeRequest(headers: Headers, isMutation: boolean) {
   projectLinkHeaders(headers, isMutation);
 }
 
-export async function apiResponse(path: string, init: RequestInit = {}) {
+export function apiResponse(path: string, init: RequestInit = {}) {
+  return endingAttempt(init, () => sendRequest(path, init));
+}
+
+async function sendRequest(path: string, init: RequestInit) {
   const headers = new Headers(init.headers);
   const method = String(init.method ?? 'GET').toUpperCase();
   const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(method);
@@ -320,9 +400,11 @@ export async function apiJson<T>(
   path: string,
   init: RequestInit = {}
 ): Promise<T> {
-  const response = await apiResponse(path, init);
-  if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  return endingAttempt(init, async () => {
+    const response = await sendRequest(path, init);
+    if (response.status === 204) return undefined as T;
+    return (await response.json()) as T;
+  });
 }
 
 export type UploadProgressCallback = (fraction: number) => void;
@@ -409,7 +491,7 @@ export function apiJsonUpload<T>(
       xhr.addEventListener('abort', rejectNetworkError);
       xhr.send(body as XMLHttpRequestBodyInit | null);
     });
-  return withCurrentCsrfToken(send);
+  return endingAttempt(init, () => withCurrentCsrfToken(send));
 }
 
 export async function typedApiJson<
@@ -478,7 +560,7 @@ export async function uploadManagedFile(
   const upload = await typedApiJson<
     '/api/v1/uploads/init',
     'post',
-    { id: string; chunk_size: number; chunk_count: number; received: number[] }
+    { id: string; chunk_size: number; chunk_count: number }
   >('/api/v1/uploads/init', 'post', {
     body: {
       filename: file.name,
@@ -493,9 +575,7 @@ export async function uploadManagedFile(
       chunk_size: 8 * 1024 * 1024
     }
   });
-  const received = new Set(upload.received);
   for (let index = 0; index < upload.chunk_count; index += 1) {
-    if (received.has(index)) continue;
     const start = index * upload.chunk_size;
     const body = file.slice(
       start,

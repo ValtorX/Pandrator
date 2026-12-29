@@ -394,7 +394,7 @@
         {/if}
       </div>
       {#if sourceInfo.timing_review?.required && sourceInfo.media}
-        <div class="rounded-xl border border-amber-500/40 p-3 text-sm">
+        <div class="rounded-xl border border-[var(--warning)]/40 p-3 text-sm">
           <p>
             Check that the replacement uses the same cuts and timing. Realign
             and update the speech plan when necessary; synchronized export is
@@ -412,7 +412,7 @@
         <div class="rounded-xl border border-[var(--line)] p-3">
           <label class="text-sm"
             >Word-timing method<select
-              class="field mt-1 w-full"
+              class="input mt-1 w-full"
               bind:value={method}
               ><option value="ctc">Local CTC · keep subtitle wording</option
               ><option value="ctc_asr_fallback"
@@ -438,7 +438,7 @@
         {sourceInfo.blocked_reason}
       </p>{/if}
     {#if message}<p role="status" class="text-sm">{message}</p>{/if}
-    {#if error && !pending}<p role="alert" class="text-sm text-red-600">
+    {#if error && !pending}<p role="alert" class="text-sm text-[var(--danger)]">
         {error}
       </p>{/if}
   </div>
@@ -504,7 +504,7 @@
               settings, voices and usage records are retained.
             </p>
           {/if}
-          {#if error}<p role="alert" class="mt-3 text-sm text-red-600">
+          {#if error}<p role="alert" class="mt-3 text-sm text-[var(--danger)]">
               {error}
             </p>{/if}
           <div class="mt-5 flex flex-wrap justify-end gap-2">

@@ -91,6 +91,9 @@ async def run():
         assert quit_calls == ['quit']
         received = asyncio.Event()
         api.on_layout_updated(lambda revision, parent: received.set())
+        # The bus hears of the listener in a message of its own. Once it has
+        # answered another call of this client, it knows it.
+        assert await api.call_about_to_show(0) is False
         menu.LayoutUpdated(2, 0)
         await asyncio.wait_for(received.wait(), timeout=2)
     finally:

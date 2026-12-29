@@ -6,9 +6,10 @@
     Play,
     Sparkles
   } from '@lucide/svelte';
+  import { remember, remembered } from './browser-storage';
   import StageInputPicker from './StageInputPicker.svelte';
   import SessionSourceCard from './SessionSourceCard.svelte';
-  import TranslationVersions from './TranslationVersions.svelte';
+  import ProjectLanguageBoundary from './ProjectLanguageBoundary.svelte';
   import VoiceSetupCard from './VoiceSetupCard.svelte';
   import SpeechPlanCard from './SpeechPlanCard.svelte';
   import WorkflowStageCard from './WorkflowStageCard.svelte';
@@ -22,7 +23,7 @@
   import { useSessionContext } from './session-context';
   import SpeechPlanSettings from './SpeechPlanSettings.svelte';
   import StageSettingsDialog from './StageSettingsDialog.svelte';
-  import { errorMessage, needsVoiceChoice } from './errors';
+  import { errorMessage, isConflict, needsVoiceChoice } from './errors';
   import { useProjectInterface } from './project-interface.svelte';
   import { jobApi, sessionApi } from './domain-api';
   import type {
@@ -52,6 +53,8 @@
   import type SubtitleReview from './SubtitleReview.svelte';
   import type TextOptimizationReview from './TextOptimizationReview.svelte';
   import type { StageArtifact } from './stage-artifacts';
+  import TranscriptionStart from './TranscriptionStart.svelte';
+  import type { TranscriptionAnswer } from './transcription-readiness-api';
 
   const projectContext = useSessionContext();
 
@@ -159,11 +162,13 @@
     }
   }
 
+  let planActions = 0;
   async function planAction(
     action: 'prepare' | 'select' | 'review',
     revisionId = ''
   ) {
     if (!speechPlan || planBusy) return;
+    const turn = ++planActions;
     planBusy = true;
     error = '';
     try {
@@ -195,7 +200,12 @@
         typeof result.job_id === 'string' ? result.job_id : '';
       await loadSpeechPlan();
     } catch (caught) {
-      error = errorMessage(caught);
+      const reason = errorMessage(caught);
+      error = reason;
+      // A refusal often means that the plan shown here is out of date.
+      void loadSpeechPlan().then(() => {
+        if (active && turn === planActions) error = reason;
+      });
     } finally {
       planBusy = false;
     }
@@ -204,11 +214,14 @@
   async function generateSelectedPlan(staleOnly = false) {
     if (planBusy) return;
     const chosen = speechPlan?.selected_revision_id;
+    planActions += 1;
     planBusy = true;
     error = '';
     try {
+      // A refresh that began earlier must not put its older plan back.
+      const request = ++planRequest;
       const current = await speechPlanState(session.id, { summary: true });
-      speechPlan = current;
+      if (request === planRequest) speechPlan = current;
       if (!chosen || current.selected_revision_id !== chosen)
         throw new Error(
           'The selected speech plan changed. Review its selection before generating.'
@@ -274,6 +287,13 @@
   let outcome = $derived(initialOutcome);
 
   let error = $state('');
+  let errorBox = $state<HTMLElement>();
+  // The button that was pressed may be far down the page.
+  $effect(() => {
+    if (error) errorBox?.scrollIntoView({ block: 'nearest' });
+  });
+  // The stage whose start is being checked and sent.
+  let startingStage = $state('');
   // The refusal that a link to the voice settings answers.
   let voiceChoiceError = $state('');
 
@@ -318,8 +338,6 @@
   let SessionForkDialogComponent = $state<typeof SessionForkDialog | null>(
     null
   );
-
-  let stageSettings = $state<Record<string, Record<string, unknown>>>({});
 
   let optimizationTiming = $state<'document' | 'generation'>('generation');
 
@@ -425,7 +443,18 @@
     };
   }
 
-  async function run(
+  async function run(...choices: Parameters<typeof startStage>) {
+    if (startingStage === choices[0].key) return;
+    error = '';
+    startingStage = choices[0].key;
+    try {
+      await startStage(...choices);
+    } finally {
+      startingStage = '';
+    }
+  }
+
+  async function startStage(
     stage: Stage,
     confirmed = false,
     reuseStages: string[] | null = null,
@@ -509,19 +538,12 @@
         /* the settings check is advisory; continue with the run */
       }
     }
-    error = '';
     try {
+      // The server takes the saved settings: a copy kept here could be older.
       const body =
-        stage.key === 'generate_audio'
-          ? {
-              ...(stageSettings[stage.key] ?? {}),
-              stage_settings: stageSettings,
-              ...(reuseStages?.length ? { reuse_stages: reuseStages } : {})
-            }
-          : confirmed && stage.key === 'prepare_text'
-            ? // The saved settings, which the audio count was made with.
-              {}
-            : (stageSettings[stage.key] ?? {});
+        stage.key === 'generate_audio' && reuseStages?.length
+          ? { reuse_stages: reuseStages }
+          : {};
       await sessionApi.runStage(session.id, stage.key, body);
       await load();
     } catch (caught) {
@@ -588,16 +610,25 @@
   async function chooseStageArtifact(stage: Stage, artifactId: string) {
     if (!artifactId || artifactId === stage.selected_artifact_id) return;
     error = '';
+    const turn = ++planActions;
     try {
-      await sessionApi.selectStageArtifact(
-        session.id,
-        stage.key,
-        stage.selection_revision ?? 0,
-        artifactId
+      workflowStore.chosen(
+        await sessionApi.selectStageArtifact(
+          session.id,
+          stage.key,
+          stage.selection_revision ?? 0,
+          artifactId
+        )
       );
       await load({ initial: false });
     } catch (caught) {
-      error = errorMessage(caught);
+      const reason = errorMessage(caught);
+      error = reason;
+      if (!isConflict(caught)) return;
+      // Somebody else chose meanwhile: the next try starts from what is there now.
+      await load({ initial: false });
+      if (turn === planActions)
+        error = [reason, workflowStore.error].filter(Boolean).join(' ');
     }
   }
 
@@ -613,6 +644,32 @@
       ['transcribe', 'prepare_text', 'edit_media'].includes(stage.key)
     )?.key
   );
+
+  let transcriptionAnswer = $state<TranscriptionAnswer | null>(null);
+  let transcriptionChecking = $state(true);
+  let settingsSaved = $state(0);
+
+  /** Before the first transcription, while it can still be prepared. */
+  function asksForTranscription(stage: Stage) {
+    return (
+      stage.included &&
+      !stage.selected_artifact_id &&
+      stage.status !== 'running' &&
+      !hasAttachedCaptions &&
+      !appState.projectLink
+    );
+  }
+
+  async function chooseEngine(id: string) {
+    error = '';
+    try {
+      await persistSection('stt', { stt_engine: id });
+      settingsSaved += 1;
+      await load({ initial: false });
+    } catch (caught) {
+      error = errorMessage(caught);
+    }
+  }
 
   const timedInputs = $derived(
     ['voiceover', 'subtitles', 'media_edit'].includes(session.workflow_kind)
@@ -875,7 +932,6 @@
     try {
       await persistSection('text', {
         llm_tts_optimization: generationEnabled,
-        llm_processing_enabled: generationEnabled,
         llm_tts_document_optimization: documentEnabled
       });
       await updateOutcomeTransformations({
@@ -945,7 +1001,7 @@
         const names = mismatches
           .map((item) => item.stage.replaceAll('_', ' '))
           .join(' and ');
-        sourceMessage = `Generating with the selected text. Keeping the selected ${names} results; their settings or source history differ from the current setup. Use Review mode to inspect the differences or refresh the text first.`;
+        sourceMessage = `Generating with the selected text. The ${names} in use ${mismatches.length === 1 ? 'was' : 'were'} made with other settings or from another source; to redo ${mismatches.length === 1 ? 'it' : 'them'} first, choose Review each stage.`;
         await run(
           stage,
           true,
@@ -968,8 +1024,7 @@
   onMount(async () => {
     if (manageMode)
       workspaceMode =
-        localStorage.getItem(`pandrator:workspace-mode:${session.id}`) ===
-        'automatic'
+        remembered(`pandrator:workspace-mode:${session.id}`) === 'automatic'
           ? 'automatic'
           : 'review';
     if (scope !== 'language') await load({ initial: true });
@@ -999,11 +1054,8 @@
   });
 
   $effect(() => {
-    if (manageMode && typeof localStorage !== 'undefined')
-      localStorage.setItem(
-        `pandrator:workspace-mode:${session.id}`,
-        workspaceMode
-      );
+    if (manageMode)
+      remember(`pandrator:workspace-mode:${session.id}`, workspaceMode);
   });
 
   $effect(() => {
@@ -1013,8 +1065,16 @@
     )
       return;
     if (appState.eventsHealthy) return;
-    const timer = window.setTimeout(() => load({ initial: false }), 5000);
-    return () => window.clearTimeout(timer);
+    // Again and again, as one failed request must not end it, but only after
+    // the last answer: a new request discards the one before it.
+    let asking = false;
+    const timer = window.setInterval(async () => {
+      if (asking) return;
+      asking = true;
+      await load({ initial: false });
+      asking = false;
+    }, 5000);
+    return () => window.clearInterval(timer);
   });
 
   let stageSettingsDialog = $state<{
@@ -1106,7 +1166,7 @@
           !snapshot?.sources.length ||
           snapshot?.stages.find((item) => item.key === 'generate_audio')
             ?.status === 'running'}
-        class="flex shrink-0 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-semibold text-white disabled:opacity-40"
+        class="flex shrink-0 items-center gap-2 rounded-xl bg-[var(--action-bg)] px-5 py-3 text-sm font-semibold text-white disabled:opacity-40"
         >{#if starting}<LoaderCircle size={17} class="animate-spin" /> Starting…{:else}<Play
             size={17}
           /> Generate audio segments{/if}</button
@@ -1155,7 +1215,9 @@
   {/if}
 
   {#if error || workflowStore.error}<div
-      class="mb-5 flex items-start gap-3 rounded-xl border border-red-400/40 bg-red-500/10 px-4 py-3 text-sm"
+      bind:this={errorBox}
+      role="alert"
+      class="mb-5 flex scroll-my-24 items-start gap-3 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-3 text-sm"
     >
       <CircleAlert class="mt-0.5 shrink-0" size={17} /><span
         >{error || workflowStore.error}{#if error && error === voiceChoiceError}
@@ -1221,7 +1283,7 @@
         </p>{/if}
       {#if scope !== 'language' && (simpleMode || !sourceCardStage)}{@render sessionSource()}{/if}
       {#if scope === 'all' && session.workflow_kind !== 'audiobook' && !session.included_stages_json.includes('translate')}
-        <TranslationVersions sessionId={session.id} plannedOnly />
+        <ProjectLanguageBoundary plannedOnly />
       {/if}
       {#snippet voiceSetup()}
         {#if session.workflow_kind === 'audiobook' || (session.workflow_kind === 'voiceover' && session.included_stages_json.includes('generate_audio'))}
@@ -1259,7 +1321,6 @@
               {planNotice}
             </p>{/if}
           <SpeechPlanCard
-            showCasting={false}
             workflowKind={session.workflow_kind}
             multiVoice={speechMultiVoice}
             sessionId={session.id}
@@ -1290,10 +1351,16 @@
           outputsOnly={outputHasInputPicker(stage.key)}
           onpreviewversion={previewVersion}
           {workspaceMode}
+          starting={startingStage === stage.key}
           runDisabled={runPending ||
             (stage.key === 'generate_audio' &&
               workspaceMode === 'review' &&
-              (planBusy || (!simpleMode && !speechPlan?.can_generate)))}
+              (planBusy || (!simpleMode && !speechPlan?.can_generate))) ||
+            (stage.key === 'transcribe' &&
+              session.workflow_kind !== 'media_edit' &&
+              asksForTranscription(stage) &&
+              (transcriptionChecking ||
+                transcriptionAnswer?.state === 'missing'))}
           runLabel={stage.key === 'generate_audio' && workspaceMode === 'review'
             ? simpleMode && !speechPlan?.selected_revision_id
               ? 'Prepare speech'
@@ -1331,9 +1398,18 @@
           ondelete={(artifact) => deleteStageArtifact(stage, artifact)}
           onloadmore={() => loadMoreStageArtifacts(stage)}
         >
-          {#snippet languageVersions()}
+          {#snippet extra()}
+            {#if stage.key === 'transcribe' && asksForTranscription(stage)}
+              <TranscriptionStart
+                sessionId={session.id}
+                version={settingsSaved}
+                onuse={(id) => void chooseEngine(id)}
+                bind:answer={transcriptionAnswer}
+                bind:checking={transcriptionChecking}
+              />
+            {/if}
             {#if scope === 'all' && stage.key === 'translate' && stage.included && session.workflow_kind !== 'audiobook'}
-              <TranslationVersions sessionId={session.id} />
+              <ProjectLanguageBoundary />
             {/if}
           {/snippet}
           {#snippet inputControls()}
@@ -1414,10 +1490,6 @@
       await persistSection('translation', { target_language: language });
       const stage = translateInto;
       translateInto = null;
-      stageSettings = {
-        ...stageSettings,
-        translate: { ...stageSettings.translate, target_language: language }
-      };
       if (stage) await run(stage);
     }}
   />{/if}
@@ -1508,9 +1580,11 @@
   {session}
   {outcome}
   {workflowStore}
-  bind:stageSettings
   bind:error
-  onrefresh={load}
+  onrefresh={(options) => {
+    settingsSaved += 1;
+    return load(options);
+  }}
   onrun={run}
   ontransform={updateOutcomeTransformations}
 />
@@ -1537,13 +1611,12 @@
   .mode-choice {
     border-radius: 0.65rem;
     padding: 0 0.85rem;
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     font-weight: 700;
     color: var(--muted);
   }
   .mode-choice.mode-active {
     background: var(--action-bg);
     color: white;
-    box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 </style>

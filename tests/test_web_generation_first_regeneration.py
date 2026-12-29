@@ -64,7 +64,6 @@ def _capabilities(*_args, **_kwargs):
     return TtsCapabilities(
         batch_synthesis=False,
         streaming_batch=False,
-        default_batch_size=1,
         max_batch_size=1,
     )
 

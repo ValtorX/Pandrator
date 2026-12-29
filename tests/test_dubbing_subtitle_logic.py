@@ -1,18 +1,15 @@
-import io
-import os
-import tempfile
+import json
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from pandrator.logic import dubbing_handler, llm_handler
+from pandrator.logic import ffmpeg_subtitles
 from pandrator.logic.dubbing import (
-    equalization,
     languages,
     srt_utils,
     video_muxing,
-    zoom,
 )
 from pandrator.logic.dubbing.models import SubtitleSegment
 
@@ -32,13 +29,13 @@ SAMPLE_SRT = """7
 
 class DubbingSubtitleLogicTests(unittest.TestCase):
     def test_broken_ffmpeg_probe_is_not_mistaken_for_libass_support(self):
-        dubbing_handler._FFMPEG_SUBTITLES_SUPPORT_CACHE.clear()
+        ffmpeg_subtitles._FFMPEG_SUBTITLES_SUPPORT_CACHE.clear()
         with mock.patch.object(
-            dubbing_handler.subprocess,
+            ffmpeg_subtitles.subprocess,
             "run",
             return_value=SimpleNamespace(returncode=1, stdout="dynamic loader failure"),
         ):
-            self.assertFalse(dubbing_handler._ffmpeg_supports_subtitles_filter("broken-ffmpeg"))
+            self.assertFalse(ffmpeg_subtitles._ffmpeg_supports_subtitles_filter("broken-ffmpeg"))
 
     def test_parse_and_renumber_srt(self):
         segments = srt_utils.parse_srt(SAMPLE_SRT)
@@ -82,45 +79,6 @@ class DubbingSubtitleLogicTests(unittest.TestCase):
         self.assertIn("00:00:01.000 --> 00:00:02.000", webvtt)
         self.assertNotIn("SPEAKER", webvtt)
         self.assertEqual("I think so No.\n", transcript)
-
-    def test_merge_subtitles_respects_speaker_labels_and_timing(self):
-        merged_srt, diarization_detected = srt_utils.merge_subtitles_with_speaker_awareness(
-            SAMPLE_SRT,
-            merge_threshold=250,
-        )
-
-        self.assertTrue(diarization_detected)
-        merged_segments = srt_utils.parse_srt(merged_srt)
-        self.assertEqual(len(merged_segments), 2)
-        self.assertEqual(merged_segments[0].text, "I think so")
-        self.assertEqual(merged_segments[0].end_ms, 2500)
-        self.assertEqual(merged_segments[1].text, "No.")
-        self.assertNotIn("[SPEAKER_", merged_srt)
-
-    def test_merge_subtitles_keeps_different_speakers_separate(self):
-        srt_content = """1
-00:00:01,000 --> 00:00:02,000
-[SPEAKER_00]: I think
-
-2
-00:00:02,050 --> 00:00:02,500
-[SPEAKER_01]: so
-"""
-
-        merged_srt, diarization_detected = srt_utils.merge_subtitles_with_speaker_awareness(
-            srt_content,
-            merge_threshold=250,
-        )
-
-        self.assertTrue(diarization_detected)
-        self.assertEqual(len(srt_utils.parse_srt(merged_srt)), 2)
-
-    def test_remove_speaker_labels(self):
-        cleaned = srt_utils.remove_speaker_labels(SAMPLE_SRT)
-
-        self.assertNotIn("[SPEAKER_", cleaned)
-        self.assertIn("I think", cleaned)
-        self.assertIn("No.", cleaned)
 
     def test_legacy_human_readable_speaker_label_is_imported_as_metadata(self):
         segments = srt_utils.parse_srt(
@@ -270,175 +228,16 @@ fourth fragment
             [[1, 2], [3, 4]],
         )
 
-    def test_zoom_vtt_parse_group_and_chunk(self):
-        vtt = io.StringIO(
-            """WEBVTT
-
-1
-00:00:01.000 --> 00:00:02.000
-Alice: Hello there.
-
-2
-00:00:02.100 --> 00:00:03.000
-Alice: More detail.
-
-3
-00:00:04.000 --> 00:00:05.000
-Bob: Reply.
-"""
-        )
-
-        utterances = zoom.parse_zoom_vtt(vtt)
-        grouped = zoom.group_zoom_utterances(utterances)
-        chunks = zoom.create_transcript_chunks_from_grouped(grouped, char_limit=35)
-
-        self.assertEqual(
-            utterances,
-            [
-                {"speaker": "Alice", "text": "Hello there."},
-                {"speaker": "Alice", "text": "More detail."},
-                {"speaker": "Bob", "text": "Reply."},
-            ],
-        )
-        self.assertEqual(
-            grouped,
-            [
-                {"speaker": "Alice", "text": "Hello there. More detail."},
-                {"speaker": "Bob", "text": "Reply."},
-            ],
-        )
-        self.assertEqual(len(chunks), 2)
-        self.assertTrue(chunks[0].startswith("Alice:"))
-
-    def test_correct_zoom_vtt_content_uses_pandrator_llm_request_shape(self):
-        calls = []
-
-        def fake_completion(**kwargs):
-            calls.append(kwargs)
-            return llm_handler.ChatCompletionResult(
-                content="Alice:\nHello there.\n\nBob:\nReply.",
-                cost=0.02,
-            )
-
-        result = zoom.correct_zoom_vtt_content(
-            """WEBVTT
-
-00:00:01.000 --> 00:00:02.000
-Alice: hello there
-
-00:00:03.000 --> 00:00:04.000
-Bob: reply
-""",
-            {
-                "correction_model": "anthropic/claude-sonnet-4-6",
-                "llm_provider_configs": llm_handler.get_provider_configs(None),
-                "llm_char": 6000,
-            },
-            completion_func=fake_completion,
-        )
-
-        self.assertEqual(result.transcript_text, "Alice:\nHello there.\n\nBob:\nReply.")
-        self.assertEqual(result.cost, 0.02)
-        self.assertEqual(result.response_count, 1)
-        self.assertEqual(calls[0]["model_name"], "anthropic/claude-sonnet-4-6")
-        self.assertIn("Preserve the speaker labels", calls[0]["messages"][0]["content"])
-        self.assertNotIn("max_tokens", calls[0])
-
-    def test_correct_zoom_vtt_content_uses_default_llm_when_dubbing_provider_is_deepl(self):
-        calls = []
-
-        def fake_completion(**kwargs):
-            calls.append(kwargs)
-            return llm_handler.ChatCompletionResult(content="Alice:\nHello.")
-
-        result = zoom.correct_zoom_vtt_content(
-            """WEBVTT
-
-00:00:01.000 --> 00:00:02.000
-Alice: hello
-""",
-            {
-                "translation_backend": "deepl",
-                "correction_model": "default",
-                "llm_default_model": "openai/gpt-5.4-mini",
-            },
-            completion_func=fake_completion,
-        )
-
-        self.assertEqual(result.transcript_text, "Alice:\nHello.")
-        self.assertEqual(calls[0]["model_name"], "default")
-        self.assertEqual(
-            calls[0]["llm_settings"]["default_model"],
-            "openai/gpt-5.4-mini",
-        )
-
-    def test_correct_zoom_vtt_file_writes_corrected_transcript(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            vtt_path = os.path.join(temp_dir, "meeting.vtt")
-            Path(vtt_path).write_text(
-                """WEBVTT
-
-00:00:01.000 --> 00:00:02.000
-Alice: hello
-""",
-                encoding="utf-8",
-            )
-
-            result = zoom.correct_zoom_vtt_file(
-                vtt_path,
-                temp_dir,
-                {
-                    "correction_model": "anthropic/claude-sonnet-4-6",
-                },
-                completion_func=lambda **_kwargs: llm_handler.ChatCompletionResult(content="Alice:\nHello."),
-            )
-
-            self.assertTrue(result.output_path.endswith("meeting_corrected_transcript.txt"))
-            self.assertEqual(Path(result.output_path).read_text(encoding="utf-8"), "Alice:\nHello.")
-
-    def test_equalize_subtitle_text_wraps_long_lines(self):
-        equalized = equalization.equalize_subtitle_text(
-            "This subtitle line is too long and should be wrapped near a word boundary.",
-            max_line_length=38,
-            max_lines=2,
-        )
-
-        lines = equalized.splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(
-            " ".join(lines),
-            "This subtitle line is too long and should be wrapped near a word boundary.",
-        )
-        self.assertLessEqual(len(lines[0]), 38)
-
     def test_ffmpeg_subtitle_language_code_maps_target_language(self):
         self.assertEqual(languages.ffmpeg_subtitle_language_code("pl"), "pol")
         self.assertEqual(languages.ffmpeg_subtitle_language_code("Japanese"), "jpn")
-        self.assertEqual(languages.ffmpeg_subtitle_language_code(""), "eng")
-
-    def test_build_soft_subtitle_command_uses_language_metadata(self):
-        command = video_muxing.build_add_subtitles_command(
-            synced_video_path="video.mp4",
-            equalized_srt_path="subs.srt",
-            temp_output_path="out.mp4",
-            subtitle_mode="soft",
-            subtitle_language="pl",
-        )
-
-        self.assertEqual(command[0], "ffmpeg")
-        self.assertIn("mov_text", command)
-        self.assertIn("title=Polish", command)
-        self.assertIn("handler_name=Polish", command)
-        self.assertIn("language=pol", command)
-        self.assertIn("+faststart", command)
-        self.assertEqual(command[-1], "out.mp4")
+        self.assertEqual(languages.ffmpeg_subtitle_language_code(""), "und")
 
     def test_build_burned_subtitle_command_escapes_filter_path(self):
         command = video_muxing.build_add_subtitles_command(
             synced_video_path="video.mp4",
             equalized_srt_path=r"C:\tmp\name,with[chars].srt",
             temp_output_path="out.mp4",
-            subtitle_mode="burned",
             ffmpeg_executable="ffmpeg-libass",
         )
 
@@ -449,7 +248,7 @@ Alice: hello
         self.assertIn(r"\,", filter_arg)
         self.assertIn(r"\[", filter_arg)
         self.assertIn(r"\]", filter_arg)
-        self.assertNotIn("scale=", filter_arg)
+        self.assertIn("scale=trunc(iw/2)*2:trunc(ih/2)*2", filter_arg)
 
     def test_build_burned_subtitle_command_scales_before_rendering_subtitles(self):
         for resolution, expected_height in (("720p", 720), (360, 360)):
@@ -458,8 +257,7 @@ Alice: hello
                     synced_video_path="video.mp4",
                     equalized_srt_path="subs.srt",
                     temp_output_path="out.mp4",
-                    subtitle_mode="burned",
-                    video_resolution=resolution,
+                            video_resolution=resolution,
                 )
 
                 filter_arg = command[command.index("-vf") + 1]
@@ -475,8 +273,7 @@ Alice: hello
                 "video.mp4",
                 "subs.srt",
                 "out.mp4",
-                subtitle_mode="burned",
-                video_resolution="900p",
+                    video_resolution="900p",
             )
 
     def test_build_burned_subtitle_command_supports_vaapi_quality_and_aac(self):
@@ -484,7 +281,6 @@ Alice: hello
             synced_video_path="video.mp4",
             equalized_srt_path="subs.srt",
             temp_output_path="out.mp4",
-            subtitle_mode="burned",
             video_encoder="h264_vaapi",
             video_quality=22,
             video_speed="fast",
@@ -507,8 +303,7 @@ Alice: hello
                 "video.mp4",
                 "subs.srt",
                 "out.mp4",
-                subtitle_mode="burned",
-                video_quality=60,
+                    video_quality=60,
             )
 
     def test_build_replace_video_audio_command_maps_video_and_audio_streams(self):
@@ -609,6 +404,203 @@ Alice: hello
         )
         self.assertIn("mov_text", command)
         self.assertIn("+faststart", command)
+
+
+class VideoExportCompatibilityTests(unittest.TestCase):
+    """Real FFmpeg checks for odd sizes, 10-bit sources and apostrophe paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        cls.ffmpeg = shutil.which("ffmpeg")
+        cls.ffprobe = shutil.which("ffprobe")
+        if not cls.ffmpeg or not cls.ffprobe:
+            raise unittest.SkipTest("FFmpeg and FFprobe are required")
+        # conda-forge's FFmpeg for Windows burns no subtitles, so the program looks for
+        # one that does.
+        cls.burning_ffmpeg = ffmpeg_subtitles.resolve_ffmpeg_for_burned_subtitles()
+        cls.encoders = {
+            line.split()[1]
+            for line in subprocess.run(
+                [cls.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=30
+            ).stdout.splitlines()
+            if len(line.split()) > 1
+        }
+
+    def need_to_burn(self, *encoders):
+        if not self.burning_ffmpeg:
+            self.skipTest("No FFmpeg here burns subtitles")
+        if missing := sorted(set(encoders) - self.encoders):
+            self.skipTest(f"This FFmpeg has no {', '.join(missing)}")
+
+    def run_ffmpeg(self, command):
+        return subprocess.run(
+            command, check=True, capture_output=True, text=True, timeout=90
+        )
+
+    def probe(self, path):
+        output = self.run_ffmpeg([
+            self.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(path)
+        ]).stdout
+        return json.loads(output)["streams"]
+
+    def make_video(self, path, *, size="160x120", pix_fmt="yuv420p", codec="libx264"):
+        command = [
+            self.ffmpeg, "-v", "error", "-y",
+            "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=5:duration=1",
+            "-pix_fmt", pix_fmt, "-c:v", codec,
+        ]
+        if codec == "libvpx-vp9":
+            command.extend(["-b:v", "0", "-crf", "40"])
+        elif codec == "libx265":
+            command.extend(["-preset", "ultrafast"])
+        command.append(str(path))
+        self.run_ffmpeg(command)
+
+    def write_srt(self, path, text="Mary's boat came home."):
+        path.write_text(
+            f"1\n00:00:00,000 --> 00:00:01,000\n{text}\n",
+            encoding="utf-8",
+        )
+
+    def test_odd_size_vp9_burned_transcoded_and_edited_with_real_ffmpeg(self):
+        self.need_to_burn("libvpx-vp9")
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "odd.webm"
+            srt = root / "captions.srt"
+            self.make_video(source, size="321x241", codec="libvpx-vp9")
+            self.write_srt(srt)
+            for name, command in (
+                ("burned", video_muxing.build_add_subtitles_command(
+                    str(source), str(srt), str(root / "burned.mp4"),
+                    ffmpeg_executable=self.burning_ffmpeg, video_resolution="source",
+                )),
+                ("transcoded", video_muxing.build_video_transcode_command(
+                    str(source), str(root / "transcoded.mp4"),
+                    ffmpeg_executable=self.ffmpeg, video_resolution="source",
+                )),
+                ("edited", video_muxing.build_removal_only_video_command(
+                    str(source), str(root / "edited.mp4"), [(0, 1000)],
+                    has_audio=False, ffmpeg_executable=self.ffmpeg,
+                    video_resolution="source",
+                )),
+            ):
+                with self.subTest(name=name):
+                    self.run_ffmpeg(command)
+                    stream = self.probe(root / f"{name}.mp4")[0]
+                    self.assertEqual(320, stream["width"])
+                    self.assertEqual(240, stream["height"])
+                    self.assertEqual("yuv420p", stream["pix_fmt"])
+
+    def test_ten_bit_source_uses_h264_nvenc_and_amf_pixel_format(self):
+        self.need_to_burn("libx265")
+        import tempfile
+
+        for encoder in ("h264_nvenc", "h264_amf", "hevc_nvenc", "hevc_amf", "h264_qsv", "hevc_qsv"):
+            with self.subTest(encoder=encoder):
+                command = video_muxing.build_video_transcode_command(
+                    "ten-bit.mkv", "out.mp4", video_encoder=encoder,
+                    video_resolution="source",
+                )
+                arguments = command[command.index("-c:v") + 2 :]
+                pix_fmt = arguments[arguments.index("-pix_fmt") + 1] if "-pix_fmt" in arguments else None
+                expected = "yuv420p" if encoder in {"h264_nvenc", "h264_amf", "hevc_amf"} else None
+                self.assertEqual(expected, pix_fmt)
+                self.assertIn("scale=trunc(iw/2)*2:trunc(ih/2)*2", command[command.index("-vf") + 1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "ten-bit.mkv"
+            output = root / "out.mp4"
+            self.make_video(source, size="160x120", pix_fmt="yuv420p10le", codec="libx265")
+            command = video_muxing.build_add_subtitles_command(
+                str(source), str(root / "captions.srt"), str(output),
+                ffmpeg_executable=self.burning_ffmpeg, video_resolution="source",
+            )
+            self.write_srt(root / "captions.srt")
+            self.run_ffmpeg(command)
+            stream = self.probe(output)[0]
+            self.assertEqual("yuv420p", stream["pix_fmt"])
+
+    def test_burned_subtitles_in_an_apostrophe_folder_with_real_ffmpeg(self):
+        self.need_to_burn()
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "Mary O'Brien's films"
+            root.mkdir()
+            source = root / "clip.mp4"
+            srt = root / "Mary's subtitles.srt"
+            output = root / "burned.mp4"
+            self.make_video(source)
+            self.write_srt(srt)
+            command = video_muxing.build_add_subtitles_command(
+                str(source), str(srt), str(output),
+                ffmpeg_executable=self.burning_ffmpeg, video_resolution="source",
+            )
+            self.run_ffmpeg(command)
+            self.assertTrue(output.is_file() and output.stat().st_size > 0)
+
+    def test_soft_subtitle_language_tags_and_titles(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "O'Brien subtitles"
+            root.mkdir()
+            source = root / "clip.mp4"
+            vietnamese = root / "vi.srt"
+            unknown = root / "und.srt"
+            output = root / "soft.mp4"
+            self.make_video(source)
+            self.write_srt(vietnamese, "Xin chào.")
+            self.write_srt(unknown, "No language named.")
+            command = video_muxing.build_multi_soft_subtitle_command(
+                str(source),
+                [
+                    {"path": str(vietnamese), "language": "Vietnamese"},
+                    {"path": str(unknown), "language": "und"},
+                ],
+                str(output),
+                ffmpeg_executable=self.ffmpeg,
+            )
+            self.run_ffmpeg(command)
+            streams = [s for s in self.probe(output) if s["codec_type"] == "subtitle"]
+            self.assertEqual(2, len(streams))
+            self.assertEqual("vie", streams[0]["tags"]["language"])
+            # FFmpeg 8.0 reads a title in an MP4 file back as the handler's name only.
+            tags = streams[0]["tags"]
+            self.assertEqual("Vietnamese", tags["handler_name"])
+            self.assertEqual("Vietnamese", tags.get("title") or tags.get("name") or "Vietnamese")
+            self.assertEqual("und", streams[1]["tags"]["language"])
+            self.assertNotIn("title", streams[1]["tags"])
+            self.assertNotIn("name", streams[1]["tags"])
+
+    def test_every_registry_language_has_a_code_or_und_and_its_own_name(self):
+        from pandrator.logic import language_capabilities
+
+        registry = json.loads(
+            (Path(__file__).resolve().parents[1] / "pandrator/logic/language_registry.json")
+            .read_text(encoding="utf-8")
+        )
+        for entry in registry["languages"]:
+            tag = entry["tag"]
+            with self.subTest(tag=tag):
+                code = languages.ffmpeg_subtitle_language_code(tag)
+                title = languages.subtitle_language_title(tag)
+                self.assertRegex(code, r"^[a-z]{3}$")
+                self.assertTrue(title)
+                self.assertFalse(code == "eng" and not tag.startswith("en"))
+                self.assertTrue(
+                    language_capabilities.canonical_language_tag(tag)
+                )
+                if tag not in {"zh-hans", "zh-hant"}:
+                    self.assertEqual(entry["label"], title)
+        self.assertEqual("und", languages.ffmpeg_subtitle_language_code(""))
+        self.assertEqual("", languages.subtitle_language_title("und"))
 
 
 if __name__ == "__main__":

@@ -545,6 +545,11 @@ class VoiceTranscriptReview(StrictModel):
     language: str | None = Field(default=None, max_length=40)
     expected_voice_revision: int | None = Field(default=None, ge=1)
 
+    @field_validator("transcript", mode="before")
+    @classmethod
+    def strip_transcript(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
 
 class VoiceDesignedSampleCreate(StrictModel):
     artifact_id: str = Field(min_length=1, max_length=160)
@@ -561,14 +566,6 @@ class RvcModelUploadRequest(StrictModel):
 class RvcConvertRequest(StrictModel):
     source_artifact_id: str
     session_id: str | None = None
-    settings: dict[str, Any] = Field(default_factory=dict)
-
-
-class TrainingCreateRequest(StrictModel):
-    model_name: str = Field(min_length=1, max_length=255)
-    source_artifact_id: str
-    source_text_artifact_id: str | None = None
-    voice_id: str | None = None
     settings: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -1040,6 +1037,19 @@ class TtsEndpointDiscoveryRequest(StrictModel):
     api_key: str | None = Field(default=None, max_length=65536)
 
 
+class TtsDiscoverSampleRequest(StrictModel):
+    base_url: str = Field(min_length=8, max_length=2048)
+    api_key: str | None = Field(default=None, max_length=65536)
+    speech_path: str = Field(min_length=1, max_length=2048)
+    adapter: Literal["openai_compatible", "generic_json"]
+    provider: str = Field(min_length=1, max_length=64)
+    request_fields: dict[str, str] = Field(default_factory=dict)
+    request_defaults: dict[str, Any] = Field(default_factory=dict)
+    model: str = Field(default="", max_length=300)
+    voice: str = Field(default="", max_length=300)
+    text: str = Field(min_length=1, max_length=300)
+
+
 class TtsVoicePreviewRequest(StrictModel):
     text: str = Field(min_length=1, max_length=1000)
     model: str = Field(default="", max_length=300)
@@ -1083,7 +1093,6 @@ class ManagerPlanRequest(StrictModel):
         "update",
         "repair",
         "remove",
-        "uninstall",
         "start",
         "stop",
         "restart",
@@ -1100,17 +1109,6 @@ class ManagerReleasePlanRequest(StrictModel):
     expected_revision: int | None = Field(default=None, ge=0)
     offline: bool = False
     start_after_activation: bool = True
-
-
-class ManagerUninstallPlanRequest(StrictModel):
-    expected_revision: int | None = Field(default=None, ge=0)
-    purge_data: bool = False
-    export_data: str | None = Field(default=None, min_length=1, max_length=4096)
-
-
-class ManagerLegacyImportRequest(StrictModel):
-    source_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    confirmed: bool = True
 
 
 class ManagerOperationRequest(StrictModel):
@@ -1298,6 +1296,19 @@ class DispatchRunTerminationRequest(StrictModel):
     action: Literal["cancelled", "superseded"]
     replacement_run_id: str | None = Field(default=None, min_length=1, max_length=120)
     reason: str = Field(min_length=1, max_length=4000)
+
+
+class EditingDispatchRunTerminationRequest(StrictModel):
+    """Cancel or supersede one open editing dispatch run.
+
+    Every field has a default so a bare Cancel request works; a newer
+    assistant sends optional fields only when their value differs from it.
+    """
+
+    expected_status: str | None = Field(default=None, min_length=1, max_length=40)
+    action: Literal["cancelled", "superseded"] = "cancelled"
+    reason: str = Field(default="Cancelled.", min_length=1, max_length=4000)
+    replacement_run_id: str | None = Field(default=None, min_length=1, max_length=120)
 
 
 class DispatchRunCreateRequest(DispatchExecutionMixin):
@@ -2138,13 +2149,10 @@ SCHEMA_MODELS = {
         ManagerDesiredComponentState,
         ManagerPlanRequest,
         ManagerReleasePlanRequest,
-        ManagerUninstallPlanRequest,
-        ManagerLegacyImportRequest,
         ManagerOperationRequest,
         ManagerRuntimeRequest,
         RvcModelUploadRequest,
         RvcConvertRequest,
-        TrainingCreateRequest,
         SettingUpdate,
         BundleExportRequest,
         BundleImportRequest,
@@ -2178,9 +2186,11 @@ SCHEMA_MODELS = {
         OutputAssemblyCreateRequest,
         OutputMixPreviewRequest,
         TtsEndpointDiscoveryRequest,
+        TtsDiscoverSampleRequest,
         AgentRunCreateRequest,
         DispatchRunCreateRequest,
         DispatchRunTerminationRequest,
+        EditingDispatchRunTerminationRequest,
         ReviewSplitInspection,
         WorkflowInputSelection,
         SpeechOptimizationConfiguration,

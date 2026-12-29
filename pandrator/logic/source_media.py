@@ -2,20 +2,40 @@
 
 from __future__ import annotations
 
-import os
-
 TEXT_SOURCE_EXTENSIONS = frozenset({".txt", ".pdf", ".epub", ".docx", ".mobi"})
 SUBTITLE_SOURCE_EXTENSIONS = frozenset({".srt"})
-VIDEO_SOURCE_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm", ".avi", ".mov"})
+#: One set of media types for uploads, source classification and transcription.
+#: Every entry is readable by the local FFmpeg whitelist in
+#: ``pandrator.logic.media_input_policy``.
+VIDEO_SOURCE_EXTENSIONS = frozenset(
+    {
+        ".3gp",
+        ".avi",
+        ".flv",
+        ".m2ts",
+        ".m4v",
+        ".mkv",
+        ".mov",
+        ".mp4",
+        ".mpeg",
+        ".mpg",
+        ".ogv",
+        ".ts",
+        ".webm",
+        ".wmv",
+    }
+)
 AUDIO_SOURCE_EXTENSIONS = frozenset(
     {
         ".aac",
         ".aif",
         ".aiff",
+        ".amr",
         ".flac",
         ".m4a",
         ".mka",
         ".mp3",
+        ".oga",
         ".ogg",
         ".opus",
         ".wav",
@@ -25,29 +45,3 @@ AUDIO_SOURCE_EXTENSIONS = frozenset(
 
 MEDIA_SOURCE_EXTENSIONS = VIDEO_SOURCE_EXTENSIONS | AUDIO_SOURCE_EXTENSIONS
 DUBBING_SOURCE_EXTENSIONS = MEDIA_SOURCE_EXTENSIONS | SUBTITLE_SOURCE_EXTENSIONS
-SOURCE_FILE_EXTENSIONS = TEXT_SOURCE_EXTENSIONS | DUBBING_SOURCE_EXTENSIONS
-
-
-def extension_for_path(path_or_extension: str) -> str:
-    value = str(path_or_extension or "").strip().lower()
-    if not value:
-        return ""
-    if value.startswith(".") and os.path.basename(value) == value:
-        return value
-    return os.path.splitext(value)[1].lower()
-
-
-def is_audio_source(path_or_extension: str) -> bool:
-    return extension_for_path(path_or_extension) in AUDIO_SOURCE_EXTENSIONS
-
-
-def is_video_source(path_or_extension: str) -> bool:
-    return extension_for_path(path_or_extension) in VIDEO_SOURCE_EXTENSIONS
-
-
-def is_media_source(path_or_extension: str) -> bool:
-    return extension_for_path(path_or_extension) in MEDIA_SOURCE_EXTENSIONS
-
-
-def is_dubbing_source(path_or_extension: str) -> bool:
-    return extension_for_path(path_or_extension) in DUBBING_SOURCE_EXTENSIONS

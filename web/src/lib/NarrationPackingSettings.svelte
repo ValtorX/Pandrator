@@ -84,12 +84,12 @@
     </label>
   </div>
   {#if !validThreshold}
-    <p role="alert" class="mt-2 text-xs text-red-700">
+    <p role="alert" class="mt-2 text-xs text-[var(--danger)]">
       Enter a whole-sentence threshold between 1 and 8,192 characters.
     </p>
   {/if}
   {#if !validShortParagraphWords}
-    <p role="alert" class="mt-2 text-xs text-red-700">
+    <p role="alert" class="mt-2 text-xs text-[var(--danger)]">
       Enter a whole number from 0 to 10 for the short-paragraph join.
     </p>
   {/if}

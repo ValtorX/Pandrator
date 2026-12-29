@@ -1,12 +1,9 @@
-import concurrent.futures
-import difflib
 import re
 import unicodedata
 from functools import lru_cache
 
 import hasami
 import regex
-from num2words import num2words
 from sentence_splitter import SentenceSplitter
 from unidecode import unidecode
 
@@ -32,7 +29,6 @@ from .scene_breaks import (
     word_count,
 )
 
-CHUNK_SIZE = 20000
 CHAPTER_MARKER = "[[Chapter]]"
 CHAPTER_LINE_RE = re.compile(rf"(?m)^[ \t]*{re.escape(CHAPTER_MARKER)}[^\n]*$")
 SCENE_GAP_MARKER = "\uE000PANDRATOR_SCENE_GAP\uE001"
@@ -542,28 +538,9 @@ def preprocess_text(text: str, settings: dict, progress_callback=None) -> list[d
     if progress_callback:
         progress_callback(0.2, "Splitting narration into processing chunks")
 
-    # Dialogue turns and a short paragraph with the next one are read across
-    # paragraph borders, so a chunk border must not separate them.
-    single_pass = settings.get("audiobook_preparation") is True and (
-        settings.get("audiobook_dialogue_flow") == "auto"
-        or short_paragraph_words(settings) > 0
-    )
-    # The availability check loads the model, so it is asked last: a book
-    # whose paragraphs the cache holds then never loads it.
-    if (
-        len(text) > CHUNK_SIZE
-        and not single_pass
-        and not sentence_segmenter.is_available()
-    ):
-        processed_sentences = _parallel_preprocess_text(
-            text,
-            settings,
-            progress_callback=progress_callback,
-        )
-    else:
-        processed_sentences = _sequential_preprocess_text(text, settings)
-        if progress_callback:
-            progress_callback(0.9, "Narration chunk processed")
+    processed_sentences = _sequential_preprocess_text(text, settings)
+    if progress_callback:
+        progress_callback(0.9, "Narration chunk processed")
     
     if progress_callback:
         progress_callback(0.95, "Finalizing narration boundaries")
@@ -581,33 +558,6 @@ def preprocess_text(text: str, settings: dict, progress_callback=None) -> list[d
         progress_callback(1.0, f"Prepared {len(processed_sentences)} narration segments")
     return processed_sentences
 
-def _parallel_preprocess_text(text: str, settings: dict, progress_callback=None) -> list[dict]:
-    chunks = _split_text_into_chunks(text)
-    
-    processed_chunks: list[list[dict] | None] = [None] * len(chunks)
-
-    with concurrent.futures.ProcessPoolExecutor() as executor:
-        future_to_index = {executor.submit(_process_chunk, chunk, settings): i
-                           for i, chunk in enumerate(chunks)}
-
-        completed = 0
-        for future in concurrent.futures.as_completed(future_to_index):
-            index = future_to_index[future]
-            processed_chunks[index] = future.result()
-            completed += 1
-            if progress_callback:
-                progress_callback(
-                    0.2 + 0.7 * (completed / max(1, len(chunks))),
-                    f"Processed narration chunk {completed} of {len(chunks)}",
-                )
-
-    all_processed_sentences = [sentence for chunk in processed_chunks if chunk for sentence in chunk]
-
-    for i, sentence in enumerate(all_processed_sentences, start=1):
-        sentence['sentence_number'] = str(i)
-        
-    return all_processed_sentences
-
 def _sequential_preprocess_text(text: str, settings: dict) -> list[dict]:
     processed = _process_chunk(text, settings)
     for i, sentence in enumerate(processed, start=1):
@@ -624,10 +574,8 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
     """Retain the existing segmentation policy for non-audiobook callers."""
     pdf_preprocessed = settings.get('pdf_preprocessed', False)
     source_file = settings.get('source_file', '')
-    disable_paragraph_detection = settings.get('disable_paragraph_detection', False)
-    language = normalize_language_code(settings.get('language', 'en'))
+    language = normalize_language_code(settings.get('language', 'en'), default="en")
     max_sentence_length = settings.get('max_sentence_length', 160)
-    enable_sentence_splitting = settings.get('enable_sentence_splitting', True)
     enable_sentence_appending = settings.get('enable_sentence_appending', True)
     remove_diacritics = settings.get('remove_diacritics', False)
     remove_quotation_marks = settings.get('remove_quotation_marks', False)
@@ -637,13 +585,12 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
     chunk = re.sub(r'\r\n?', '\n', chunk)
     chunk = _protect_chapter_marker_lines(chunk)
 
-    if not disable_paragraph_detection:
-        if pdf_preprocessed or source_file.endswith("_edited.txt"):
-            pass
-        elif source_file.endswith(".pdf"):
-            chunk = preprocess_text_pdf(chunk)
-        else:
-            chunk = '\n\n'.join(clean_text(paragraph) for paragraph in re.split(r'\n{2,}', chunk))
+    if pdf_preprocessed or source_file.endswith("_edited.txt"):
+        pass
+    elif source_file.endswith(".pdf"):
+        chunk = preprocess_text_pdf(chunk)
+    else:
+        chunk = '\n\n'.join(clean_text(paragraph) for paragraph in re.split(r'\n{2,}', chunk))
 
     chunk = re.sub(r'\t', ' ', chunk)
 
@@ -706,12 +653,9 @@ def _process_chunk_legacy(chunk: str, settings: dict) -> list[dict]:
                     "sentence_continues_after": False,
                 }
 
-                if enable_sentence_splitting:
-                    processed_sentences.extend(
-                        split_long_sentences(sentence_dict, max_sentence_length, language)
-                    )
-                else:
-                    processed_sentences.append(sentence_dict)
+                processed_sentences.extend(
+                    split_long_sentences(sentence_dict, max_sentence_length, language)
+                )
 
     if enable_sentence_appending:
         processed_sentences = append_short_sentences(
@@ -860,8 +804,7 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     """
     pdf_preprocessed = settings.get('pdf_preprocessed', False)
     source_file = settings.get('source_file', '')
-    disable_paragraph_detection = settings.get('disable_paragraph_detection', False)
-    language = normalize_language_code(settings.get('language', 'en'))
+    language = normalize_language_code(settings.get('language', 'en'), default="en")
     max_sentence_length = settings.get('max_sentence_length', 160)
     preserve_sentences = preserve_sentence_boundaries(settings, max_sentence_length)
     enable_sentence_appending = settings.get('enable_sentence_appending', True)
@@ -878,13 +821,12 @@ def _process_audiobook_chunk(chunk: str, settings: dict) -> list[dict]:
     # pronunciation changes belong at the speech boundary.
     chunk = _protect_chapter_marker_lines(chunk)
 
-    if not disable_paragraph_detection:
-        if pdf_preprocessed or source_file.endswith("_edited.txt"):
-            pass
-        elif source_file.endswith(".pdf"):
-            chunk = preprocess_text_pdf(chunk)
-        else:
-            chunk = '\n\n'.join(clean_text(paragraph) for paragraph in re.split(r'\n{2,}', chunk))
+    if pdf_preprocessed or source_file.endswith("_edited.txt"):
+        pass
+    elif source_file.endswith(".pdf"):
+        chunk = preprocess_text_pdf(chunk)
+    else:
+        chunk = '\n\n'.join(clean_text(paragraph) for paragraph in re.split(r'\n{2,}', chunk))
 
     chunk = re.sub(r'\t', ' ', chunk)
     if source_file.endswith(".pdf") and not pdf_preprocessed:
@@ -1174,48 +1116,6 @@ def _limit_segment_tokenizer_bytes(
             ]
     return [segment]
 
-# Lines holding only spaces or tabs, each with its newline.
-_BLANK_LINES = re.compile(r"(?:[ \t\r]*\n)*")
-
-
-def _split_text_into_chunks(text: str) -> list[str]:
-    chunks = []
-    total_length = len(text)
-    if total_length == 0:
-        return []
-        
-    # Aim for roughly 4 chunks for parallel processing
-    target_chunk_size = total_length // 4
-    if target_chunk_size == 0:
-        return [text]
-        
-    start = 0
-    while start < total_length:
-        end = start + target_chunk_size
-        if end >= total_length:
-            chunks.append(text[start:])
-            break
-
-        # Each chunk is prepared on its own, so a chunk ends only at a paragraph
-        # break: a paragraph cut in two would come out as two paragraphs.
-        next_para_break = text.find('\n\n', end)
-
-        if next_para_break == -1:
-            chunks.append(text[start:])
-            break
-
-        # A run of blank lines stays whole at the end of this chunk, so a scene
-        # gap (three or more newlines) is read where it is and the next chunk
-        # starts with text.
-        end = next_para_break + 2
-        blank_lines = _BLANK_LINES.match(text, end)
-        if blank_lines is not None:
-            end = blank_lines.end()
-        chunks.append(text[start:end])
-        start = end
-        
-    return [c for c in chunks if c.strip()]
-
 def preprocess_text_pdf(text, remove_double_newlines=False):
     text = regex.sub(r'\r\n|\r', '\n', text)
     text = regex.sub(r'[\x00-\x09\x0B-\x1F\x7F]', '', text)
@@ -1265,7 +1165,7 @@ def _split_with_sentence_splitter(text: str, language: str) -> list[str]:
         raise
 
 def split_into_sentences(text, language, tts_service):
-    normalized_language = normalize_language_code(language)
+    normalized_language = normalize_language_code(language, default="en")
     wtpsplit_sentences = sentence_segmenter.split_text(text)
     if wtpsplit_sentences is not None:
         return wtpsplit_sentences
@@ -1303,9 +1203,6 @@ def split_chinese_sentences(text):
     ]
 
 
-def calculate_similarity(str1, str2):
-    return difflib.SequenceMatcher(None, str1, str2).ratio()
-
 def split_long_sentences(sentence_dict, max_sentence_length, language: str):
     sentence = sentence_dict["original_sentence"]
     if len(sentence) <= max_sentence_length:
@@ -1337,7 +1234,7 @@ def find_best_split_index(
     if audiobook_preparation:
         return _find_audiobook_split_index(sentence, language, max_sentence_length)
 
-    code = normalize_language_code(language)
+    code = normalize_language_code(language, default="en")
     if code.split("-")[0] in {"ja", "zh", "ko"} or contains_cjk(sentence):
         target = min(len(sentence) // 2, max_sentence_length)
         candidates = [offset for offset, _kind in natural_split_candidates(sentence, code)
@@ -1380,7 +1277,7 @@ def _find_audiobook_split_index(sentence: str, language: str, max_length: int) -
     """Choose a punctuation-first split near a balanced target length."""
     if not sentence or max_length <= 0:
         return None
-    code = normalize_language_code(language)
+    code = normalize_language_code(language, default="en")
     target = _balanced_split_target(len(sentence), max_length)
     natural_candidates = natural_split_candidates(sentence, code)
 
@@ -1912,29 +1809,6 @@ def _audiobook_candidate_fits(text, max_chars, max_words, max_tokenizer_bytes):
         if byte_cost > max_tokenizer_bytes:
             return False
     return True
-
-def convert_digits_to_words(sentence: str, language_code: str):
-    def replace_numbers(match):
-        number = match.group(0)
-        try:
-            # Mapping from Silero names and XTTS codes to num2words language codes
-            lang_to_num2words_code = {
-                # Silero
-                "German (v3)": "de", "English (v3)": "en", "English Indic (v3)": "en",
-                "Spanish (v3)": "es", "French (v3)": "fr", "Indic (v3)": "hi",
-                "Russian (v3.1)": "ru", "Tatar (v3)": "tt", "Ukrainian (v3)": "uk",
-                "Uzbek (v3)": "uz", "Kalmyk (v3)": "ru", # Fallback to Russian
-                # XTTS - most are direct mappings
-                "en": "en", "es": "es", "fr": "fr", "de": "de", "it": "it",
-                "pt": "pt", "pl": "pl", "tr": "tr", "ru": "ru", "nl": "nl",
-                "cs": "cs", "ar": "ar", "zh-cn": "zh", "ja": "ja", "hu": "hu", 
-                "ko": "ko", "hi": "hi"
-            }
-            num2words_lang = lang_to_num2words_code.get(language_code, "en")
-            return num2words(int(number), lang=num2words_lang)
-        except (ValueError, NotImplementedError):
-            return number
-    return re.sub(r'\d+', replace_numbers, sentence)
 
 def _join_chapter_titles(titles: list[str]) -> str:
     text = ""

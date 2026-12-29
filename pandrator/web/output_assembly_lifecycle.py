@@ -76,9 +76,7 @@ def mark_output_assemblies_stale(
                 select(GenerationRun.id, run_has_audio_version_sql()).where(
                     GenerationRun.id.in_(run_ids[offset : offset + 500])
                 )
-            )
-            .tuples()
-            .all()
+            ).all()
         )
     for record in records:
         if audio_versions.get(record.generation_run_id or ""):

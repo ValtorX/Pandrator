@@ -18,7 +18,7 @@
   } from './account-api';
   import { ApiError, ApiMutationAttempt } from './api';
   import { appState } from './app-state.svelte';
-  import { errorMessage } from './errors';
+  import { errorMessage, impossibleAnswer } from './errors';
   import { modalFocus } from './modal-focus';
   import type WorkspaceManagerRecovery from './WorkspaceManagerRecovery.svelte';
 
@@ -52,8 +52,7 @@
   const initialProtected = $derived(
     Boolean(editing && editing.user_id === initialUserId && !namedUserAccess)
   );
-  const fieldClass =
-    'mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5 disabled:opacity-60';
+  const fieldClass = 'input mt-1.5 w-full';
 
   onMount(() => {
     if (appState.isAdministrator) void load();
@@ -185,7 +184,7 @@
           result.reset_path
         )
       )
-        throw new Error('The server returned an invalid password setup link.');
+        throw impossibleAnswer('the password link has another form');
       resetLink = result;
       resetName = account.display_name;
       resetUrl = new URL(result.reset_path, window.location.origin).href;
@@ -263,10 +262,7 @@
       >
         {message}
       </p>{/if}
-    {#if loadError}<p
-        class="mb-4 text-sm text-red-700 dark:text-red-300"
-        role="alert"
-      >
+    {#if loadError}<p class="mb-4 text-sm text-[var(--danger)]" role="alert">
         {loadError}
       </p>{/if}
     {#if !namedUserAccess && accounts.length > 1}
@@ -348,7 +344,7 @@
             : 'Recover workspace management'}
       </button>
       {#if recoveryError}<p
-          class="mt-3 text-sm text-red-700 dark:text-red-300"
+          class="mt-3 text-sm text-[var(--danger)]"
           role="alert"
         >
           {recoveryError}
@@ -456,10 +452,7 @@
             The initial Administrator's access is protected while single-user
             mode is active.
           </p>{/if}
-        {#if formError}<p
-            class="text-sm text-red-700 dark:text-red-300"
-            role="alert"
-          >
+        {#if formError}<p class="text-sm text-[var(--danger)]" role="alert">
             {formError}
           </p>{/if}
         <div class="flex flex-wrap justify-end gap-3 pt-1">

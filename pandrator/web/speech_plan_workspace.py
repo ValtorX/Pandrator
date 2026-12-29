@@ -14,21 +14,15 @@ from pandrator.logic.speech_performance import copy_record
 from . import models as m
 from . import plan_blocks
 from .generation_performance_snapshot import (
-    freeze_generation_performance_snapshot as freeze_generation_performance_snapshot,
-)
-from .generation_performance_snapshot import (
-    frozen_semantic_contexts as frozen_semantic_contexts,
-)
-from .generation_performance_snapshot import (
-    performance_runtime_settings as performance_runtime_settings,
-)
-from .generation_performance_snapshot import (
-    segment_performance_settings as segment_performance_settings,
+    freeze_generation_performance_snapshot,
+    frozen_semantic_contexts,
+    performance_runtime_settings,
+    segment_performance_settings,
 )
 from .performance_plans import narrow_performance_snapshot, refuse_missing_speaker_plan
 from .settings_policy import RevisionConflict, adapt_runtime_settings, stable_hash
 from .sound_project_revisions import activate_speech_revision
-from .source_management import ACTIVE_JOB, DISPATCH_MODELS, TERMINAL, assert_session_idle
+from .source_management import ACTIVE_JOB, DISPATCH_MODELS, assert_session_idle
 from .speech_input_contracts import (
     PROJECT_SPEECH_BINDING_KEY,
     PROJECT_SPEECH_INPUT_KEY,
@@ -36,19 +30,9 @@ from .speech_input_contracts import (
 )
 from .speech_inputs import speech_input_adapter
 from .speech_plan_context import (
-    SIGNATURE_FIELDS as SIGNATURE_FIELDS,
-)
-from .speech_plan_context import (
-    plan_signature as plan_signature,
-)
-from .speech_plan_context import (
-    semantic_context_units as semantic_context_units,
-)
-from .speech_plan_context import (
-    semantic_context_window as semantic_context_window,
-)
-from .speech_plan_context import (
-    signature_matches as signature_matches,
+    SIGNATURE_FIELDS,
+    plan_signature,
+    signature_matches,
 )
 
 if TYPE_CHECKING:
@@ -490,7 +474,7 @@ def speech_plan_status(services, session_id: str, *, summary: bool = False) -> d
                         m.GenerationPlanRevision.id,
                         m.GenerationPlanRevision.settings_json,
                     ).where(m.GenerationPlanRevision.id.in_(item_ids))
-                ).tuples()
+                )
             }
             if item_ids
             else {}
@@ -848,7 +832,7 @@ def _assert_only_preparation_job_active(session, session_id: str, owning_job_id:
         raise RevisionConflict("Stop or cancel audio generation before changing its sources.")
     for model in DISPATCH_MODELS:
         if session.scalar(select(model.id).where(
-            model.session_id == session_id, model.status.not_in(TERMINAL),
+            model.session_id == session_id, model.status.not_in(m.FINAL_DISPATCH_RUN_STATUSES),
         ).limit(1)):
             raise RevisionConflict("Finish or cancel the session's open editing dispatch before changing its sources.")
 

@@ -25,19 +25,21 @@ from pandrator.web.models import (
     MediaEditPlanRevision,
     OutputAssembly,
     SessionRecord,
+    SessionSource,
+    SourceAsset,
     UploadSessionRecord,
     UsageEvent,
     WorkspaceSetting,
     utcnow,
 )
 from pandrator.web.projects.artifact_identity import resolve_artifact_ownership
-from pandrator.web.tts_providers import KoboldQwenAdapter, TtsBatchItem
-from pandrator.web.usage_identity import bind_usage_ownership
-from pandrator.web.workspace import (
+from pandrator.web.settings_policy import (
     BUILTIN_DEFAULTS,
     RUNTIME_SETTING_ALIASES,
     adapt_runtime_settings,
 )
+from pandrator.web.tts_providers import KoboldQwenAdapter, TtsBatchItem
+from pandrator.web.usage_identity import bind_usage_ownership
 from pandrator.web.workspace_settings import WorkspaceSettingsService
 from tests.web_test_support import prepare_web_test_data_root
 
@@ -371,13 +373,78 @@ class WebParityWorkspaceTests(unittest.TestCase):
         self.assertTrue(coerced["context"]["has_source_video"])
         self.assertNotIn("album", coerced["override"])
         self.assertNotIn("genre", coerced["override"])
-        self.assertNotIn("format", coerced["override"])
+        # Kept for an export of the sound alone, and without a use in the video.
+        self.assertEqual("m4b", coerced["override"]["format"])
 
         audio = self.client.get(
             f"/api/v1/sessions/{voiceover['id']}/settings/audio"
         ).get_json()
         self.assertEqual(800, audio["effective"]["synchronization_delay_ms"])
         self.assertEqual(1.15, audio["effective"]["synchronization_speed"])
+
+    def test_output_choices_made_before_the_recording_arrives_are_kept(self):
+        extension = self.app.extensions["pandrator"]
+        for kind, chosen in (
+            ("voiceover", {"subtitle_mode": "burned"}),
+            ("media_edit", {"subtitle_mode": "soft", "audio_mode": "mixed", "format": "mp3"}),
+        ):
+            with self.subTest(kind=kind):
+                project = self.create_session(kind, f"Early choices {kind}")
+                url = f"/api/v1/sessions/{project['id']}/settings/output"
+                saved = self.client.put(
+                    url,
+                    json={"value": {"export_mode": "media", **chosen}},
+                    headers={**self.headers, "If-Match": '"0"'},
+                )
+                self.assertEqual(200, saved.status_code, saved.get_json())
+                waiting = self.client.get(url).get_json()
+                self.assertEqual("none", waiting["effective"]["subtitle_mode"])
+
+                recording = Path(self.temporary.name) / f"{kind}.mp4"
+                recording.write_bytes(b"video fixture")
+                artifact = ArtifactService(
+                    extension["database"], extension["paths"]
+                ).register(
+                    recording,
+                    kind="video",
+                    role="upload",
+                    session_id=project["id"],
+                    metadata={"original_filename": recording.name},
+                )
+                with extension["database"].session() as session:
+                    source = SourceAsset(
+                        display_name=recording.name,
+                        kind="mp4",
+                        mime_type="video/mp4",
+                        artifact_id=artifact.id,
+                        workspace_id=resolve_artifact_ownership(
+                            session, session_id=project["id"]
+                        ).workspace_id,
+                    )
+                    session.add(source)
+                    session.flush()
+                    session.add(
+                        SessionSource(
+                            session_id=project["id"], source_asset_id=source.id, is_current=True
+                        )
+                    )
+                ready = self.client.get(url).get_json()
+                self.assertTrue(ready["context"]["has_source_video"])
+                for key, value in chosen.items():
+                    self.assertEqual(value, ready["override"][key])
+                    if key != "format":
+                        self.assertEqual(value, ready["effective"][key])
+                self.assertEqual("wav", ready["effective"]["format"])
+
+                # Looking at another target does not lose what was chosen.
+                current = self.client.patch(
+                    url,
+                    json={"value": {"export_mode": "audio"}},
+                    headers={**self.headers, "If-Match": f'"{ready["revision"]}"'},
+                )
+                self.assertEqual(200, current.status_code, current.get_json())
+                sound_alone = self.client.get(url).get_json()
+                self.assertEqual(chosen["subtitle_mode"], sound_alone["override"]["subtitle_mode"])
 
     def test_export_contract_does_not_resurrect_a_detached_managed_source(self):
         voiceover = self.create_session(
@@ -1740,8 +1807,8 @@ class WebParityWorkspaceTests(unittest.TestCase):
             job.progress = 0.42
             job.error_message = "The speech endpoint rejected the request."
         latest = self.client.get(
-            f"/api/v1/sessions/{record['id']}/generation-runs/latest"
-        ).get_json()["item"]
+            f"/api/v1/generation-runs/{started['id']}"
+        ).get_json()
         self.assertEqual("failed", latest["status"])
         self.assertEqual(0.42, latest["progress"])
         self.assertEqual(

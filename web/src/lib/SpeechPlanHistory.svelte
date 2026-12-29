@@ -44,7 +44,6 @@
   let {
     sessionId,
     activeRevisionId,
-    showTrigger = true,
     disabled = false,
     onrestore,
     onselect,
@@ -52,7 +51,6 @@
   }: {
     sessionId: string;
     activeRevisionId: string | null;
-    showTrigger?: boolean;
     disabled?: boolean;
     onrestore: (revisionId: string) => Promise<unknown>;
     onselect?: (revisionId: string) => Promise<unknown>;
@@ -251,12 +249,6 @@
   }
 </script>
 
-{#if showTrigger}<button
-    type="button"
-    class="btn"
-    disabled={!activeRevisionId}
-    onclick={openHistory}>Speech plans</button
-  >{/if}
 {#if open}
   <ReviewWorkspace
     closeLabel="Close speech-plan history"
@@ -280,7 +272,7 @@
     {/snippet}
     {#snippet notices()}{#if error}<p
           role="alert"
-          class="px-4 py-2 text-sm text-red-600"
+          class="px-4 py-2 text-sm text-[var(--danger)]"
         >
           {error}
         </p>{/if}{/snippet}
@@ -410,7 +402,10 @@
               </p>
             {/if}
           {/if}
-          {#if detailError}<p role="alert" class="mt-3 text-sm text-red-700">
+          {#if detailError}<p
+              role="alert"
+              class="mt-3 text-sm text-[var(--danger)]"
+            >
               {detailError}
               <button
                 type="button"
@@ -537,7 +532,7 @@
     border-radius: 0.35rem;
     padding: 0.12rem 0.4rem;
     border: 1px solid var(--line);
-    font-size: 0.65rem;
+    font-size: 0.8125rem;
     font-weight: 600;
   }
   .active-badge,

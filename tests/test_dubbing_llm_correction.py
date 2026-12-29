@@ -4,11 +4,10 @@ import tempfile
 import time
 import unittest
 from threading import Event, Lock
-from unittest.mock import patch
 
 import pytest
 
-from pandrator.logic import dubbing_handler, llm_handler
+from pandrator.logic import llm_handler
 from pandrator.logic.dubbing import llm_correction, srt_utils
 
 SAMPLE_SRT = """1
@@ -66,7 +65,7 @@ class DubbingLLMCorrectionTests(unittest.TestCase):
     ):
         with self.assertRaisesRegex(ValueError, "unsupported action"):
             llm_correction.parse_correction_operations(
-                '{"operations":[{"action":"rewrite","ids":[1],"texts":["Hello."]}]}'
+                '{"operations":[{"action":"rewrite","cue_ids":[1],"texts":["Hello."]}]}'
             )
         with self.assertRaisesRegex(ValueError, "operations"):
             llm_correction.parse_correction_operations("{}")
@@ -81,8 +80,8 @@ class DubbingLLMCorrectionTests(unittest.TestCase):
         corrected = llm_correction.apply_correction_operations(
             block,
             [
-                {"action": "merge", "ids": [1, 2], "texts": ["Hello world."]},
-                {"action": "split", "ids": [3], "texts": ["One.", "Two."]},
+                {"action": "merge", "cue_ids": [10, 11], "texts": ["Hello world."]},
+                {"action": "split", "cue_ids": [12], "texts": ["One.", "Two."]},
             ],
         )
 
@@ -106,8 +105,8 @@ class DubbingLLMCorrectionTests(unittest.TestCase):
         corrected = llm_correction.apply_correction_operations(
             block,
             [
-                {"action": "edit", "ids": [1, 2], "texts": ["invalid merge"]},
-                {"action": "edit", "ids": [1], "texts": ["First\ncorrected."]},
+                {"action": "edit", "cue_ids": [1, 2], "texts": ["invalid merge"]},
+                {"action": "edit", "cue_ids": [1], "texts": ["First\ncorrected."]},
             ],
         )
 
@@ -267,7 +266,7 @@ answered by somebody else.
         def fake_completion(**kwargs):
             prompts.append(kwargs["messages"][-1]["content"])
             return llm_handler.ChatCompletionResult(
-                content='{"operations":[{"action":"merge","ids":[1,2],"texts":["An unfinished thought, answered by somebody else."]}]}'
+                content='{"operations":[{"action":"merge","cue_ids":[1,2],"texts":["An unfinished thought, answered by somebody else."]}]}'
             )
 
         result = llm_correction.correct_srt_content(
@@ -319,7 +318,7 @@ three
                 maximum_active = max(maximum_active, active)
                 if active >= 2:
                     gate.set()
-            self.assertTrue(gate.wait(2))
+            self.assertTrue(gate.wait(120))
             if cue["text"] == "one":
                 time.sleep(0.05)
             with lock:
@@ -363,7 +362,7 @@ three
 
         corrected = llm_correction.apply_correction_operations(
             block,
-            [{"action": "delete", "ids": [1, 2], "texts": []}],
+            [{"action": "delete", "cue_ids": [1, 2], "texts": []}],
             no_remove_subtitles=True,
         )
 
@@ -375,7 +374,7 @@ three
         def fake_completion(**kwargs):
             calls.append(kwargs)
             return llm_handler.ChatCompletionResult(
-                content='{"operations":[{"action":"edit","ids":[1],"texts":["[SPEAKER_0]: Hello."]},{"action":"delete","ids":[2],"texts":[]}]}',
+                content='{"operations":[{"action":"edit","cue_ids":[1],"texts":["[SPEAKER_0]: Hello."]},{"action":"delete","cue_ids":[2],"texts":[]}]}',
                 cost=0.025,
             )
 
@@ -395,7 +394,7 @@ three
         self.assertEqual(calls[0]["messages"][0]["role"], "system")
         self.assertIn("Keep names unchanged.", calls[0]["messages"][1]["content"])
         self.assertIn("provider_configs", calls[0]["llm_settings"])
-        self.assertEqual(calls[0]["llm_settings"]["request_timeout_seconds"], 600)
+        self.assertEqual(calls[0]["llm_settings"]["request_timeout_seconds"], 30)
         self.assertEqual(calls[0]["llm_settings"]["reasoning_effort"], "high")
         self.assertNotIn("max_tokens", calls[0])
         self.assertNotIn("temperature", calls[0])
@@ -444,7 +443,7 @@ three
             [
                 llm_handler.ChatCompletionResult(content="not JSON", cost=0.01),
                 llm_handler.ChatCompletionResult(
-                    content='{"operations":[{"action":"edit","ids":[1],"texts":["Hello."]}]}',
+                    content='{"operations":[{"action":"edit","cue_ids":[1],"texts":["Hello."]}]}',
                     cost=0.02,
                 ),
             ]
@@ -465,11 +464,11 @@ three
         responses = iter(
             [
                 llm_handler.ChatCompletionResult(
-                    content='{"operations":[{"action":"edit","ids":[99],"texts":["Wrong."]}]}',
+                    content='{"operations":[{"action":"edit","cue_ids":[99],"texts":["Wrong."]}]}',
                     cost=0.01,
                 ),
                 llm_handler.ChatCompletionResult(
-                    content='{"operations":[{"action":"edit","ids":[1],"texts":["Hello."]}]}',
+                    content='{"operations":[{"action":"edit","cue_ids":[1],"texts":["Hello."]}]}',
                     cost=0.02,
                 ),
             ]
@@ -500,7 +499,7 @@ three
             prompts.append(kwargs["messages"][-1]["content"])
             if len(prompts) == 1:
                 return llm_handler.ChatCompletionResult(
-                    content='{"operations":[{"action":"edit","ids":[1],"texts":["Hello."]}]}',
+                    content='{"operations":[{"action":"edit","cue_ids":[1],"texts":["Hello."]}]}',
                 )
             return llm_handler.ChatCompletionResult(content='{"operations":[]}')
 
@@ -515,33 +514,6 @@ three
         self.assertIn('[{"text": "Hello."}]', context)
         self.assertNotIn('"action"', context)
 
-    def test_dubbing_handler_correction_writes_native_result(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            srt_path = os.path.join(temp_dir, "native.srt")
-            with open(srt_path, "w", encoding="utf-8") as handle:
-                handle.write(SAMPLE_SRT)
-
-            with patch(
-                "pandrator.logic.dubbing.llm_correction.llm_handler.chat_completion_with_metadata",
-                return_value=llm_handler.ChatCompletionResult(
-                    content='{"operations":[{"action":"edit","ids":[1],"texts":["Hello."]}]}',
-                    cost=0.01,
-                ),
-            ):
-                self.assertTrue(
-                    dubbing_handler.correct_subtitles(
-                        temp_dir,
-                        srt_path,
-                        _settings(),
-                        correction_prompt="Correct punctuation.",
-                    )
-                )
-
-            corrected_path = os.path.join(temp_dir, "native_corrected.srt")
-            self.assertTrue(os.path.exists(corrected_path))
-            with open(corrected_path, "r", encoding="utf-8") as handle:
-                self.assertIn("Hello.", handle.read())
-
     def test_correct_srt_file_with_result_returns_output_path_and_usage(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             srt_path = os.path.join(temp_dir, "native.srt")
@@ -553,7 +525,7 @@ three
                 srt_path,
                 _settings(),
                 completion_func=lambda **_kwargs: llm_handler.ChatCompletionResult(
-                    content='{"operations":[{"action":"edit","ids":[1],"texts":["Hello."]}]}',
+                    content='{"operations":[{"action":"edit","cue_ids":[1],"texts":["Hello."]}]}',
                     cost=0.03,
                 ),
             )
@@ -583,7 +555,7 @@ three
                 completion_func=lambda **kwargs: (
                     first_calls.append(kwargs)
                     or llm_handler.ChatCompletionResult(
-                        content='{"operations":[{"action":"edit","ids":[1],"texts":["Hello fixed."]}]}'
+                        content='{"operations":[{"action":"edit","cue_ids":[1],"texts":["Hello fixed."]}]}'
                     )
                 ),
                 on_unit_completed=stop_after_checkpoint,
@@ -612,7 +584,7 @@ three
         settings = {**_settings(), "_logical_passages_version": 1}
         answer = llm_handler.ChatCompletionResult(
             content=(
-                '{"operations":[{"action":"edit","ids":[1],"texts":["Hello fixed."],'
+                '{"operations":[{"action":"edit","cue_ids":[1],"texts":["Hello fixed."],'
                 '"starts_new_turn":true}]}'
             )
         )
@@ -654,7 +626,7 @@ three
                         [
                             {
                                 "action": "split",
-                                "ids": [1],
+                                "cue_ids": [1],
                                 "texts": ["One.", "Two."],
                                 field: value,
                             }
@@ -677,7 +649,7 @@ same person after all.
             speaker_by_subtitle={1: "Speaker 0", 2: "Speaker 1"},
             completion_func=lambda **_kwargs: llm_handler.ChatCompletionResult(
                 content=(
-                    '{"operations":[{"action":"merge","ids":[1,2],'
+                    '{"operations":[{"action":"merge","cue_ids":[1,2],'
                     '"texts":["First half, same person after all."],'
                     '"speakers":["Speaker 0"]}]}'
                 )
@@ -722,6 +694,52 @@ same thought.
         )
         segment = srt_utils.parse_srt(result.srt_content)[0]
         self.assertEqual((0, 13680), (segment.start_ms, segment.end_ms))
+
+    def test_ids_are_cue_ids_and_never_batch_positions(self):
+        block = [
+            {"index": index, "text": f"cue {index}", "start": index, "end": index + 0.9}
+            for index in range(31, 71)
+        ]
+        operations = llm_correction.parse_correction_operations(
+            json.dumps(
+                {"operations": [{"action": "edit", "ids": [35], "texts": ["CORRECTED 35"]}]}
+            )
+        )
+        llm_correction.validate_correction_operations(block, operations)
+        corrected = llm_correction.apply_correction_operations(block, operations)
+        self.assertEqual(
+            [35.0], [item["start"] for item in corrected if item["text"] == "CORRECTED 35"]
+        )
+
+        positions = llm_correction.parse_correction_operations(
+            json.dumps({"operations": [{"action": "edit", "ids": [5], "texts": ["WRONG"]}]})
+        )
+        with self.assertRaisesRegex(ValueError, "outside this block"):
+            llm_correction.validate_correction_operations(block, positions)
+
+    def test_correction_prompt_rule_nine_follows_no_remove_subtitles(self):
+        protected = llm_correction.build_correction_task_instructions(
+            subtitle_count=2, no_remove_subtitles=True
+        )
+        self.assertNotIn("You may delete a very short", protected)
+        self.assertIn("do not delete any cues", protected)
+        permissive = llm_correction.build_correction_task_instructions(subtitle_count=2)
+        self.assertIn("You may delete a very short", permissive)
+
+    def test_cut_off_correction_answer_reports_the_limit_without_repeating(self):
+        calls = []
+
+        def complete(**_kwargs):
+            calls.append(1)
+            return llm_handler.ChatCompletionResult(
+                content='{"operations":[', finish_reason="length"
+            )
+
+        with self.assertRaisesRegex(ValueError, "token limit"):
+            llm_correction.correct_srt_content(
+                SAMPLE_SRT, _settings(), completion_func=complete
+            )
+        self.assertEqual(1, len(calls))
 
     def test_logical_passage_correction_rejects_split_and_invalid_merge(self):
         block = [

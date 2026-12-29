@@ -18,7 +18,9 @@ from typing import Any, Callable
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from pandrator.logic.ffprobe_answer import read_ffprobe_json
 from pandrator.logic.media_input_policy import LOCAL_MEDIA_INPUT_OPTIONS
+from pandrator.logic.timeline_audio import timeline_audio_filter
 from pandrator.runtime import DataPaths
 
 from .access.artifact_policy import require_artifact_access, visible_artifact_clause
@@ -40,7 +42,8 @@ from .media_process import (
 )
 from .models import Artifact, ArtifactEdge, Job, SessionRecord, new_id
 
-PREVIEW_VERSION = "v1"
+# v2: the sound keeps its place when the picture starts later.
+PREVIEW_VERSION = "v2"
 PREVIEW_ROLE = "source_video_preview"
 MAX_DURATION_SECONDS = 4 * 60 * 60
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024
@@ -123,7 +126,7 @@ def probe_video(path: Path, cancel_event: threading.Event | None = None) -> Vide
              *LOCAL_MEDIA_INPUT_OPTIONS, str(path)],
             capture_stdout=True, cancel_event=cancel_event, timeout_seconds=PROBE_TIMEOUT_SECONDS,
         )
-        payload = json.loads(result.stdout)
+        payload = read_ffprobe_json(result.stdout)
         streams = payload.get("streams", [])
         video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
         audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
@@ -216,9 +219,6 @@ class VideoPreviewService:
         return {"status": "ready", "artifact_id": preview.id,
                 "content_url": f"/api/v1/artifacts/{preview.id}/content", "mime_type": "video/mp4"}
 
-    def request(self, artifact_id: str) -> tuple[dict[str, Any], int]:
-        """Trusted local service entry point; HTTP uses request_for_actor."""
-        return self._request(artifact_id, prepare=True)
 
     def request_for_actor(
         self, artifact_id: str, access: AccessContext, *, prepare: bool = False,
@@ -314,6 +314,7 @@ class VideoPreviewService:
         try:
             command = [resolve_ffmpeg_executable(), "-hide_banner", "-loglevel", "error", "-y",
                        *LOCAL_MEDIA_INPUT_OPTIONS, "-i", str(source_path), "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+                       "-af", timeline_audio_filter(),
                        "-map_metadata", "-1", "-map_chapters", "-1", "-vf",
                        "scale=w='max(2,trunc(iw*sar*min(1,720/ih)/2)*2)':"
                        "h='max(2,trunc(ih*min(1,720/ih)/2)*2)',setsar=1",

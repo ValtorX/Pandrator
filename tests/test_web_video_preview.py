@@ -224,11 +224,11 @@ def test_concurrent_requests_deduplicate_by_hash_and_version_and_keep_owner(harn
     source, _path = _source(harness)
     _mock_video(harness, monkeypatch)
     results = []
-    threads = [threading.Thread(target=lambda: results.append(harness.service.request(source.id)), daemon=True) for _ in range(2)]
+    threads = [threading.Thread(target=lambda: results.append(harness.service._request(source.id, prepare=True)), daemon=True) for _ in range(2)]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(5)
+        thread.join(30)
     assert all(not thread.is_alive() for thread in threads)
     assert len(results) == 2 and results[0] == results[1] and results[0][1] == 202
     with harness.database.session() as session:
@@ -281,14 +281,14 @@ def test_cache_requires_parent_hash_version_state_and_existing_file(harness, mon
 def test_unbound_preview_stays_unbound_and_old_source_hash_does_not_deduplicate(harness, monkeypatch):
     source, path = _source(harness, owner=False)
     _mock_video(harness, monkeypatch)
-    queued, _ = harness.service.request(source.id)
+    queued, _ = harness.service._request(source.id, prepare=True)
     path.write_bytes(b"changed source")
     import hashlib
 
     changed_hash = hashlib.sha256(path.read_bytes()).hexdigest()
     with harness.database.session() as session:
         session.get(Artifact, source.id).content_hash = changed_hash
-    second, status = harness.service.request(source.id)
+    second, status = harness.service._request(source.id, prepare=True)
     assert status == 202 and second["job_id"] != queued["job_id"]
     with harness.database.session() as session:
         job = session.get(Job, second["job_id"])
@@ -342,7 +342,7 @@ def test_registration_failure_rolls_back_rows_and_removes_only_new_preview(harne
     with harness.database.session() as session:
         old = session.get(Artifact, previous["artifact_id"])
         old_path = harness.paths.root / old.relative_path
-    monkeypatch.setattr(video_previews, "PREVIEW_VERSION", "v2")
+    monkeypatch.setattr(video_previews, "PREVIEW_VERSION", "next")
     registration = harness.artifacts.register_in_session
 
     def fail_registration(*args, **kwargs):
@@ -352,7 +352,7 @@ def test_registration_failure_rolls_back_rows_and_removes_only_new_preview(harne
     monkeypatch.setattr(harness.artifacts, "register_in_session", fail_registration)
     with pytest.raises(RuntimeError, match="registration interrupted"):
         harness.service.generate({"source_artifact_id": source.id, "source_content_hash": source.content_hash,
-                                  "preview_version": "v2"}, lambda *_args: None, threading.Event())
+                                  "preview_version": "next"}, lambda *_args: None, threading.Event())
     assert old_path.read_bytes() == b"preview" and source_path.read_bytes() == b"source"
     assert list((harness.folder / "video-previews").glob("*")) == [old_path]
     with harness.database.session() as session:
@@ -364,7 +364,7 @@ def test_missing_source_hash_is_fingerprinted_without_mutating_source_row(harnes
     with harness.database.session() as session:
         session.get(Artifact, source.id).content_hash = None
     _mock_video(harness, monkeypatch)
-    queued, status = harness.service.request(source.id)
+    queued, status = harness.service._request(source.id, prepare=True)
     assert status == 202
     with harness.database.session() as session:
         assert session.get(Artifact, source.id).content_hash is None

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+import logging
 from typing import Any, Literal
 
 from flask import jsonify, request
@@ -18,7 +18,9 @@ from .host_field_trust import require_trusted_host_fields
 from .http_idempotency import MutationIdempotency
 from .idempotency import IdempotencyConflict, IdempotencyInProgress, IdempotencyReservation
 from .media_edit import MediaEditInputsChanged, MediaEditRevisionConflict
-from .models import ApiIdempotency, Job
+from .media_process import MediaProcessError
+from .models import Job
+from .request_errors import error_message, not_found_response
 from .route_context import RouteContext
 from .schemas import (
     MediaEditBoundaryRequest,
@@ -29,6 +31,8 @@ from .schemas import (
 )
 from .settings_identity import settings_workspace_id
 from .settings_policy import adapt_runtime_settings, stable_hash
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_job_payload(job) -> dict[str, Any]:
@@ -86,7 +90,7 @@ def register_media_edit_routes(app: DomainBlueprints, context: RouteContext) -> 
                 409,
                 {"retryable": error.retryable},
             )
-        return error_response("validation_error", str(error), 422)
+        return error_response("validation_error", error_message(error), 422)
 
     def _replay_response(reservation):
         replay = reservation.response
@@ -199,33 +203,6 @@ def register_media_edit_routes(app: DomainBlueprints, context: RouteContext) -> 
     ) -> IdempotencyReservation:
         proposal = isinstance(payload, MediaEditProposeRequest)
         operation_id = "proposeMediaEdit" if proposal else "renderMediaEdit"
-        kind = "media_edit.propose" if proposal else "media_edit.render"
-
-        def legacy_payload(record: ApiIdempotency) -> dict[str, Any] | None:
-            if record.resource_kind != "job" or not record.resource_id:
-                return None
-            job = db_session.get(Job, record.resource_id)
-            if (
-                job is None
-                or job.kind != kind
-                or job.session_id != session_id
-                or not isinstance(job.payload_json, dict)
-            ):
-                return None
-            candidate = deepcopy(job.payload_json)
-            candidate["session_id"] = session_id
-            candidate["revision"] = payload.revision
-            if isinstance(payload, MediaEditProposeRequest):
-                candidate["instructions"] = payload.instructions
-                if payload.model is not None:
-                    settings = candidate.get("settings")
-                    if not isinstance(settings, dict):
-                        return None
-                    settings["correction_model"] = payload.model
-                    candidate["settings_hash"] = stable_hash(settings)
-            else:
-                candidate["subtitles_only"] = payload.subtitles_only
-            return candidate
 
         return services.idempotency.begin(
             db_session,
@@ -233,7 +210,6 @@ def register_media_edit_routes(app: DomainBlueprints, context: RouteContext) -> 
             operation_id=operation_id,
             idempotency_key=key,
             payload={"session_id": session_id, **payload.model_dump(mode="json")},
-            legacy_payload=legacy_payload,
         )
 
     def _matching_job(
@@ -260,7 +236,7 @@ def register_media_edit_routes(app: DomainBlueprints, context: RouteContext) -> 
 
     def service_error(error: Exception):
         if isinstance(error, KeyError):
-            return error_response("not_found", "Session not found.", 404)
+            return not_found_response(error, "Project not found.", error_response)
         if isinstance(error, MediaEditRevisionConflict):
             return error_response(
                 "revision_conflict",
@@ -282,6 +258,16 @@ def register_media_edit_routes(app: DomainBlueprints, context: RouteContext) -> 
             return error_response(
                 "media_edit_word_timing_incomplete", str(error), 422, error.details
             )
+        if isinstance(error, MediaProcessError):
+            message = str(error)
+            if "No usable audio stream metadata" in message:
+                message = (
+                    "This recording has no sound track. Attach a recording with "
+                    "sound before preparing an edit."
+                )
+            return error_response("media_process_failed", message, 422)
+        if isinstance(error, (OSError, RuntimeError, TypeError)):
+            logger.exception("Unexpected media-edit failure")
         if isinstance(error, ValueError):
             message = str(error)
             status = 409 if "media_edit workflow" in message else 422

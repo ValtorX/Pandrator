@@ -36,34 +36,13 @@ from .source_sentence_assessment import (
     is_supported_source_language,
     source_clause_rank,
 )
+from .speaker_presence import document_has_speaker_labels
+from .speaker_presence import same_speaker as _same_speaker
 from .text_units import join_fragments
 
 _SPACE_RE = re.compile(r"\s+")
 _TOKEN_RE = re.compile(r"\S+")
 _ALNUM_RE = re.compile(r"[^\W_]+", re.UNICODE)
-_SENTENCE_RE = re.compile(r"[.!?]+[\"'\u201d\u2019)\]}]*$")
-_CLAUSE_RE = re.compile(r"[,;:]+[\"'\u201d\u2019)\]}]*$")
-_INITIAL_RE = re.compile(r"^[A-Za-z]\.$")
-_ABBREVIATIONS = {
-    "adm.",
-    "br.",
-    "capt.",
-    "col.",
-    "dr.",
-    "e.g.",
-    "etc.",
-    "fig.",
-    "gen.",
-    "i.e.",
-    "jr.",
-    "mr.",
-    "mrs.",
-    "ms.",
-    "prof.",
-    "rev.",
-    "sr.",
-    "st.",
-}
 
 
 class AnchorContractError(ValueError):
@@ -151,19 +130,6 @@ def _join_text(parts: list[str]) -> str:
     return join_fragments(parts)
 
 
-def _sentence_boundary(token_text: str) -> bool:
-    stripped = token_text.strip("\"'\u201c\u201d\u2018\u2019)]}")
-    if _INITIAL_RE.fullmatch(stripped):
-        return False
-    if stripped.casefold() in _ABBREVIATIONS:
-        return False
-    return bool(_SENTENCE_RE.search(token_text))
-
-
-def _clause_boundary(token_text: str) -> bool:
-    return bool(_CLAUSE_RE.search(token_text))
-
-
 def _boundary_reason(
     tokens: list[_Token],
     start: int,
@@ -172,9 +138,6 @@ def _boundary_reason(
     cue_start: int,
     cue_end: int,
     *,
-    max_chars: int,
-    max_span_ms: int,
-    pause_ms: int,
     language_code: str = "en",
 ) -> str | None:
     """Identify a timed candidate, not a decision to split immediately."""
@@ -552,9 +515,11 @@ def build_source_passages(
             fallback_claimed.update(word.row["id"] for word in matched.values())
         aligned.append((cue, tokens, matched))
 
+    labels_expected = document_has_speaker_labels(ordered_cues, ordered_words)
     output: list[dict[str, Any]] = []
     for group in _aligned_runs(aligned, language_code=language_code, pause_ms=pause_ms,
-                               min_chars=min(min_chars, max_chars)):
+                               min_chars=min(min_chars, max_chars),
+                               labels_expected=labels_expected):
         output.extend(_project_run(group, min_chars=min(min_chars, max_chars),
                                    max_chars=max_chars, max_span_ms=max_span_ms,
                                    pause_ms=pause_ms, lookahead_chars=sentence_lookahead_chars,
@@ -578,7 +543,8 @@ def _reliable_cue(record: tuple) -> bool:
 
 
 def _aligned_runs(aligned: list[tuple], *, language_code: str, pause_ms: int,
-                 min_chars: int = DEFAULT_MIN_CHARS) -> list[list[tuple]]:
+                 min_chars: int = DEFAULT_MIN_CHARS,
+                 labels_expected: bool = True) -> list[list[tuple]]:
     """Remove verified cue-container edges before looking for sentence endings.
 
     Never flatten an uncertain cue, overlapping evidence, or a speaker change.
@@ -611,7 +577,9 @@ def _aligned_runs(aligned: list[tuple], *, language_code: str, pause_ms: int,
             budget = 0
             continue
         reliable = _reliable_cue(previous) and _reliable_cue(record)
-        same_speaker = bool(_speaker(left_cue).strip()) and _speaker(left_cue) == _speaker(cue)
+        same_speaker = _same_speaker(
+            _speaker(left_cue), _speaker(cue), labels_expected=labels_expected
+        )
         gap = (matched[0].start_ms - left_matched[len(left_tokens)-1].end_ms) if reliable else 0
         # Hold a short genuine seam only for bounded structures, assessed
         # with the same rule as in-run selection against the follower head
@@ -680,9 +648,7 @@ def _project_run(group: list[tuple], *, min_chars: int, max_chars: int,
     candidates = {}
     for position in range(1, len(tokens)):
         reason = _boundary_reason(tokens, 0, position, matched, group[0][0]['start_ms'],
-                                  group[-1][0]['end_ms'], max_chars=max_chars,
-                                  max_span_ms=max_span_ms, pause_ms=pause_ms,
-                                  language_code=language_code)
+                                  group[-1][0]['end_ms'], language_code=language_code)
         if reason:
             candidates[position] = reason
     tail_window = _join_text([t.text for t in tokens[-16:]])

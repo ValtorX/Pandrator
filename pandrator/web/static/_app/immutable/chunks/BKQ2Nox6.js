@@ -1,0 +1,1 @@
+import{ab as t,Q as i,O as c,P as f}from"./Cbnplnpv.js";import{B as y}from"./DTK_7B4X.js";const b=Symbol("NaN");function h(r,e,n){c&&f();var o=new y(r),s=!t();i(()=>{var a=e();a!==a&&(a=b),s&&a!==null&&typeof a=="object"&&(a={}),o.ensure(a,n)})}export{h as k};

@@ -16,7 +16,7 @@ from typing import Any
 
 from .. import llm_handler
 from .correction_splits import validate_turn_merge
-from .languages import normalize_language_code
+from .languages import LANGUAGE_DISPLAY_NAMES, normalize_language_code
 from .llm_config import resolve_dubbing_llm_settings
 from .llm_correction import DEFAULT_LLM_CHAR_LIMIT, extract_json_payload
 from .models import SubtitleSegment
@@ -35,6 +35,7 @@ from .srt_utils import (
 logger = logging.getLogger(__name__)
 
 DEEPL_MAX_REQUEST_BYTES = 120 * 1024
+DEEPL_MAX_ITEMS_PER_REQUEST = 50
 DEFAULT_TRANSLATION_STRUCTURED_ATTEMPTS = 3
 DEFAULT_TRANSLATION_RECOVERY_SPLIT_DEPTH = 3
 ProgressCallback = Callable[[float, str | None], None]
@@ -94,7 +95,7 @@ DEEPL_LANGUAGE_MAP = {
     "sv": "SV",
 }
 
-TRANSLATION_PROMPT_TEMPLATE = """Your task: translate machine-generated subtitles from {source_lang} to {target_lang}. You will receive {subtitle_count} subtitles.
+TRANSLATION_PROMPT_TEMPLATE = """Your task: translate subtitles from {source_lang} to {target_lang}. You will receive {subtitle_count} subtitles.
 
 Instructions:
 1. You will receive an array of subtitle cues in JSON format. Each cue has a stable `cue_id` and a `text` field.
@@ -110,7 +111,7 @@ Instructions:
 11. Before outputting your answer, validate its formatting. {validation_instruction}
 12. Do not add speaker names, speaker numbers, or bracketed speaker labels to translated text. Preserve each supplied `speaker` by default. {known_speakers_policy}
 13. {cue_context_policy}
-14. Overlapping cues from different speakers can be legitimate simultaneous speech. Preserve meaningful speech. You may mark a very short, inconsequential interjection as `[REMOVE]` only when it obscures a longer utterance, and remove one copy of clearly duplicated near-identical ASR text that occupies the same time span.
+14. {overlap_policy}
 """
 
 CONTEXT_PROMPT_TEMPLATE = """
@@ -161,8 +162,10 @@ def get_deepl_language_code(language: str) -> str:
     code = normalize_language_code(normalized, default="")
     if code in {"ja", "ko", "zh-cn", "zh-tw"}:
         return {"ja": "JA", "ko": "KO", "zh-cn": "ZH-HANS", "zh-tw": "ZH-HANT"}[code]
+    # A name ("Turkish") becomes its code; DeepL refuses anything else.
     return DEEPL_LANGUAGE_MAP.get(
-        normalized.lower(), normalized.upper() if len(normalized) <= 5 else normalized
+        normalized.lower(),
+        normalized.upper() if len(normalized) <= 5 else code.upper() or normalized,
     )
 
 
@@ -180,29 +183,85 @@ def _build_deepl_translator(auth_key: str) -> Any:
     return deepl.Translator(auth_key)
 
 
-def _split_deepl_request_texts(
+def _deepl_source_language_code(language: str) -> str:
+    """Return the DeepL source language when it is known, else auto-detect."""
+
+    normalized = str(language or "").strip().lower()
+    if not normalized or normalized == "auto":
+        return ""
+    code = get_deepl_language_code(language)
+    base = code.split("-", 1)[0]
+    if base in {"EN", "PT", "ZH"}:
+        return base
+    return code if base.isalpha() and len(base) in {2, 3} else ""
+
+
+def _deepl_request_body_bytes(
+    texts: list[str], target_code: str, source_code: str = ""
+) -> int:
+    """Size of the JSON body as the DeepL client sends it through requests."""
+
+    payload: dict[str, Any] = {"text": texts, "target_lang": target_code}
+    if source_code:
+        payload["source_lang"] = source_code
+    return len(json.dumps(payload).encode("utf-8"))
+
+
+def _split_deepl_request_batches(
     translation_blocks: list[list[dict[str, Any]]],
+    target_code: str,
+    source_code: str = "",
+    *,
     max_bytes: int = DEEPL_MAX_REQUEST_BYTES,
-) -> list[str]:
-    request_texts: list[str] = []
-    current_text = ""
+    max_items: int = DEEPL_MAX_ITEMS_PER_REQUEST,
+) -> list[list[dict[str, Any]]]:
+    """Group whole cues into batches bounded by the encoded request size."""
 
+    batches: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
     for block in translation_blocks:
-        block_text = "\n\n".join(str(subtitle.get("text") or "") for subtitle in block)
-        if not block_text:
-            continue
+        for subtitle in block:
+            candidate = [*current, subtitle]
+            candidate_texts = [str(item.get("text") or "") for item in candidate]
+            if current and (
+                len(candidate) > max_items
+                or _deepl_request_body_bytes(candidate_texts, target_code, source_code)
+                > max_bytes
+            ):
+                batches.append(current)
+                current = [subtitle]
+                if _deepl_request_body_bytes(candidate_texts[-1:], target_code, source_code) > max_bytes:
+                    raise ValueError("A single subtitle is too large for a DeepL request.")
+            else:
+                current = candidate
+    if current:
+        batches.append(current)
+    return batches
 
-        candidate = f"{current_text}\n\n{block_text}" if current_text else block_text
-        if current_text and len(candidate.encode("utf-8")) > max_bytes:
-            request_texts.append(current_text)
-            current_text = block_text
-        else:
-            current_text = candidate
 
-    if current_text:
-        request_texts.append(current_text)
+def _deepl_unit_key(indices: list[int]) -> str:
+    digest = hashlib.sha256(
+        json.dumps(indices, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"deepl:{indices[0]}-{indices[-1]}:{digest}"
 
-    return request_texts
+
+def _restore_deepl_unit(
+    key: str,
+    indices: list[int],
+    completed_units: Mapping[str, Mapping[str, Any]] | None,
+) -> list[str] | None:
+    if not completed_units:
+        return None
+    raw = completed_units.get(key)
+    if raw is None or not isinstance(raw, Mapping):
+        return None
+    if [int(value) for value in raw.get("original_indices", [])] != indices:
+        return None
+    translations = raw.get("translation")
+    if not isinstance(translations, list) or len(translations) != len(indices):
+        return None
+    return [str(value or "").strip() for value in translations]
 
 
 def translate_blocks_deepl(
@@ -215,79 +274,87 @@ def translate_blocks_deepl(
     cancel_event: Any | None = None,
     progress_callback: ProgressCallback | None = None,
     logical_passages: bool = False,
+    completed_units: Mapping[str, Mapping[str, Any]] | None = None,
+    on_unit_completed: UnitCompletedCallback | None = None,
 ) -> list[dict[str, Any]]:
-    del (
-        source_language
-    )  # DeepL can auto-detect here; keep the argument for provider parity.
     translator = (
         translator_factory(auth_key)
         if translator_factory is not None
         else _build_deepl_translator(auth_key)
     )
     target_code = get_deepl_language_code(target_language)
-    request_texts = _split_deepl_request_texts(translation_blocks)
+    source_code = _deepl_source_language_code(source_language)
+    batches = _split_deepl_request_batches(
+        translation_blocks, target_code, source_code
+    )
 
-    translated_parts: list[str] = []
-    request_count = len(request_texts)
+    translations_by_index: dict[int, str] = {}
+    request_count = len(batches)
     if request_count == 0:
         _report_progress(progress_callback, 1.0, "No subtitles require translation")
-    for request_index, request_text in enumerate(request_texts, start=1):
+    for request_index, batch in enumerate(batches, start=1):
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("DeepL translation was canceled.")
-        _report_progress(
-            progress_callback,
-            (request_index - 1) / request_count,
-            f"Sending DeepL request {request_index} of {request_count}",
-        )
-        result = translator.translate_text(request_text, target_lang=target_code)
-        translated_parts.append(str(getattr(result, "text", result) or ""))
+            raise InterruptedError("DeepL translation was canceled.")
+        indices = [int(subtitle["index"]) for subtitle in batch]
+        key = _deepl_unit_key(indices)
+        restored = _restore_deepl_unit(key, indices, completed_units)
+        if restored is None:
+            texts = [str(subtitle.get("text") or "") for subtitle in batch]
+            _report_progress(
+                progress_callback,
+                (request_index - 1) / request_count,
+                f"Sending DeepL request {request_index} of {request_count}",
+            )
+            kwargs: dict[str, Any] = {"target_lang": target_code}
+            if source_code:
+                kwargs["source_lang"] = source_code
+            result = translator.translate_text(texts, **kwargs)
+            results = result if isinstance(result, list) else [result]
+            batch_translations = [
+                str(getattr(item, "text", item) or "").strip() for item in results
+            ]
+            if len(batch_translations) != len(texts):
+                raise ValueError(
+                    "DeepL response count mismatch: "
+                    f"expected {len(texts)}, got {len(batch_translations)}."
+                )
+            if on_unit_completed is not None:
+                on_unit_completed(
+                    key,
+                    {
+                        "version": 1,
+                        "kind": "translation",
+                        "stage": "translation",
+                        "original_indices": indices,
+                        "translation": batch_translations,
+                        "cost": 0.0,
+                        "response_count": 0,
+                    },
+                )
+        else:
+            batch_translations = restored
+        for index, translated in zip(indices, batch_translations, strict=True):
+            translations_by_index[index] = translated
         _report_progress(
             progress_callback,
             request_index / request_count,
             f"Completed DeepL request {request_index} of {request_count}",
         )
 
-    translated_units = [
-        part.strip() for part in "\n\n".join(translated_parts).split("\n\n")
-    ]
-    expected_count = sum(len(block) for block in translation_blocks)
-    if len(translated_units) != expected_count:
-        raise ValueError(
-            f"DeepL response count mismatch: expected {expected_count}, got {len(translated_units)}."
-        )
-
     translated_responses: list[dict[str, Any]] = []
-    translated_index = 0
     for block in translation_blocks:
-        block_translations = translated_units[
-            translated_index : translated_index + len(block)
-        ]
-        translated_index += len(block)
+        indices = [int(subtitle["index"]) for subtitle in block]
         response: dict[str, Any] = {
-            "translation": block_translations,
+            "translation": [translations_by_index[index] for index in indices],
             "new_glossary": "",
-            "original_indices": [subtitle["index"] for subtitle in block],
+            "original_indices": indices,
         }
         if logical_passages:
-            response["source_groups"] = [[int(subtitle["index"])] for subtitle in block]
+            response["source_groups"] = [[index] for index in indices]
             response["_logical_passages_version"] = 1
         translated_responses.append(response)
 
     return translated_responses
-
-
-def load_glossary(session_dir: str | os.PathLike[str]) -> dict[str, str]:
-    glossary_path = Path(session_dir) / "translation_glossary.json"
-    if not glossary_path.exists():
-        return {}
-    try:
-        with glossary_path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    return {str(key): str(value) for key, value in payload.items()}
 
 
 def normalize_glossary(value: object) -> dict[str, str]:
@@ -337,24 +404,6 @@ def merge_glossaries(*values: object) -> dict[str, str]:
     return merged
 
 
-def _write_json_atomic(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-        os.replace(temp_path, path)
-    finally:
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-
-
 def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(
@@ -372,12 +421,6 @@ def _write_text_atomic(path: Path, text: str) -> None:
                 pass
 
 
-def save_glossary(
-    session_dir: str | os.PathLike[str], glossary: dict[str, str]
-) -> None:
-    _write_json_atomic(Path(session_dir) / "translation_glossary.json", glossary)
-
-
 def parse_glossary_entries(glossary_text: str) -> dict[str, str]:
     entries: dict[str, str] = {}
     for line in str(glossary_text or "").splitlines():
@@ -389,20 +432,6 @@ def parse_glossary_entries(glossary_text: str) -> dict[str, str]:
         if source and translated:
             entries[source] = translated
     return entries
-
-
-def parse_translation_response(
-    response_text: str,
-    expected_count: int | None = None,
-    *,
-    expected_numbers: list[int] | None = None,
-) -> tuple[list[str], dict[str, str]]:
-    translations, glossary, _speakers = parse_translation_response_details(
-        response_text,
-        expected_count,
-        expected_numbers=expected_numbers,
-    )
-    return translations, glossary
 
 
 def parse_translation_response_details(
@@ -418,14 +447,26 @@ def parse_translation_response_details(
         "[GLOSSARY]"
     )
     payload = extract_json_payload(translation_text)
-    if not isinstance(payload, list):
-        raise ValueError("Translation response must be a JSON array.")
+    response_glossary = parse_glossary_entries(glossary_text)
+    if isinstance(payload, dict):
+        items = payload.get("translations")
+        response_glossary = merge_glossaries(
+            response_glossary,
+            payload.get("glossary_updates"),
+            payload.get("glossary"),
+        )
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        raise ValueError("Translation response must be a JSON array or object.")
+    if not isinstance(items, list):
+        raise ValueError("Translation response must contain an array.")
     return parse_translation_items_details(
-        payload,
+        items,
         expected_count,
         expected_numbers=expected_numbers,
         known_speakers=known_speakers,
-        glossary=parse_glossary_entries(glossary_text),
+        glossary=response_glossary,
         no_remove_subtitles=no_remove_subtitles,
     )
 
@@ -723,6 +764,14 @@ def parse_translation_passage_response_details(
     )
 
 
+def _prompt_language_name(language: str, *, detect: bool = False) -> str:
+    raw = str(language or "").strip()
+    if detect or raw.lower() == "auto":
+        return "the source language (detect it)"
+    code = normalize_language_code(raw, default="")
+    return LANGUAGE_DISPLAY_NAMES.get(code, raw or "the source language")
+
+
 def build_translation_task_instructions(
     *,
     subtitle_count: int,
@@ -748,9 +797,19 @@ def build_translation_task_instructions(
     )
     count_label = "batch.cue_count" if structured_context and dispatch_result else str(int(subtitle_count))
     prompt = TRANSLATION_PROMPT_TEMPLATE.format(
-        source_lang=source_language,
-        target_lang=target_language,
+        source_lang=_prompt_language_name(source_language),
+        target_lang=_prompt_language_name(target_language),
         subtitle_count=count_label,
+        overlap_policy=(
+            "Overlapping cues from different speakers can be legitimate simultaneous "
+            "speech. Preserve meaningful speech; do not remove or mark any subtitle."
+            if no_remove_subtitles
+            else "Overlapping cues from different speakers can be legitimate simultaneous "
+            "speech. Preserve meaningful speech. You may mark a very short, inconsequential "
+            "interjection as `[REMOVE]` only when it obscures a longer utterance, and remove "
+            "one copy of clearly duplicated near-identical ASR text that occupies the same "
+            "time span."
+        ),
         removal_policy=(
             "You MUST NOT remove any subtitles. Translate every subtitle, even if it contains filler words."
             if no_remove_subtitles
@@ -795,7 +854,11 @@ def build_translation_task_instructions(
         output_only_instruction=(
             "Output only the typed result object described above."
             if dispatch_result
-            else "Output only the translation JSON array."
+            else (
+                "Output the translation JSON array, then optionally the [GLOSSARY] section."
+                if glossary is not None
+                else "Output only the translation JSON array."
+            )
         ),
         validation_instruction=(
             "Return each input ID exactly once, in order. A merged group gets one complete text; never split a passage into separately timed outputs."
@@ -973,6 +1036,10 @@ def _coerce_completion_content_and_cost(result: Any) -> tuple[str, float, str]:
     return content, normalized_cost, str(getattr(result, "cost_source", "") or "")
 
 
+def _completion_finish_reason(result: Any) -> str:
+    return str(getattr(result, "finish_reason", "") or "").strip().lower()
+
+
 def _merge_completion_usage(totals: dict[str, Any], result: Any) -> None:
     raw: Any = getattr(result, "usage", {})
     if hasattr(raw, "model_dump"):
@@ -1059,6 +1126,7 @@ class _TranslationUnitResult:
     context: str
     cost: float = 0.0
     response_count: int = 0
+    provider_response_count: int = 0
     cost_sources: list[str] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     source_groups: list[list[int]] = field(default_factory=list)
@@ -1074,6 +1142,9 @@ class _TranslationUnitResult:
             context=other.context or self.context,
             cost=self.cost + other.cost,
             response_count=self.response_count + other.response_count,
+            provider_response_count=(
+                self.provider_response_count + other.provider_response_count
+            ),
             cost_sources=list(dict.fromkeys([*self.cost_sources, *other.cost_sources])),
             usage=usage,
             source_groups=[*self.source_groups, *other.source_groups],
@@ -1149,6 +1220,7 @@ def _restore_translation_unit(
         context=str(raw.get("context") or ""),
         cost=cost,
         response_count=response_count,
+        provider_response_count=response_count,
         cost_sources=[
             str(source) for source in raw.get("cost_sources", []) if str(source or "")
         ],
@@ -1429,8 +1501,9 @@ def translate_srt_content(
         )
     except (TypeError, ValueError):
         substantial_gap_ms = 2000
-    manual_glossary = normalize_glossary(settings.get("glossary"))
-    use_glossary = bool(settings.get("glossary_enabled", False) or glossary)
+    glossary_enabled = bool(settings.get("glossary_enabled", False))
+    manual_glossary = normalize_glossary(settings.get("glossary")) if glossary_enabled else {}
+    use_glossary = bool(glossary_enabled or glossary)
     active_glossary = (
         merge_glossaries(glossary, manual_glossary) if use_glossary else {}
     )
@@ -1584,7 +1657,7 @@ def translate_srt_content(
             carried_metrics: _TranslationUnitResult | None = None,
         ) -> _TranslationUnitResult:
             if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("LLM translation was canceled.")
+                raise InterruptedError("LLM translation was canceled.")
             restored = _restore_translation_unit(
                 unit,
                 completed_units,
@@ -1607,6 +1680,7 @@ def translate_srt_content(
                 if carried_metrics is not None:
                     restored.cost += carried_metrics.cost
                     restored.response_count += carried_metrics.response_count
+                    restored.provider_response_count += carried_metrics.provider_response_count
                     restored.cost_sources = list(
                         dict.fromkeys(
                             [*carried_metrics.cost_sources, *restored.cost_sources]
@@ -1667,10 +1741,20 @@ def translate_srt_content(
             )
             expected_numbers = [int(subtitle["index"]) for subtitle in unit]
             last_error: ValueError | None = None
+            cut_off = False
 
             for attempt in range(1, structured_attempts + 1):
                 if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError("LLM translation was canceled.")
+                    raise llm_handler.interrupted_error(
+                        llm_handler.completion_result_summary(
+                            model=resolved.model_name,
+                            cost=metrics.cost,
+                            response_count=metrics.provider_response_count,
+                            cost_sources=metrics.cost_sources,
+                            usage=metrics.usage,
+                        ),
+                        "LLM translation was canceled.",
+                    )
                 request_number = metrics.response_count + 1
                 with progress_lock:
                     _report_progress(
@@ -1705,17 +1789,34 @@ def translate_srt_content(
                 }
                 if completion_func is None:
                     completion_kwargs["cancel_event"] = cancel_event
-                result = completion(**completion_kwargs)
+                try:
+                    result = completion(**completion_kwargs)
+                except (llm_handler.LLMRequestError, InterruptedError) as error:
+                    llm_handler.carry_completion_usage(
+                        error,
+                        llm_handler.completion_result_summary(
+                            model=resolved.model_name,
+                            cost=metrics.cost,
+                            response_count=metrics.provider_response_count,
+                            cost_sources=metrics.cost_sources,
+                            usage=metrics.usage,
+                        ),
+                    )
+                    raise
                 content, cost, cost_source = _coerce_completion_content_and_cost(result)
+                cut_off = _completion_finish_reason(result) == "length"
                 _merge_completion_usage(metrics.usage, result)
                 metrics.cost += cost
                 metrics.response_count += 1
+                metrics.provider_response_count += llm_handler._result_response_count(result)
                 if cost_source and cost_source not in metrics.cost_sources:
                     metrics.cost_sources.append(cost_source)
 
                 try:
                     if not content:
                         raise ValueError("the model returned an empty response")
+                    if cut_off:
+                        raise ValueError("the response was cut off by the token limit")
                     returned_speakers: Sequence[str | None]
                     if logical_passages:
                         (
@@ -1748,6 +1849,8 @@ def translate_srt_content(
                         )
                 except ValueError as error:
                     last_error = error
+                    if cut_off:
+                        break
                     if attempt < structured_attempts:
                         logger.warning(
                             "Translation protocol attempt %d/%d failed for %s: %s",
@@ -1823,7 +1926,8 @@ def translate_srt_content(
                 return unit_result
 
             assert last_error is not None
-            if len(unit) > 1 and split_depth < recovery_split_depth:
+            max_split_depth = max(recovery_split_depth, 1) if cut_off else recovery_split_depth
+            if len(unit) > 1 and split_depth < max_split_depth:
                 midpoint = len(unit) // 2
                 left = unit[:midpoint]
                 right = unit[midpoint:]
@@ -1857,10 +1961,23 @@ def translate_srt_content(
                 )
                 return combined
 
-            raise ValueError(
-                f"Failed to translate {label} after {structured_attempts} structured "
+            failure = ValueError(
+                f"Failed to translate {label}: {last_error}."
+                if cut_off
+                else f"Failed to translate {label} after {structured_attempts} structured "
                 f"response attempts: {last_error}"
-            ) from last_error
+            )
+            llm_handler.carry_completion_usage(
+                failure,
+                llm_handler.completion_result_summary(
+                    model=resolved.model_name,
+                    cost=metrics.cost,
+                    response_count=metrics.provider_response_count,
+                    cost_sources=metrics.cost_sources,
+                    usage=metrics.usage,
+                ),
+            )
+            raise failure from last_error
 
         next_block = blocks[index + 1] if index < len(blocks) - 1 else None
         return translate_unit(
@@ -1918,10 +2035,16 @@ def translate_srt_content(
         try:
             for future in as_completed(futures):
                 ordered[futures[future]] = future.result()
-        except BaseException:
+        except BaseException as error:
             for future in futures:
                 future.cancel()
             executor.shutdown(wait=True, cancel_futures=True)
+            failures = (
+                future.exception() for future in futures if not future.cancelled()
+            )
+            llm_handler.merge_failed_worker_usage(
+                error, [failure for failure in failures if failure is not None]
+            )
             raise
         else:
             executor.shutdown(wait=True)
@@ -1993,15 +2116,11 @@ def translate_srt_file_with_result(
     with srt_path.open("r", encoding="utf-8-sig") as handle:
         srt_content = handle.read()
 
-    saved_glossary = (
-        load_glossary(session_path) if settings.get("glossary_enabled") else {}
-    )
-    glossary_seed = merge_glossaries(saved_glossary, glossary)
     result = translate_srt_content(
         srt_content,
         settings,
         translation_instructions=translation_instructions,
-        glossary=glossary_seed,
+        glossary=normalize_glossary(glossary) if glossary else None,
         completion_func=completion_func,
         cancel_event=cancel_event,
         speaker_by_subtitle=speaker_by_subtitle,
@@ -2012,13 +2131,7 @@ def translate_srt_file_with_result(
 
     target_language = str(settings.get("target_language") or "en")
     output_path = session_path / f"{srt_path.stem}_{target_language}.srt"
-    final_blocks_path = (
-        session_path / f"{srt_path.stem}_{target_language}_final_blocks.json"
-    )
     _write_text_atomic(output_path, result.srt_content)
-    _write_json_atomic(final_blocks_path, result.block_responses)
-    if settings.get("glossary_enabled"):
-        save_glossary(session_path, result.glossary)
 
     file_result = TranslationResult(
         srt_content=result.srt_content,
@@ -2041,33 +2154,6 @@ def translate_srt_file_with_result(
     return file_result
 
 
-def translate_srt_file(
-    session_dir: str | os.PathLike[str],
-    srt_file: str | os.PathLike[str],
-    settings: dict[str, Any],
-    translation_instructions: str = "",
-    *,
-    glossary: object | None = None,
-    completion_func: Callable[..., Any] | None = None,
-    speaker_by_subtitle: Mapping[int, str] | None = None,
-    progress_callback: ProgressCallback | None = None,
-    completed_units: Mapping[str, Mapping[str, Any]] | None = None,
-    on_unit_completed: UnitCompletedCallback | None = None,
-) -> str:
-    return translate_srt_file_with_result(
-        session_dir=session_dir,
-        srt_file=srt_file,
-        settings=settings,
-        translation_instructions=translation_instructions,
-        glossary=glossary,
-        completion_func=completion_func,
-        speaker_by_subtitle=speaker_by_subtitle,
-        progress_callback=progress_callback,
-        completed_units=completed_units,
-        on_unit_completed=on_unit_completed,
-    ).output_path
-
-
 def translate_srt_content_deepl(
     srt_content: str,
     settings: dict[str, Any],
@@ -2077,6 +2163,8 @@ def translate_srt_content_deepl(
     speaker_by_subtitle: Mapping[int, str] | None = None,
     cancel_event: Any | None = None,
     progress_callback: ProgressCallback | None = None,
+    completed_units: Mapping[str, Mapping[str, Any]] | None = None,
+    on_unit_completed: UnitCompletedCallback | None = None,
 ) -> TranslationResult:
     logical_passages = settings.get("_logical_passages_version") == 1
     source_language = translation_source_language(settings)
@@ -2122,6 +2210,8 @@ def translate_srt_content_deepl(
         cancel_event=cancel_event,
         progress_callback=progress_callback,
         logical_passages=logical_passages,
+        completed_units=completed_units,
+        on_unit_completed=on_unit_completed,
     )
     source_segments = parse_srt(srt_content)
     return TranslationResult(
@@ -2169,6 +2259,8 @@ def translate_srt_file_deepl_with_result(
     speaker_by_subtitle: Mapping[int, str] | None = None,
     cancel_event: Any | None = None,
     progress_callback: ProgressCallback | None = None,
+    completed_units: Mapping[str, Mapping[str, Any]] | None = None,
+    on_unit_completed: UnitCompletedCallback | None = None,
 ) -> TranslationResult:
     session_path = Path(session_dir)
     srt_path = Path(srt_file)
@@ -2189,15 +2281,13 @@ def translate_srt_file_deepl_with_result(
         speaker_by_subtitle=speaker_by_subtitle,
         cancel_event=cancel_event,
         progress_callback=progress_callback,
+        completed_units=completed_units,
+        on_unit_completed=on_unit_completed,
     )
 
     target_language = str(settings.get("target_language") or "en")
     output_path = session_path / f"{srt_path.stem}_{target_language}.srt"
-    final_blocks_path = (
-        session_path / f"{srt_path.stem}_{target_language}_final_blocks.json"
-    )
     _write_text_atomic(output_path, result.srt_content)
-    _write_json_atomic(final_blocks_path, result.block_responses)
 
     file_result = TranslationResult(
         srt_content=result.srt_content,
@@ -2217,26 +2307,3 @@ def translate_srt_file_deepl_with_result(
         file_result.response_count,
     )
     return file_result
-
-
-def translate_srt_file_deepl(
-    session_dir: str | os.PathLike[str],
-    srt_file: str | os.PathLike[str],
-    settings: dict[str, Any],
-    *,
-    auth_key: str | None = None,
-    translator_factory: Callable[[str], Any] | None = None,
-    speaker_by_subtitle: Mapping[int, str] | None = None,
-    cancel_event: Any | None = None,
-    progress_callback: ProgressCallback | None = None,
-) -> str:
-    return translate_srt_file_deepl_with_result(
-        session_dir=session_dir,
-        srt_file=srt_file,
-        settings=settings,
-        auth_key=auth_key,
-        translator_factory=translator_factory,
-        speaker_by_subtitle=speaker_by_subtitle,
-        cancel_event=cancel_event,
-        progress_callback=progress_callback,
-    ).output_path

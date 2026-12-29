@@ -19,10 +19,8 @@
   import { projectHref } from '$lib/project-library';
   import LanguagePicker from '$lib/LanguagePicker.svelte';
   import ProjectOperationPanel from '$lib/ProjectOperationPanel.svelte';
-  import {
-    translationBranchStatus,
-    translationLanguageName as languageName
-  } from '$lib/translation-project-display';
+  import { languageLabel as languageName } from '$lib/language-registry';
+  import { translationBranchStatus } from '$lib/translation-project-display';
 
   const context = useSessionContext();
   const sessionId = $derived(String(page.params.id));
@@ -363,7 +361,7 @@
       ]);
       if (
         !busy &&
-        batch.session_ids.some((id) => related.has(id)) &&
+        (batch.everything || batch.session_ids.some((id) => related.has(id))) &&
         batch.resources.some((resource) =>
           ['sessions', 'workflow', 'jobs', 'output'].includes(resource)
         )
@@ -394,7 +392,7 @@
   </div>
   {#if error}<p
       role="alert"
-      class="rounded-xl bg-red-500/10 p-4 text-sm text-red-500"
+      class="rounded-xl bg-[var(--danger-soft)] p-4 text-sm text-[var(--danger)]"
     >
       {error}
     </p>{/if}
@@ -429,7 +427,7 @@
           )}
         </p>
         {#if project.source_status.source_changed}<div
-            class="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
+            class="mt-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-sm"
             role="status"
           >
             <p class="font-semibold">A newer source is available.</p>
@@ -484,8 +482,7 @@
                 {languageName(branch.target_language)}
               </h3>
             </label>
-            <span class="muted text-xs uppercase">{branch.target_language}</span
-            >
+            <span class="muted text-xs">{branch.target_language}</span>
           </div>
           <p class="muted mt-2 text-sm">{branch.name}</p>
           <p class="mt-3 text-sm" role="status">
@@ -510,7 +507,7 @@
                         required
                         disabled={busy}
                         bind:value={holdNotes[hold.id]}
-                        class="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-sm"
+                        class="input input-sm min-w-0 flex-1"
                       />
                       <button
                         type="submit"
@@ -525,7 +522,7 @@
             </div>
           {/if}
           {#if branch.target_language_matches_settings === false}<p
-              class="mt-2 text-sm text-red-500"
+              class="mt-2 text-sm text-[var(--danger)]"
               role="alert"
             >
               Translation settings use {languageName(
@@ -541,11 +538,11 @@
                   {#if item.state.coverage_unverified}<p class="muted mt-1">
                       Language coverage unverified
                     </p>{/if}{#each item.state.reasons ?? [] as reason}<p
-                      class="mt-1 break-words text-red-500"
+                      class="mt-1 break-words text-[var(--danger)]"
                     >
                       {reason}
                     </p>{/each}{#if item.state.failure?.message}<p
-                      class="mt-1 break-words text-red-500"
+                      class="mt-1 break-words text-[var(--danger)]"
                     >
                       {item.state.failure.message}
                     </p>{/if}{#if item.state.active_job_id && item.state.progress_detail}<p
@@ -655,7 +652,7 @@
       <button
         type="submit"
         disabled={busy || !branchesValid || correctionRefreshRequired}
-        class="mt-5 flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+        class="mt-5 flex items-center gap-2 rounded-xl bg-[var(--action-bg)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
       >
         {#if busy}<LoaderCircle class="animate-spin" size={16} />Creating
           language workspaces…{:else}<Plus size={16} />Add languages{/if}
@@ -718,7 +715,7 @@
             <button
               type="submit"
               disabled={busy || !planValid}
-              class="rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              class="rounded-xl bg-[var(--action-bg)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
               >{busy ? 'Saving…' : 'Save language plan'}</button
             >
           </form>
@@ -772,7 +769,7 @@
             onchange={(event) =>
               (chosenCheckpointId = event.currentTarget.value)}
             disabled={busy}
-            class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3"
+            class="input mt-2 w-full"
           >
             {#each availableCheckpoints as item}<option value={item.artifact_id}
                 >{item.stage === 'correction' ? 'Correction' : 'Transcription'} v{item.version}
@@ -790,7 +787,7 @@
           placeholder={context.session?.name ?? 'Project name'}
           maxlength="255"
           disabled={busy}
-          class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3"
+          class="input mt-2 w-full"
         />
         <button
           type="submit"
@@ -798,7 +795,7 @@
             !context.session ||
             editingSetup ||
             (Boolean(setup) && setupState !== 'ready')}
-          class="mt-5 flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+          class="mt-5 flex items-center gap-2 rounded-xl bg-[var(--action-bg)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
         >
           {#if busy}<LoaderCircle class="animate-spin" size={16} />Creating
             project…{:else}<Languages size={16} />{setup

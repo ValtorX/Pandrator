@@ -11,3 +11,6 @@ pandrator_manager/recovery_ui/static/model-groups.js text eol=lf
 
 # The release fixture is hashed byte for byte, so it must keep its stored line endings.
 tests/fixtures/release-0.13.0-rich/** -text
+
+# The decoders and character maps of pdf.js.
+pandrator/web/static/_app/immutable/pdfjs/** -text

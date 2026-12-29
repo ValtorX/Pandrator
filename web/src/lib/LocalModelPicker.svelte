@@ -109,13 +109,30 @@
     triggerEl?.focus();
   }
 
-  function onEscape(event: KeyboardEvent) {
+  function onKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
       event.stopPropagation();
       open = false;
       query = '';
       triggerEl?.focus();
+      return;
     }
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step || !panelEl) return;
+    // Arrow keys look through the models. By themselves they would check the
+    // next radio, which chooses that model and closes the list.
+    event.preventDefault();
+    const options = [
+      ...panelEl.querySelectorAll<HTMLInputElement>('.picker-option input')
+    ];
+    const at = options.indexOf(event.target as HTMLInputElement);
+    options[at < 0 ? 0 : at + step]?.focus();
+  }
+
+  function onOptionKeydown(event: KeyboardEvent, model: string) {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    choose(model);
   }
 
   function onToggle(event: Event) {
@@ -242,14 +259,14 @@
       class="picker-panel"
       role="dialog"
       aria-label={label}
-      onkeydown={onEscape}
+      onkeydown={onKeydown}
       ontoggle={onToggle}
     >
       <input
         bind:this={searchEl}
         bind:value={query}
         type="search"
-        class="picker-search"
+        class="input input-sm w-full"
         placeholder={searchPlaceholder}
         aria-label="Search models"
       />
@@ -324,7 +341,9 @@
                             value={model.id}
                             checked={model.id === value}
                             {disabled}
-                            onchange={() => choose(model.id)}
+                            onclick={() => choose(model.id)}
+                            onkeydown={(event) =>
+                              onOptionKeydown(event, model.id)}
                           />
                           <span class="min-w-0 flex-1">
                             <span class="flex flex-wrap items-center gap-1.5">
@@ -351,8 +370,7 @@
                                 >{model.label}</span
                               >
                             {/if}
-                            <span
-                              class="muted block truncate font-mono text-[.68rem]"
+                            <span class="muted block truncate font-mono text-xs"
                               >{model.id}</span
                             >
                           </span>
@@ -382,7 +400,7 @@
   }
   .picker-label {
     display: block;
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     font-weight: 600;
   }
   .picker-trigger {
@@ -428,18 +446,9 @@
     min-width: 18rem;
     max-height: 24rem;
   }
-  .picker-search {
-    width: 100%;
-    border: 1px solid var(--line);
-    border-radius: 0.65rem;
-    background: var(--paper);
-    color: var(--ink);
-    padding: 0.55rem 0.65rem;
-    font-size: 0.82rem;
-  }
   .picker-count {
     margin: 0.45rem 0.25rem 0.1rem;
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
   }
   .picker-list {
     display: grid;
@@ -470,7 +479,7 @@
     margin: 0.15rem 0.15rem 0.3rem 0.9rem;
   }
   .picker-subgroup-toggle {
-    font-size: 0.76rem;
+    font-size: 0.8125rem;
   }
   .picker-options {
     display: grid;
@@ -485,10 +494,11 @@
     align-items: flex-start;
     border-radius: 0.55rem;
     padding: 0.45rem 0.55rem;
-    font-size: 0.78rem;
+    font-size: 0.8125rem;
     cursor: pointer;
   }
-  .picker-option:hover {
+  .picker-option:hover,
+  .picker-option:focus-within {
     background: var(--accent-soft);
   }
   .picker-option input {
@@ -499,7 +509,7 @@
     border: 1px solid var(--line);
     border-radius: 999px;
     padding: 0.05rem 0.45rem;
-    font-size: 0.64rem;
+    font-size: 0.8125rem;
     font-weight: 700;
     white-space: nowrap;
   }
@@ -519,7 +529,7 @@
     background: var(--accent-soft);
     color: var(--accent);
     padding: 0.05rem 0.45rem;
-    font-size: 0.64rem;
+    font-size: 0.8125rem;
     font-weight: 700;
     white-space: nowrap;
   }

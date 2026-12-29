@@ -23,15 +23,13 @@ from pandrator.web.models import (
     SessionSource,
     SourceAsset,
 )
+from pandrator.web.outcome_plans import OutcomePlanService
 from pandrator.web.output_media_source import resolve_output_media_source
 from pandrator.web.sessions import SessionService
 from pandrator.web.workflow_handlers import WorkflowHandlers
-from pandrator.web.workflows import MEDIA_EDIT_STAGES, WorkflowService
-from pandrator.web.workspace import (
-    OutcomePlanService,
-    expected_output_assembly_snapshot,
-    output_assembly_settings_hash,
-)
+from pandrator.web.workflow_stages import MEDIA_EDIT_STAGES
+from pandrator.web.workflows import WorkflowService
+from pandrator.web.workspace import expected_output_assembly_snapshot, output_assembly_settings_hash
 
 
 class MediaEditWorkflowTests(unittest.TestCase):
@@ -577,7 +575,10 @@ class MediaEditWorkflowTests(unittest.TestCase):
         self._media_edit_service().update(
             self.record.id,
             self.plan["revision"],
-            keep_ranges=self.plan["keep_ranges"],
+            keep_ranges=[
+                dict(item, start_ms=item["start_ms"] + 100)
+                for item in self.plan["keep_ranges"]
+            ],
             instructions="A newer edit after queueing the audio export.",
         )
         with self.database.session() as session:
@@ -615,7 +616,10 @@ class MediaEditWorkflowTests(unittest.TestCase):
         ).update(
             self.record.id,
             self.plan["revision"],
-            keep_ranges=self.plan["keep_ranges"],
+            keep_ranges=[
+                dict(item, start_ms=item["start_ms"] + 100)
+                for item in self.plan["keep_ranges"]
+            ],
             instructions="A newer edit.",
         )
         # Simulate a legacy/racing row that escaped invalidation. Resolution
@@ -749,7 +753,10 @@ class MediaEditWorkflowTests(unittest.TestCase):
         newer = self._media_edit_service().update(
             self.record.id,
             self.plan["revision"],
-            keep_ranges=self.plan["keep_ranges"],
+            keep_ranges=[
+                dict(item, start_ms=item["start_ms"] + 100)
+                for item in self.plan["keep_ranges"]
+            ],
             instructions="A newer edit.",
         )
         self.assertNotEqual(self.plan["revision_id"], newer["plan"]["revision_id"])
@@ -807,7 +814,10 @@ class MediaEditWorkflowTests(unittest.TestCase):
         newer = self._media_edit_service().update(
             self.record.id,
             self.plan["revision"],
-            keep_ranges=self.plan["keep_ranges"],
+            keep_ranges=[
+                dict(item, start_ms=item["start_ms"] + 100)
+                for item in self.plan["keep_ranges"]
+            ],
             instructions="A newer edit.",
         )
         newer_revision_id = newer["plan"]["revision_id"]
@@ -847,6 +857,30 @@ class MediaEditWorkflowTests(unittest.TestCase):
         media_has_audio_stream.assert_not_called()
         resolve_input.assert_not_called()
         register.assert_not_called()
+
+    def test_instructions_only_revision_keeps_the_render_exportable(self):
+        edited_media = self._rendered_media()
+        queued = self.workflow.resolve_stage(
+            self.record.id,
+            "export",
+            {"export_mode": "media", "audio_mode": "preserve"},
+        )
+        newer = self._media_edit_service().update(
+            self.record.id,
+            self.plan["revision"],
+            keep_ranges=self.plan["keep_ranges"],
+            instructions="Only the proposal instructions changed.",
+            reviewed=True,
+        )
+        self.assertNotEqual(self.plan["revision_id"], newer["plan"]["revision_id"])
+        with self.database.session() as session:
+            self.assertEqual("current", session.get(Artifact, edited_media.id).state)
+        selection = select_media_export(
+            resolve_export_inputs(
+                self.handlers._output_workflow_context(), queued.payload
+            )
+        )
+        self.assertEqual(edited_media.id, selection.upload_media.id)
 
     def test_subtitle_only_voiceover_export_does_not_require_a_render(self):
         self._convert_to_voiceover()

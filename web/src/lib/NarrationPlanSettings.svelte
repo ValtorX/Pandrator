@@ -189,6 +189,9 @@
       if (request === serial) loading = false;
     }
   }
+  export function changed() {
+    return dirty;
+  }
   export function validate() {
     if (dirty && !valid)
       throw new Error(
@@ -332,7 +335,7 @@
 {#if previewError}<p role="alert">
     Could not update the model length: {previewError}
   </p>{/if}
-{#if error}<p role="alert" class="text-sm text-red-700">
+{#if error}<p role="alert" class="text-sm text-[var(--danger)]">
     {error}
     <button type="button" class="underline" disabled={saving} onclick={load}
       >{dirty ? 'Discard changes and reload' : 'Reload length settings'}</button
@@ -391,24 +394,12 @@
     gap: 0.3rem;
     flex: 1;
     min-width: 10rem;
-    font-size: 0.72rem;
+    font-size: 0.8125rem;
     font-weight: 600;
-  }
-  .input {
-    padding: 0.5rem 0.65rem;
-    border: 1px solid var(--line);
-    border-radius: 0.45rem;
-    background: var(--paper);
-    color: var(--ink);
-    font-size: 0.8rem;
-    font-weight: 400;
-  }
-  input:disabled {
-    opacity: 0.8;
   }
   p {
     margin-top: 0.55rem;
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
     line-height: 1.5;
     color: var(--muted);
   }

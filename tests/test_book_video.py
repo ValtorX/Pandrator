@@ -1,6 +1,8 @@
 """Measured fitting, safe ASS data and owned, cancellable video command contracts."""
 
+import json
 import re
+import subprocess
 import threading
 from pathlib import Path
 from unittest import mock
@@ -80,7 +82,7 @@ def test_render_uses_audio_range_synthetic_background_and_same_ass(tmp_path, lay
     event = threading.Event()
     with (
         mock.patch(
-            "pandrator.logic.dubbing_handler.resolve_ffmpeg_for_burned_subtitles",
+            "pandrator.logic.ffmpeg_subtitles.resolve_ffmpeg_for_burned_subtitles",
             return_value="ffmpeg",
         ),
         mock.patch.object(book_video, "run_cancellable", side_effect=capture),
@@ -104,10 +106,53 @@ def test_render_uses_audio_range_synthetic_background_and_same_ass(tmp_path, lay
     assert not list(tmp_path.glob(".book-video-*"))
 
 
+def test_render_in_a_folder_with_an_apostrophe_uses_real_ffmpeg(tmp_path, layout):
+    import shutil
+    import subprocess
+    import wave
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and FFprobe are required")
+    root = tmp_path / "Mary O'Brien's books"
+    root.mkdir()
+    audio, destination = root / "audio.wav", root / "book.mp4"
+    with wave.open(str(audio), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(22050)
+        output.writeframes(b"\x00\x00" * 22050)
+    book_video.render_book_video(
+        audio,
+        [BookCue(0, 1000, "Text", ("Text",))],
+        destination,
+        {},
+        layout=layout,
+        title="Mary's book",
+        start_ms=0,
+        duration_ms=1000,
+        progress=lambda *_: None,
+        cancel_event=threading.Event(),
+    )
+    assert destination.is_file() and destination.stat().st_size > 0
+    probe = subprocess.run(
+        [
+            shutil.which("ffprobe"), "-v", "error", "-show_streams",
+            "-of", "json", str(destination),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    streams = json.loads(probe.stdout)["streams"]
+    assert any(stream.get("codec_type") == "video" for stream in streams)
+
+
 def test_render_cancellation_reaps_only_owned_process(tmp_path, layout):
     with (
         mock.patch(
-            "pandrator.logic.dubbing_handler.resolve_ffmpeg_for_burned_subtitles",
+            "pandrator.logic.ffmpeg_subtitles.resolve_ffmpeg_for_burned_subtitles",
             return_value="ffmpeg",
         ),
         mock.patch.object(book_video, "run_cancellable", side_effect=ProcessCancelled("cancel")),
@@ -147,13 +192,34 @@ def test_the_font_is_read_as_fontconfig_writes_it_on_windows_too(tmp_path):
     assert not [part for part in calls[0][1:] if part.startswith("-")]
 
 
-def test_a_matcher_without_an_answer_leaves_the_usual_fonts(tmp_path):
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"return_value": mock.Mock(stdout="\n")},
+        # The first look at the fonts of a slow computer, and a broken installation.
+        {"side_effect": subprocess.TimeoutExpired("fc-match", 120)},
+        {"side_effect": subprocess.CalledProcessError(1, "fc-match")},
+        {"side_effect": PermissionError(13, "Access is denied")},
+    ],
+    ids=["nothing", "too slow", "failed", "refused"],
+)
+def test_a_matcher_without_an_answer_leaves_the_usual_fonts(answer):
     with (
         mock.patch.object(book_video.shutil, "which", return_value="fc-match"),
-        mock.patch.object(book_video.subprocess, "run", return_value=mock.Mock(stdout="\n")),
+        mock.patch.object(book_video.subprocess, "run", **answer),
         mock.patch.object(book_video.Path, "is_file", lambda path: path.name == "arial.ttf"),
     ):
         assert book_video._font_choice({}, "ja") == (Path("C:/Windows/Fonts/arial.ttf"), 0, "")
+
+
+def test_a_cancelled_export_does_not_wait_for_the_fonts():
+    cancelled = threading.Event()
+    cancelled.set()
+    with (
+        mock.patch.object(book_video.shutil, "which", return_value="fc-match"),
+        pytest.raises(ProcessCancelled),
+    ):
+        book_video.prepare_book_layout({}, "A short passage.", "en", cancel_event=cancelled)
 
 
 @pytest.mark.parametrize(

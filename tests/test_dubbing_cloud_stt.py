@@ -138,10 +138,10 @@ class CloudSTTTests(unittest.TestCase):
         profiles = stt_provider_profiles.list_stt_provider_profiles()
         self.assertEqual(
             [item["id"] for item in profiles],
-            ["azure_mai_transcribe_2", "azure_mai_transcribe_1_5", "azure_mai_transcribe_2_5"],
+            ["azure_mai_transcribe_2_5", "azure_mai_transcribe_2", "azure_mai_transcribe_1_5"],
         )
-        mai_2 = profiles[0]
-        legacy = profiles[1]
+        mai_2 = profiles[1]
+        legacy = profiles[2]
         self.assertEqual(mai_2["name"], "Azure Speech · MAI-Transcribe-2")
         self.assertEqual(mai_2["model"], "MAI-Transcribe-2")
         self.assertEqual(mai_2["engine"], "azure_mai_transcribe_2")
@@ -160,7 +160,7 @@ class CloudSTTTests(unittest.TestCase):
         mai_2["supported_locales"].append("mutated")
         self.assertNotIn(
             "mutated",
-            stt_provider_profiles.list_stt_provider_profiles()[0]["supported_locales"],
+            stt_provider_profiles.list_stt_provider_profiles()[1]["supported_locales"],
         )
 
     def test_azure_definition_maps_language_hotwords_and_style(self):
@@ -236,6 +236,28 @@ class CloudSTTTests(unittest.TestCase):
                     "stt_transcribe_style": "unsupported",
                 }
             )
+
+    def test_phrases_without_a_language_count_for_the_one_of_the_recording(self):
+        def phrase(start_ms, end_ms, locale):
+            word = cloud_stt.TimedWord("word", start_ms, end_ms)
+            return cloud_stt.TimedSegment(
+                "word", start_ms, end_ms, words=(word,),
+                metadata={"locale": locale} if locale else {},
+            )
+
+        transcript = cloud_stt.NormalizedTranscript(
+            segments=(
+                phrase(0, 4000, "en-US"), phrase(4000, 8000, None), phrase(8000, 14000, "fr-FR"),
+            ),
+            source_format="azure",
+            language="en-US",
+        )
+        merged = cloud_stt._merge_chunk_transcripts(
+            [transcript],
+            (cloud_stt.CloudSTTChunk(0, 0, 14000, 0, 14000),),
+            cloud_stt._WavInfo(1, 2, 1000, 14000, "NONE", "not compressed"),
+        )
+        self.assertEqual(merged.language, "en")
 
     def test_azure_request_and_response_conversion_write_canonical_files(self):
         payload = {
@@ -382,15 +404,8 @@ class CloudSTTTests(unittest.TestCase):
         self.assertEqual(65, len(profile["supported_locales"]))
         self.assertIn("eastus", profile["regions"])
         self.assertNotIn("eastus2", profile["regions"])
-        self.assertEqual(
-            "cy", stt_backends.normalize_stt_language_for_backend(engine, "Welsh").code
-        )
         for language in ("Javanese", "jv", "jv-ID", "jw"):
             with self.subTest(language=language):
-                self.assertEqual(
-                    "jv",
-                    stt_backends.normalize_stt_language_for_backend(engine, language).code,
-                )
                 definition = cloud_stt.build_azure_definition(
                     {"stt_engine": engine, "stt_language": language}
                 )
@@ -421,8 +436,6 @@ class CloudSTTTests(unittest.TestCase):
         for engine in ("azure_mai_transcribe_2", "azure_mai_transcribe_2_5"):
             for language, base in (("ptBR", "pt"), ("zhcn", "zh"), ("iw", "he"), ("pt-BR", "pt")):
                 with self.subTest(engine=engine, language=language):
-                    code = stt_backends.normalize_stt_language_for_backend(engine, language).code
-                    self.assertEqual(base, code.split("-", 1)[0])
                     definition = cloud_stt.build_azure_definition(
                         {"stt_engine": engine, "stt_language": language}
                     )

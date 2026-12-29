@@ -1,6 +1,5 @@
 import io
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -14,7 +13,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pandrator.logic import dubbing_handler
 from pandrator.logic.dubbing import crispasr, srt_utils, stt_backends, transcription
 
 SAMPLE_SRT = """1
@@ -639,6 +637,168 @@ class CrispASRTranscriptionTests(unittest.TestCase):
         )
         self.assertEqual(command[command.index("--vad-speech-pad-ms") + 1], "0")
 
+    def test_phrase_hints_go_to_whisper_prompt_and_qwen_hotwords(self):
+        settings = {
+            "stt_hotwords": "Pandrator, CrispASR\nFoxnose",
+            "whisper_prompt": "Use technical names.",
+        }
+        whisper = crispasr.build_command(
+            "audio.wav",
+            "output",
+            {**settings, "stt_engine": "whisper"},
+            executable="crispasr-test",
+        )
+        self.assertNotIn("--hotwords", whisper)
+        self.assertEqual(
+            whisper[whisper.index("--prompt") + 1],
+            "Use technical names.; Pandrator, CrispASR, Foxnose",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model = Path(temp_dir) / "qwen3-asr-0.6b-q8_0.gguf"
+            model.write_bytes(b"model")
+            qwen = crispasr.build_command(
+                "audio.wav",
+                "output",
+                {**settings, "stt_engine": "qwen3"},
+                model_path=model,
+                aligner_model_path="canary-ctc-aligner",
+                executable="crispasr-test",
+            )
+        self.assertEqual(
+            qwen[qwen.index("--hotwords") + 1],
+            "Pandrator, CrispASR\nFoxnose",
+        )
+        moss = crispasr.build_command(
+            "audio.wav",
+            "output",
+            {**settings, "stt_engine": "moss"},
+            executable="crispasr-test",
+        )
+        self.assertNotIn("--hotwords", moss)
+        self.assertNotIn("--prompt", moss)
+
+    def test_foxnose_speakers_are_numbered_by_first_appearance(self):
+        payload = {
+            "transcription": [
+                {
+                    "offsets": {"from": 0, "to": 1000},
+                    "text": "(speaker 2) First line.",
+                    "speaker": "(speaker 2)",
+                    "words": [
+                        {"text": "First", "offsets": {"from": 0, "to": 400}, "speaker": "(speaker 2)"},
+                        {"text": "line.", "offsets": {"from": 400, "to": 1000}, "speaker": "(speaker 2)"},
+                    ],
+                },
+                {
+                    "offsets": {"from": 1000, "to": 2000},
+                    "text": "Second line.",
+                    "speaker": "(speaker 0)",
+                    "words": [
+                        {"text": "Second", "offsets": {"from": 1000, "to": 1500}, "speaker": "(speaker 0)"},
+                        {"text": "line.", "offsets": {"from": 1500, "to": 2000}, "speaker": "(speaker ?)"},
+                    ],
+                },
+                {
+                    "offsets": {"from": 2000, "to": 3000},
+                    "text": "(speaker ?) Unclear line.",
+                    "speaker": "(speaker ?)",
+                },
+            ]
+        }
+
+        crispasr.normalize_foxnose_speakers(payload)
+        segments = payload["transcription"]
+
+        self.assertEqual(
+            [segment["speaker"] for segment in segments],
+            ["(speaker 1)", "(speaker 2)", ""],
+        )
+        self.assertEqual(segments[0]["text"], "First line.")
+        self.assertEqual(segments[2]["text"], "Unclear line.")
+        self.assertEqual(
+            [word["speaker"] for word in segments[0]["words"]],
+            ["(speaker 1)", "(speaker 1)"],
+        )
+        self.assertEqual(
+            [word["speaker"] for word in segments[1]["words"]],
+            ["(speaker 2)", ""],
+        )
+        self.assertEqual(
+            crispasr.normalize_foxnose_srt(
+                "1\n00:00:00,000 --> 00:00:01,000\n(speaker 5) Hello\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n(speaker ?) Goodbye\n"
+            ),
+            "1\n00:00:00,000 --> 00:00:01,000\nHello\n\n"
+            "2\n00:00:01,000 --> 00:00:02,000\nGoodbye\n",
+        )
+
+    @pytest.mark.usefixtures("host_model_acquisition")
+    def test_transcription_records_foxnose_method_and_renumbers_speakers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            base = root / "out_crispasr"
+
+            def fake_run(command, **_kwargs):
+                Path(f"{base}.srt").write_text(
+                    "1\n00:00:00,000 --> 00:00:01,000\n(speaker 9) Hello\n",
+                    encoding="utf-8",
+                )
+                Path(f"{base}.json").write_text(
+                    json.dumps(
+                        {
+                            "crispasr": {
+                                "backend": "parakeet",
+                                "language": "en",
+                            },
+                            "transcription": [
+                                {
+                                    "offsets": {"from": 0, "to": 1000},
+                                    "text": "(speaker 9) Hello",
+                                    "speaker": "(speaker 9)",
+                                    "words": [
+                                        {
+                                            "text": "Hello",
+                                            "offsets": {"from": 0, "to": 1000},
+                                            "speaker": "(speaker 9)",
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(stdout=b"", stderr=b"")
+
+            result = crispasr.transcribe(
+                "audio.wav",
+                session_dir=root,
+                output_name="out",
+                settings={
+                    "stt_engine": "parakeet",
+                    "stt_language": "en",
+                    "diarization_enabled": True,
+                    "crispasr_vad_enabled": False,
+                    "stt_chunk_seconds": 30,
+                },
+                executable="crispasr-test",
+                run_func=fake_run,
+            )
+            metadata = json.loads(
+                Path(result.word_timestamps_path).read_text(encoding="utf-8")
+            )
+            self.assertEqual(metadata["metadata"]["diarization_method"], "foxnose")
+            self.assertEqual(metadata["crispasr"]["diarization_method"], "foxnose")
+            self.assertEqual(
+                metadata["transcription"][0]["speaker"], "(speaker 1)"
+            )
+            self.assertEqual(
+                metadata["transcription"][0]["words"][0]["speaker"], "(speaker 1)"
+            )
+            self.assertTrue(
+                Path(result.srt_path).read_text(encoding="utf-8").strip().endswith("Hello")
+            )
+
     def test_nonempty_transcript_without_words_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             metadata = Path(temp_dir) / "output.json"
@@ -1080,7 +1240,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     block = json.loads(
                         Path(result.word_timestamps_path).read_text(encoding="utf-8")
                     )["metadata"]["language_check"]
-                    self.assertEqual(block, stt_language_detection.summarize_language_check([]))
+                    self.assertEqual(
+                        block, stt_language_detection.summarize_language_check([], used="en")
+                    )
 
     @pytest.mark.usefixtures("host_model_acquisition")
     def test_transcribe_source_survives_an_unavailable_language_check(self):
@@ -1501,48 +1663,37 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 run_func=fake_run,
             )
 
-    def test_dubbing_handler_transcription_remains_independent_from_correction(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            transcribed_path = os.path.join(temp_dir, "clip.srt")
-            Path(transcribed_path).write_text(SAMPLE_SRT, encoding="utf-8")
-            with (
-                patch(
-                    "pandrator.logic.dubbing_handler.transcribe_video_file",
-                    return_value=transcribed_path,
-                ),
-                patch(
-                    "pandrator.logic.dubbing.llm_correction.correct_srt_file_with_result",
-                ) as native_correction,
-            ):
-                result = dubbing_handler.transcribe_video_with_metadata(
-                    temp_dir,
-                    os.path.join(temp_dir, "clip.mp4"),
-                    {"stt_engine": "whisper", "correction_enabled": True},
-                )
-
-            self.assertEqual(result.output_path, transcribed_path)
-            native_correction.assert_not_called()
-
-
-@pytest.mark.parametrize("in_configured_cache", [True, False])
-def test_a_missing_home_folder_does_not_stop_the_cache_lookup(
-    tmp_path, monkeypatch, in_configured_cache
-):
-    artifact = crispasr.CrispASRArtifact("model.bin", "https://example.invalid/model.bin")
-    if in_configured_cache:
-        (tmp_path / artifact.filename).write_bytes(b"model")
-    monkeypatch.setattr(Path, "home", Mock(side_effect=RuntimeError("no home folder")))
-
-    found = crispasr._cached_artifact_path({"crispasr_cache_dir": str(tmp_path)}, artifact)
-
-    assert found == (tmp_path / artifact.filename if in_configured_cache else None)
-
-
-def test_a_home_folder_that_may_not_be_read_holds_no_models(tmp_path, monkeypatch):
-    monkeypatch.setattr(Path, "is_file", Mock(side_effect=PermissionError("not yours")))
-    artifact = crispasr.CrispASRArtifact("model.bin", "https://example.invalid/model.bin")
-    assert crispasr._cached_artifact_path({}, artifact) is None
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("engine", ["whisper", "parakeet", "qwen3"])
+def test_diarization_always_selects_foxnose_with_its_embedder(engine, tmp_path):
+    model_path = None
+    if engine == "qwen3":
+        model_path = tmp_path / "qwen3-asr-0.6b-q8_0.gguf"
+        model_path.write_bytes(b"model")
+    command = crispasr.build_command(
+        "audio.wav",
+        "output",
+        {
+            "stt_engine": engine,
+            "diarization_enabled": True,
+            "aligner_model_path": "canary-ctc-aligner",
+        },
+        model_path=model_path,
+        aligner_model_path="canary-ctc-aligner",
+        executable="crispasr-test",
+    )
+
+    index = command.index("--diarize")
+    assert command[index : index + 5] == [
+        "--diarize",
+        "--diarize-method",
+        "foxnose",
+        "--diarize-embedder",
+        "auto",
+    ]
+    assert command.count("--diarize") == 1

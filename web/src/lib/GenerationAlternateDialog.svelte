@@ -397,7 +397,7 @@
         <label class="text-sm font-semibold"
           >Speech service
           <select
-            class="field mt-1 w-full"
+            class="input mt-1 w-full"
             value={String(alternateTts.service ?? '')}
             onchange={(event) => {
               const service = event.currentTarget.value;
@@ -439,7 +439,7 @@
         <label class="text-sm font-semibold"
           >Model
           <select
-            class="field mt-1 w-full"
+            class="input mt-1 w-full"
             value={String(alternateTts.model ?? '')}
             disabled={!alternateService ||
               alternateService.online === false ||
@@ -476,7 +476,7 @@
         <label class="text-sm font-semibold"
           >Voice / managed reference
           <select
-            class="field mt-1 w-full"
+            class="input mt-1 w-full"
             value={String(alternateTts.voice ?? '')}
             disabled={!alternateService || alternateService.online === false}
             onchange={(event) => {
@@ -489,7 +489,7 @@
                 >{onvoicelabel(voice)}</option
               >{/each}
           </select>
-          <span class="muted mt-1 block text-[.67rem]"
+          <span class="muted mt-1 block text-xs"
             >Published voice references appear here when ready for this
             provider.</span
           >
@@ -520,7 +520,7 @@
             }}
           />
           {#if alternateLanguageIssue}<p
-              class="mt-2 text-sm text-red-600"
+              class="mt-2 text-sm text-[var(--danger)]"
               role="alert"
             >
               {alternateLanguageIssue}
@@ -541,7 +541,7 @@
       <label class="mt-4 block text-sm font-semibold"
         >Generation prompt / instructions
         <textarea
-          class="field mt-1 min-h-20 w-full"
+          class="input mt-1 min-h-20 w-full"
           value={String(alternateTts.generation_prompt ?? '')}
           oninput={(event) => {
             alternateTts = {
@@ -560,7 +560,7 @@
           <label class="text-sm font-semibold"
             >Chatterbox exaggeration
             <input
-              class="field mt-1 w-full"
+              class="input mt-1 w-full"
               type="number"
               min="0"
               max="2"
@@ -576,7 +576,7 @@
           <label class="text-sm font-semibold"
             >Chatterbox CFG weight
             <input
-              class="field mt-1 w-full"
+              class="input mt-1 w-full"
               type="number"
               min="0"
               max="2"
@@ -610,7 +610,7 @@
             <label class="text-sm font-semibold"
               >RVC model
               <select
-                class="field mt-1 w-full"
+                class="input mt-1 w-full"
                 value={String(alternateRvc.model ?? '')}
                 onchange={(event) =>
                   (alternateRvc = {
@@ -627,7 +627,7 @@
             <label class="text-sm font-semibold"
               >Pitch
               <input
-                class="field mt-1 w-full"
+                class="input mt-1 w-full"
                 type="number"
                 min="-24"
                 max="24"
@@ -642,7 +642,7 @@
             <label class="text-sm font-semibold"
               >Index rate
               <input
-                class="field mt-1 w-full"
+                class="input mt-1 w-full"
                 type="number"
                 min="0"
                 max="1"
@@ -659,18 +659,20 @@
         {/if}
       </div>
       {#if alternateService?.online === false}<p
-          class="mt-3 text-sm text-red-500"
+          class="mt-3 text-sm text-[var(--danger)]"
         >
           This speech service is currently unavailable.
         </p>{/if}
       {#if alternateRvc.enabled && !rvcModels.length}<p
-          class="mt-3 text-sm text-red-500"
+          class="mt-3 text-sm text-[var(--danger)]"
         >
           No RVC models are available. Add one in RVC management first.
         </p>{/if}
     </fieldset>
     {#if alternateError}
-      <p class="mt-3 text-sm text-red-600" role="alert">{alternateError}</p>
+      <p class="mt-3 text-sm text-[var(--danger)]" role="alert">
+        {alternateError}
+      </p>
     {/if}
     <footer class="mt-6 flex justify-end gap-3">
       <button class="action" disabled={submitting} onclick={() => close()}
@@ -696,7 +698,7 @@
     border: 1px solid var(--line);
     border-radius: 0.55rem;
     padding: 0.4rem 0.6rem;
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
     font-weight: 700;
   }
   .action.primary {

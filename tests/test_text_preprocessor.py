@@ -1,22 +1,17 @@
 import importlib.util
-import itertools
 import re
 import tempfile
 import unittest
-from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 from pandrator.logic import sentence_segmenter
 from pandrator.logic.text_pipeline_cache import TextPipelineCache, active, using
 from pandrator.logic.text_preprocessor import (
-    CHUNK_SIZE,
     _coalesce_nonterminal_sentence_splits,
     _ensure_line_terminal_punctuation,
     _get_sentence_splitter,
     _paragraph_word_count,
-    _parallel_preprocess_text,
-    _split_text_into_chunks,
     _split_with_sentence_splitter,
     append_short_sentences,
     find_best_split_index,
@@ -188,22 +183,6 @@ class TextPreprocessorTests(unittest.TestCase):
             [row["original_sentence"] for row in rows],
             ["「確かに、次の句です。」", "別の文です。"],
         )
-
-    @patch("pandrator.logic.text_preprocessor._sequential_preprocess_text", return_value=[])
-    @patch("pandrator.logic.text_preprocessor._parallel_preprocess_text")
-    @patch("pandrator.logic.text_preprocessor.sentence_segmenter.is_available", return_value=True)
-    def test_large_documents_avoid_loading_wtpsplit_in_worker_processes(
-        self,
-        _is_available,
-        parallel_preprocess,
-        sequential_preprocess,
-    ):
-        settings = {"enable_nemo_normalization": False}
-
-        preprocess_text("a" * (CHUNK_SIZE + 1), settings)
-
-        sequential_preprocess.assert_called_once()
-        parallel_preprocess.assert_not_called()
 
     @patch("pandrator.logic.text_preprocessor.sentence_segmenter.split_text")
     def test_preparation_preserves_unicode_punctuation(self, split_text):
@@ -773,207 +752,6 @@ class TextPreprocessorTests(unittest.TestCase):
         result = append_short_sentences(rows, 200)
 
         self.assertEqual(result[0]["original_sentence"], "これはテストです。")
-
-class ParallelPreprocessorContractTests(unittest.TestCase):
-    def test_out_of_order_completion_retains_source_order_and_skips_empty_chunks(self):
-        chunks = ["first", "empty", "last"]
-        rows = [{"original_sentence": "First."}, {"original_sentence": "Last."}]
-        futures = [Future() for _ in chunks]
-        for future, result in zip(futures, ([rows[0]], [], [rows[1]]), strict=True):
-            future.set_result(result)
-        executor = MagicMock()
-        executor.__enter__.return_value = executor
-        executor.submit.side_effect = futures
-        progress = MagicMock()
-        with (
-            patch("pandrator.logic.text_preprocessor._split_text_into_chunks", return_value=chunks),
-            patch(
-                "pandrator.logic.text_preprocessor.concurrent.futures.ProcessPoolExecutor",
-                return_value=executor,
-            ),
-            patch(
-                "pandrator.logic.text_preprocessor.concurrent.futures.as_completed",
-                return_value=reversed(futures),
-            ),
-        ):
-            result = _parallel_preprocess_text("fixture", {}, progress_callback=progress)
-        self.assertEqual(
-            [
-                {"original_sentence": "First.", "sentence_number": "1"},
-                {"original_sentence": "Last.", "sentence_number": "2"},
-            ],
-            result,
-        )
-        self.assertEqual(3, executor.submit.call_count)
-        values = [call.args[0] for call in progress.call_args_list]
-        self.assertEqual(sorted(values), values)
-        self.assertEqual(3, len(values))
-        self.assertAlmostEqual(0.9, values[-1])
-
-    def test_worker_failure_propagates_before_returning_partial_narration(self):
-        first, failed = Future(), Future()
-        first.set_result([{"original_sentence": "First."}])
-        error = ValueError("worker failed")
-        failed.set_exception(error)
-        executor = MagicMock()
-        executor.__enter__.return_value = executor
-        executor.submit.side_effect = [first, failed]
-        with (
-            patch(
-                "pandrator.logic.text_preprocessor._split_text_into_chunks",
-                return_value=["first", "failed"],
-            ),
-            patch(
-                "pandrator.logic.text_preprocessor.concurrent.futures.ProcessPoolExecutor",
-                return_value=executor,
-            ),
-            patch(
-                "pandrator.logic.text_preprocessor.concurrent.futures.as_completed",
-                return_value=[first, failed],
-            ),
-        ):
-            with self.assertRaises(ValueError) as raised:
-                _parallel_preprocess_text("fixture", {})
-        self.assertIs(error, raised.exception)
-        executor.__exit__.assert_called_once()
-
-    # CodeRabbit's example on #184. "He paused. " is the last sentence end before
-    # the second chunk's paragraph break, so a cut there split the paragraph.
-    MIXED_PARAGRAPH = "He paused. Τι κάνεις;"
-    CHUNK_BORDER_TEXT = ("Filler.\n\n" * 700) + MIXED_PARAGRAPH + "\n\n" + ("More.\n\n" * 2000)
-    CHUNK_BORDER_TEXTS = {
-        "mixed paragraph": CHUNK_BORDER_TEXT,
-        # Every chunk's target end falls inside a paragraph of several sentences.
-        "every paragraph has sentences": "One. Two. Three.\n\n" * 1500,
-        # A cut inside a run of three newlines, which marks a scene gap.
-        "scene gaps": CHUNK_BORDER_TEXT.replace("\n\n", "\n\n\n"),
-    }
-
-    @staticmethod
-    def paragraphs(text):
-        return [paragraph.strip() for paragraph in re.split(r"\n{2,}", text) if paragraph.strip()]
-
-    def test_chunks_end_at_paragraph_breaks_and_keep_every_paragraph_whole(self):
-        for name, text in self.CHUNK_BORDER_TEXTS.items():
-            with self.subTest(text=name):
-                self.assertGreater(len(text), CHUNK_SIZE)
-
-                chunks = _split_text_into_chunks(text)
-
-                self.assertGreater(len(chunks), 1)
-                self.assertEqual(text, "".join(chunks))
-                for chunk in chunks[:-1]:
-                    self.assertTrue(chunk.endswith("\n\n"), repr(chunk[-30:]))
-                self.assertEqual(
-                    self.paragraphs(text),
-                    [paragraph for chunk in chunks for paragraph in self.paragraphs(chunk)],
-                )
-        self.assertIn(
-            self.MIXED_PARAGRAPH,
-            [
-                paragraph
-                for chunk in _split_text_into_chunks(self.CHUNK_BORDER_TEXT)
-                for paragraph in self.paragraphs(chunk)
-            ],
-        )
-
-    def test_a_run_of_blank_lines_stays_whole_at_the_end_of_a_chunk(self):
-        # Each text's first target end falls on the run's first newline; a cut
-        # two characters later would leave the gap's other half to the next chunk.
-        for text, first in (
-            ("A.\n\n\n\nB.", "A.\n\n\n\n"),
-            ("A.\n\n \t\n\nB.", "A.\n\n \t\n\n"),
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(len(text) // 4, len("A."))
-
-                self.assertEqual([first, "B."], _split_text_into_chunks(text))
-        gaps = _split_text_into_chunks(self.CHUNK_BORDER_TEXTS["scene gaps"])
-        self.assertGreater(len(gaps), 1)
-        for chunk in gaps[:-1]:
-            self.assertTrue(chunk.endswith("\n\n\n"), repr(chunk[-30:]))
-        for chunk in gaps[1:]:
-            self.assertFalse(chunk.startswith("\n"), repr(chunk[:30]))
-
-    def test_a_last_paragraph_with_no_later_break_is_one_final_chunk(self):
-        head = "One. Two.\n\n" * 1000
-        tail = "A long last paragraph. It has sentences. " * 500
-        text = head + tail
-        self.assertGreater(len(text), CHUNK_SIZE)
-        # The second chunk's target end falls inside the last paragraph.
-        self.assertLess(len(head), 2 * (len(text) // 4))
-
-        chunks = _split_text_into_chunks(text)
-
-        self.assertEqual(2, len(chunks))
-        self.assertEqual(text, "".join(chunks))
-        self.assertTrue(chunks[0].endswith("One. Two.\n\n"), repr(chunks[0][-30:]))
-        self.assertTrue(chunks[1].endswith(tail))
-
-    def test_parallel_and_sequential_preparation_agree_on_paragraphs(self):
-        def prepare(text, settings, *, parallel):
-            with (
-                patch(
-                    "pandrator.logic.text_preprocessor.sentence_segmenter.is_available",
-                    return_value=False,
-                ),
-                patch(
-                    "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
-                    return_value=None,
-                ),
-                # Threads stand in for worker processes, so the patched
-                # segmenter reaches every chunk.
-                patch(
-                    "pandrator.logic.text_preprocessor.concurrent.futures.ProcessPoolExecutor",
-                    ThreadPoolExecutor,
-                ),
-                patch(
-                    "pandrator.logic.text_preprocessor.CHUNK_SIZE",
-                    CHUNK_SIZE if parallel else len(text),
-                ),
-                patch(
-                    "pandrator.logic.text_preprocessor._parallel_preprocess_text",
-                    wraps=_parallel_preprocess_text,
-                ) as parallel_path,
-            ):
-                rows = preprocess_text(text, settings)
-            self.assertEqual(parallel, parallel_path.called)
-            return [
-                (row["original_sentence"], row["paragraph"], row.get("speech_plan"))
-                for row in rows
-            ]
-
-        base = {
-            "language": "auto",
-            "enable_nemo_normalization": False,
-            "max_sentence_length": 160,
-            "tts_service": "XTTS",
-        }
-        for preparation, settings in (
-            ("legacy", base),
-            (
-                "audiobook",
-                {**base, "audiobook_preparation": True, "audiobook_dialogue_flow": "off"},
-            ),
-        ):
-            for name, text in self.CHUNK_BORDER_TEXTS.items():
-                with self.subTest(preparation=preparation, text=name):
-                    sequential = prepare(text, settings, parallel=False)
-                    parallel = prepare(text, settings, parallel=True)
-
-                    self.assertEqual(sequential, parallel)
-            # The mixed paragraph's rows, and how its closing `;` is read under
-            # `auto`, match the sequential path: one paragraph, ending at its last row.
-            with self.subTest(preparation=preparation, text="mixed paragraph rows"):
-                rows = prepare(self.CHUNK_BORDER_TEXT, settings, parallel=True)
-                mixed = [
-                    flag
-                    for sentence, flag, _plan in rows
-                    if "He paused" in sentence or "κάνεις" in sentence
-                ]
-                self.assertTrue(mixed)
-                self.assertEqual(["no"] * (len(mixed) - 1) + ["yes"], mixed)
-
 
 class AudiobookSegmentationTests(unittest.TestCase):
     @staticmethod
@@ -1710,38 +1488,6 @@ class ShortParagraphJoinTests(unittest.TestCase):
         self.assertEqual([row["original_sentence"] for row in rows], ["Harry.", "He sat."])
         self.assertTrue(all("_join_next_paragraph" not in row for row in rows))
 
-    def test_the_setting_keeps_a_large_text_in_one_sequential_pass(self):
-        settings = {
-            "language": "en",
-            "max_sentence_length": 200,
-            "enable_nemo_normalization": False,
-            "enable_sentence_appending": True,
-            "audiobook_preparation": True,
-            "audiobook_dialogue_flow": "off",
-            "audiobook_short_paragraph_words": 2,
-            "tts_service": "XTTS",
-        }
-        with (
-            patch("pandrator.logic.text_preprocessor.CHUNK_SIZE", 8),
-            patch(
-                "pandrator.logic.text_preprocessor.sentence_segmenter.is_available",
-                return_value=False,
-            ),
-            patch(
-                "pandrator.logic.text_preprocessor._parallel_preprocess_text",
-                side_effect=AssertionError("a short paragraph needs the whole text"),
-            ),
-            patch(
-                "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
-                side_effect=self._split,
-            ),
-        ):
-            rows = preprocess_text("Harry.\n\nHe sat down slowly.", settings)
-
-        self.assertEqual(
-            [row["original_sentence"] for row in rows], ["Harry. He sat down slowly."]
-        )
-
     def test_ascii_single_quoted_dialogue_is_not_joined_under_auto_or_non_english(self):
         for language in ("auto", "pl", "fr"):
             with self.subTest(language=language):
@@ -2115,96 +1861,6 @@ class SceneBreakPreparationTests(unittest.TestCase):
         )
         self.assertTrue(all("speech_plan" not in row for row in rows))
 
-    @staticmethod
-    def _chunk_border_text():
-        """A long text whose chunks start with a separator and a heading, and one
-        of whose chunk borders falls inside a scene gap."""
-        paragraph = "Filler.\n\n"
-        text = paragraph * 2400
-        ends = list(itertools.accumulate(len(chunk) for chunk in _split_text_into_chunks(text)))
-        separator, heading, gap = ends[0], ends[1], ends[2]
-
-        def replaced(text, at, value):
-            assert len(value) == len(paragraph)
-            return text[:at] + value + text[at + len(value):]
-
-        text = replaced(text, separator, "*******\n\n")
-        text = replaced(text, heading, "Day Two\n\n")
-        text = replaced(text, gap - len(paragraph), "F.\n\n\n\n\n\n\n")
-        return text, (separator, heading, gap)
-
-    def test_the_parallel_path_marks_as_the_sequential_one_does(self):
-        text, (separator, heading, gap) = self._chunk_border_text()
-        self.assertGreater(len(text), CHUNK_SIZE)
-        chunks = _split_text_into_chunks(text)
-        starts = list(itertools.accumulate([0, *(len(chunk) for chunk in chunks)]))
-        self.assertIn(separator, starts)
-        self.assertIn(heading, starts)
-        self.assertIn(gap, starts)
-        # The first paragraph break after the third chunk's target end lies
-        # inside the gap, two newlines before its end.
-        target = starts[2] + len(text) // 4
-        self.assertLess(text.find("\n\n", target) + 2, gap)
-        self.assertTrue(text[: text.find("\n\n", target)].endswith("F."))
-
-        def prepare(*, parallel):
-            with (
-                patch(
-                    "pandrator.logic.text_preprocessor.sentence_segmenter.is_available",
-                    return_value=False,
-                ),
-                patch(
-                    "pandrator.logic.text_preprocessor.sentence_segmenter.split_text",
-                    side_effect=self._split,
-                ),
-                patch(
-                    "pandrator.logic.text_preprocessor.concurrent.futures.ProcessPoolExecutor",
-                    ThreadPoolExecutor,
-                ),
-                patch(
-                    "pandrator.logic.text_preprocessor.CHUNK_SIZE",
-                    CHUNK_SIZE if parallel else len(text),
-                ),
-                patch(
-                    "pandrator.logic.text_preprocessor._parallel_preprocess_text",
-                    wraps=_parallel_preprocess_text,
-                ) as parallel_path,
-            ):
-                rows = preprocess_text(
-                    text,
-                    {
-                        **self.SETTINGS,
-                        "audiobook_dialogue_flow": "off",
-                        "audiobook_short_paragraph_words": 0,
-                    },
-                )
-            self.assertEqual(parallel, parallel_path.called)
-            return rows
-
-        sequential = prepare(parallel=False)
-        parallel = prepare(parallel=True)
-
-        self.assertEqual(sequential, parallel)
-        marked = [
-            (index, row["original_sentence"], row["speech_plan"])
-            for index, row in enumerate(parallel)
-            if "speech_plan" in row
-        ]
-        texts = [row["original_sentence"] for row in parallel]
-        self.assertNotIn("*******.", texts)
-        heading_index = texts.index("Day Two.")
-        gap_index = texts.index("F.")
-        separator_index = text[:separator].count("Filler.") - 1
-        self.assertEqual(
-            marked,
-            [
-                (separator_index, "Filler.", self.BREAK),
-                (heading_index - 1, "Filler.", self.BREAK),
-                (heading_index, "Day Two.", self.HEADING),
-                (gap_index, "F.", self.BREAK),
-            ],
-        )
-
 
 class TextPipelineCacheSeamTests(unittest.TestCase):
     def setUp(self):
@@ -2265,10 +1921,10 @@ class TextPipelineCacheSeamTests(unittest.TestCase):
             library_calls, (normalizer.normalize.call_count, segmenter.split.call_count)
         )
 
-    @patch("pandrator.logic.text_preprocessor.sentence_segmenter.is_available")
+    @patch("pandrator.logic.text_preprocessor.sentence_segmenter._get_segmenter")
     @patch("pandrator.logic.text_preprocessor.sentence_segmenter.split_text")
     def test_dialogue_context_decides_the_chunking_before_the_model_is_asked(
-        self, split_text, is_available
+        self, split_text, get_segmenter
     ):
         split_text.side_effect = self._split
         settings = {
@@ -2286,7 +1942,7 @@ class TextPipelineCacheSeamTests(unittest.TestCase):
         with using(self._cache()):
             records = preprocess_text(text, settings)
 
-        is_available.assert_not_called()
+        get_segmenter.assert_not_called()
         self.assertTrue(records)
 
     def test_active_is_none_after_using_exits_normally_or_by_an_exception(self):

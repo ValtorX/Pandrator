@@ -185,7 +185,7 @@ test('contextual performance opens lazily, saves a draft and previews without sy
   await expect(card).toBeVisible();
   expect(reads).toBe(0);
   await card
-    .getByRole('link', { name: 'Annotate & review', exact: true })
+    .getByRole('link', { name: 'Speakers & delivery', exact: true })
     .click();
   const panel = page.getByRole('region', {
     name: 'Annotation workspace',
@@ -371,7 +371,11 @@ test('a lost or stale speaker plan can be copied, keeping unchanged blocks', asy
         if (suffix) {
           const id = decodeURIComponent(suffix.slice(1));
           const found = plans.find((item) => item.id === id);
-          await route.fulfill({ json: { ...found, items: units } });
+          await route.fulfill(
+            found
+              ? { json: { ...found, items: units } }
+              : { status: 404, json: { detail: 'Plan not found.' } }
+          );
         } else
           await route.fulfill({
             json: {
@@ -574,7 +578,7 @@ test('an adopted speaker plan shows the blocks changed since adoption', async ({
   await page.goto(`/sessions/${sessionId}`);
   await page
     .getByRole('region', { name: 'Speech plan', exact: true })
-    .getByRole('link', { name: 'Annotate & review', exact: true })
+    .getByRole('link', { name: 'Speakers & delivery', exact: true })
     .click();
   const panel = page.getByRole('region', {
     name: 'Annotation workspace',

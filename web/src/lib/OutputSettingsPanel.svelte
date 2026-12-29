@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { withEdits } from './settings-changes';
   import { projectLinkUrl } from './project-link-context';
   import { errorMessage } from './errors';
   import {
@@ -11,7 +12,7 @@
     Trash2
   } from '@lucide/svelte';
   import { appApi, artifactApi, jobApi, sessionApi } from './domain-api';
-  import type { ApiSchema } from './api';
+  import { ApiError, type ApiSchema } from './api';
   import type {
     ArtifactRecord,
     RuntimeCapabilities,
@@ -24,6 +25,7 @@
   import { artifactFilename } from './artifact-display';
   import { onDestroy } from 'svelte';
   import { appState } from './app-state.svelte';
+  import { SINGLE_WORK_OUTPUT_KEYS } from './settings-fields';
   import { subtitleSelectionIssue, type ExportProfile } from './export-intent';
 
   type SavedOutputProfile = ExportProfile;
@@ -32,6 +34,9 @@
     generationRunId?: string;
     audioVersionSide?: 'before' | 'after';
     onSaveForExportReady?: (save: () => Promise<SavedOutputProfile>) => void;
+    /** The settings could not be read; `again` tries once more. */
+    onloadfailed?: (reason: string, again: () => void) => void;
+    onpersisted?: (payload: SettingsPayload) => void | Promise<void>;
     onExportProfileChanged?: (profile: ExportProfile) => void;
   };
   let {
@@ -39,6 +44,8 @@
     generationRunId = '',
     audioVersionSide = 'after',
     onSaveForExportReady,
+    onloadfailed,
+    onpersisted,
     onExportProfileChanged
   }: Props = $props();
   let settings = $state<SettingsPayload | null>(null);
@@ -178,8 +185,7 @@
     'mix_voice_lufs',
     'mix_ducking',
     'mix_attack_ms',
-    'mix_release_ms',
-    'mix_audio_bitrate'
+    'mix_release_ms'
   ];
   const audioSyncKeys = [
     'synchronization_delay_ms',
@@ -270,6 +276,13 @@
     return covers.items.filter((item) => item.state === 'current');
   }
 
+  let opened = '';
+  const contents = () => JSON.stringify([draft, audioDraft]);
+  /** Whether something was changed here and not saved. */
+  export function changed() {
+    return Boolean(opened) && contents() !== opened;
+  }
+
   async function load() {
     [session, settings, audioSettings, images, capabilities] =
       await Promise.all([
@@ -286,7 +299,33 @@
       !['subtitles', 'text'].includes(String(value('export_mode', 'subtitles')))
     )
       draft = { ...draft, export_mode: 'subtitles' };
+    opened = contents();
     onSaveForExportReady?.(saveForExport);
+  }
+
+  /**
+   * Another tab or an assistant saved these settings. What was changed here is
+   * put on top of the new values, so that the next press saves both.
+   */
+  async function reloadUnderDraft(
+    nextDraft: Record<string, unknown>,
+    nextAudioDraft: Record<string, unknown>,
+    caught: unknown
+  ) {
+    const [before, beforeAudio] = JSON.parse(opened) as [
+      Record<string, unknown>,
+      Record<string, unknown>
+    ];
+    try {
+      await load();
+    } catch {
+      return caught;
+    }
+    draft = withEdits(draft, before, nextDraft);
+    audioDraft = withEdits(audioDraft, beforeAudio, nextAudioDraft);
+    return new Error(
+      'These settings were changed elsewhere in the meantime. The new values are shown with your changes. Look at them and try again.'
+    );
   }
 
   async function save(
@@ -316,7 +355,9 @@
       }
       draft = sanitizeOutput({ ...settings.override });
       audioDraft = sanitizeAudio({ ...audioSettings!.override });
+      opened = contents();
       message = 'Output settings saved for this project.';
+      await onpersisted?.(settings);
       return {
         // Some API responses omit freshly saved overrides from `effective`.
         // The export decision must still use the values the user just submitted.
@@ -324,8 +365,12 @@
         audio: { ...(audioSettings!.effective ?? {}), ...cleanedAudio }
       };
     } catch (caught) {
-      error = errorMessage(caught);
-      if (rethrow) throw caught;
+      const reason =
+        caught instanceof ApiError && caught.code === 'revision_conflict'
+          ? await reloadUnderDraft(nextDraft, nextAudioDraft, caught)
+          : caught;
+      error = errorMessage(reason);
+      if (rethrow) throw reason;
       return null;
     } finally {
       busy = false;
@@ -354,7 +399,9 @@
         );
         audioDraft = sanitizeAudio({ ...audioSettings.override });
       }
+      opened = contents();
       message = 'Reverted to the default output settings.';
+      await onpersisted?.(settings);
     } catch (caught) {
       error = errorMessage(caught);
     } finally {
@@ -511,10 +558,11 @@
     error = '';
     message = '';
     try {
+      const entries = Object.entries(sanitizeOutput(draft));
+      const ofThisWork = ([key]: [string, unknown]) =>
+        SINGLE_WORK_OUTPUT_KEYS.includes(key);
       const promoted = Object.fromEntries(
-        Object.entries(sanitizeOutput(draft)).filter(
-          ([key]) => key !== 'cover_artifact_id'
-        )
+        entries.filter((entry) => !ofThisWork(entry))
       );
       const defaults = await sessionApi.defaults('output', { sessionId });
       if (!defaults.can_manage || !defaults.workspace_id)
@@ -542,9 +590,7 @@
       }
       const retained = {
         ...without(settings, Object.keys(promoted)),
-        ...('cover_artifact_id' in draft
-          ? { cover_artifact_id: draft.cover_artifact_id }
-          : {})
+        ...Object.fromEntries(entries.filter(ofThisWork))
       };
       settings = await sessionApi.saveSettings(
         sessionId,
@@ -562,7 +608,10 @@
       }
       draft = sanitizeOutput({ ...settings.override });
       audioDraft = sanitizeAudio({ ...audioSettings!.override });
-      message = 'Saved as workspace defaults for compatible outputs.';
+      opened = contents();
+      message = audiobookWorkspace
+        ? 'Saved as workspace defaults. The title, album and cover stay with this book.'
+        : 'Saved as workspace defaults for compatible outputs.';
     } catch (caught) {
       error = errorMessage(caught);
     } finally {
@@ -603,7 +652,14 @@
             : 'No current source is attached; generated audio and document exports remain available.'
   );
 
-  load().catch((caught) => (error = errorMessage(caught)));
+  function open() {
+    error = '';
+    load().catch((caught) => {
+      error = errorMessage(caught);
+      onloadfailed?.(error, open);
+    });
+  }
+  open();
 </script>
 
 {#if confirmRevert}<ChoiceDialog
@@ -656,11 +712,13 @@
         disabled={busy}
         class="tool primary"
         title="Save these output settings for this project. Create export then renders the selected audio version."
-        ><Save size={15} /> {busy ? 'Saving…' : 'Save output profile'}</button
+        ><Save size={15} /> {busy ? 'Saving…' : 'Save settings'}</button
       >
     </div>
   </div>
-  {#if error}<p class="mt-4 rounded-xl bg-red-500/10 p-3 text-sm text-red-500">
+  {#if error}<p
+      class="mt-4 rounded-xl bg-[var(--danger-soft)] p-3 text-sm text-[var(--danger)]"
+    >
       {error}
     </p>{/if}{#if message}<p
       class="mt-4 rounded-xl bg-[var(--accent-soft)] p-3 text-sm"
@@ -672,7 +730,7 @@
       <div class="mt-5 max-w-xl">
         <label
           >Subtitle text<select
-            class="field"
+            class="input mt-1.5 w-full"
             value={String(value('subtitle_text_source', 'current'))}
             onchange={(event) =>
               set('subtitle_text_source', event.currentTarget.value)}
@@ -692,6 +750,13 @@
           file, including display-only labels. Historical text uses the wording
           saved with the selected Audio version. Recorded speech stays
           unchanged.
+        </p>
+        <p class="muted mt-2 text-sm">
+          Characters per line, lines and times of a subtitle are set under
+          <a
+            class="font-semibold text-[var(--accent)]"
+            href={`/sessions/${sessionId}/text`}>Subtitle composition</a
+          >.
         </p>
       </div>
     {/if}
@@ -715,7 +780,7 @@
           >Export target<select
             value={exportMode}
             onchange={(event) => set('export_mode', event.currentTarget.value)}
-            class="field"
+            class="input mt-1.5 w-full"
             ><option value="subtitles">Subtitle file</option><option
               value="text">Concatenated text</option
             ></select
@@ -726,7 +791,7 @@
               value={String(value('subtitle_format', 'srt'))}
               onchange={(event) =>
                 set('subtitle_format', event.currentTarget.value)}
-              class="field"
+              class="input mt-1.5 w-full"
               ><option value="srt">SubRip (.srt)</option><option value="vtt"
                 >WebVTT (.vtt)</option
               ></select
@@ -737,7 +802,7 @@
             value={String(value('subtitle_selection', 'source'))}
             onchange={(event) =>
               set('subtitle_selection', event.currentTarget.value)}
-            class="field"
+            class="input mt-1.5 w-full"
             ><option value="auto">Automatic (available documents)</option
             ><option value="source" disabled={unavailableSource}
               >Source / corrected</option
@@ -748,7 +813,8 @@
               disabled={unavailableSource || unavailableTranslation}
               >Source and translation</option
             ></select
-          >{#if subtitleChoiceIssue}<small class="mt-2 block text-amber-700"
+          >{#if subtitleChoiceIssue}<small
+              class="mt-2 block text-[var(--warning)]"
               >{subtitleChoiceIssue}</small
             >{/if}
         </label>
@@ -757,7 +823,7 @@
             value={String(value('language', ''))}
             oninput={(event) => set('language', event.currentTarget.value)}
             placeholder="en"
-            class="field"
+            class="input mt-1.5 w-full"
           /></label
         >
       </div>
@@ -778,7 +844,7 @@
               >Format<select
                 value={String(value('format', 'wav'))}
                 onchange={(event) => set('format', event.currentTarget.value)}
-                class="field"
+                class="input mt-1.5 w-full"
                 ><option value="m4b">M4B audiobook</option><option value="mp3"
                   >MP3</option
                 ><option value="opus">Opus</option><option value="flac"
@@ -790,7 +856,7 @@
                 >Bitrate<input
                   value={String(value('bitrate', '192k'))}
                   oninput={(event) => set('bitrate', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >{/if}
           {/if}
@@ -799,35 +865,35 @@
               value={String(value('language', ''))}
               oninput={(event) => set('language', event.currentTarget.value)}
               placeholder="en"
-              class="field"
+              class="input mt-1.5 w-full"
             /></label
           >
           {#if exportMode !== 'subtitles'}<label
               >Title<input
                 value={String(value('title', ''))}
                 oninput={(event) => set('title', event.currentTarget.value)}
-                class="field"
+                class="input mt-1.5 w-full"
               /></label
             >{/if}
           {#if ['media', 'audio'].includes(exportMode)}<label
               >Author / artist<input
                 value={String(value('artist', ''))}
                 oninput={(event) => set('artist', event.currentTarget.value)}
-                class="field"
+                class="input mt-1.5 w-full"
               /></label
             >
             <label
               >Album / series<input
                 value={String(value('album', ''))}
                 oninput={(event) => set('album', event.currentTarget.value)}
-                class="field"
+                class="input mt-1.5 w-full"
               /></label
             >
             <label
               >Genre<input
                 value={String(value('genre', 'Audiobook'))}
                 oninput={(event) => set('genre', event.currentTarget.value)}
-                class="field"
+                class="input mt-1.5 w-full"
               /></label
             >
             <div
@@ -868,7 +934,7 @@
               value={coverId}
               onchange={(event) =>
                 set('cover_artifact_id', event.currentTarget.value)}
-              class="field mt-3"
+              class="input w-full mt-3"
               ><option value="">No cover</option>{#each images as image}<option
                   value={image.id}>{artifactFilename(image)}</option
                 >{/each}</select
@@ -898,7 +964,7 @@
               value={exportMode}
               onchange={(event) =>
                 set('export_mode', event.currentTarget.value)}
-              class="field"
+              class="input mt-1.5 w-full"
               ><option value="media"
                 >{hasSourceVideo
                   ? 'Rendered video'
@@ -915,7 +981,7 @@
                   value={audioMode}
                   onchange={(event) =>
                     set('audio_mode', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                   ><option value="mixed"
                     >Mixed source and voiceover (recommended)</option
                   ><option value="preserve">Preserve source audio</option
@@ -934,7 +1000,7 @@
                   value={subtitleMode}
                   onchange={(event) =>
                     set('subtitle_mode', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                   ><option value="none">No subtitles</option><option
                     value="soft">Soft / selectable tracks</option
                   ><option value="burned">Burned into video</option></select
@@ -944,10 +1010,10 @@
                     value={String(value('burn_audio_bitrate', '192k'))}
                     oninput={(event) =>
                       set('burn_audio_bitrate', event.currentTarget.value)}
-                    class="field"
+                    class="input mt-1.5 w-full"
                     placeholder="192k"
                     inputmode="text"
-                  /><span class="muted mt-1 block text-[.68rem] font-normal"
+                  /><span class="muted mt-1 block text-xs font-normal"
                     >Used for the new voiceover or mixed MP4 soundtrack.</span
                   ></label
                 >{/if}
@@ -955,7 +1021,7 @@
                 >Audio format<select
                   value={String(value('format', 'wav'))}
                   onchange={(event) => set('format', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                   ><option value="wav">PCM WAV</option><option value="mp3"
                     >MP3</option
                   ><option value="opus">Opus</option><option value="flac"
@@ -967,7 +1033,7 @@
                     value={String(value('bitrate', '192k'))}
                     oninput={(event) =>
                       set('bitrate', event.currentTarget.value)}
-                    class="field"
+                    class="input mt-1.5 w-full"
                   /></label
                 >{/if}{/if}
           {:else if exportMode === 'subtitles'}<label
@@ -975,7 +1041,7 @@
                 value={String(value('subtitle_format', 'srt'))}
                 onchange={(event) =>
                   set('subtitle_format', event.currentTarget.value)}
-                class="field"
+                class="input mt-1.5 w-full"
                 ><option value="srt">SubRip (.srt)</option><option value="vtt"
                   >WebVTT (.vtt)</option
                 ></select
@@ -986,7 +1052,7 @@
                 value={String(value('subtitle_selection', 'auto'))}
                 onchange={(event) =>
                   set('subtitle_selection', event.currentTarget.value)}
-                class="field"
+                class="input mt-1.5 w-full"
                 ><option value="auto">Automatic (available documents)</option
                 ><option value="source" disabled={unavailableSource}
                   >Source / corrected</option
@@ -997,7 +1063,8 @@
                   disabled={unavailableSource || unavailableTranslation}
                   >Source and translation</option
                 ></select
-              >{#if subtitleChoiceIssue}<small class="mt-2 block text-amber-700"
+              >{#if subtitleChoiceIssue}<small
+                  class="mt-2 block text-[var(--warning)]"
                   >{subtitleChoiceIssue}</small
                 >{/if}
             </label>{/if}
@@ -1041,7 +1108,7 @@
                   value={Number(value('mix_source_gain_db', 0))}
                   onchange={(event) => commitLevel(event, 'mix_source_gain_db')}
                   onblur={(event) => restoreLevel(event, 'mix_source_gain_db')}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <label
@@ -1053,7 +1120,7 @@
                   value={Number(value('mix_voice_gain_db', 0))}
                   onchange={(event) => commitLevel(event, 'mix_voice_gain_db')}
                   onblur={(event) => restoreLevel(event, 'mix_voice_gain_db')}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <label
@@ -1061,7 +1128,7 @@
                   value={String(value('mix_ducking', 'strong'))}
                   onchange={(event) =>
                     set('mix_ducking', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                   ><option value="very_strong"
                     >Very strong (voice priority)</option
                   ><option value="strong">Strong (recommended)</option><option
@@ -1080,7 +1147,7 @@
                   value={Number(value('mix_voice_lufs', -16))}
                   onchange={(event) => commitLevel(event, 'mix_voice_lufs')}
                   onblur={(event) => restoreLevel(event, 'mix_voice_lufs')}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <label
@@ -1091,7 +1158,7 @@
                   value={Number(value('mix_attack_ms', 25))}
                   onchange={(event) => commitLevel(event, 'mix_attack_ms')}
                   onblur={(event) => restoreLevel(event, 'mix_attack_ms')}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <label
@@ -1102,7 +1169,7 @@
                   value={Number(value('mix_release_ms', 350))}
                   onchange={(event) => commitLevel(event, 'mix_release_ms')}
                   onblur={(event) => restoreLevel(event, 'mix_release_ms')}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
             </div>
@@ -1117,7 +1184,7 @@
                   step="1"
                   bind:value={previewStartSeconds}
                   placeholder="Auto"
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <div class="min-w-48 flex-1 text-xs">
@@ -1174,7 +1241,7 @@
                       'synchronization_delay_ms',
                       Number(event.currentTarget.value)
                     )}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <label
@@ -1189,7 +1256,7 @@
                       'synchronization_speed',
                       Number(event.currentTarget.value)
                     )}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <label
@@ -1206,7 +1273,7 @@
                       'synchronization_sentence_gap_ms',
                       Number(event.currentTarget.value)
                     )}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
               <label
@@ -1223,7 +1290,7 @@
                       'synchronization_min_block_gap_ms',
                       Number(event.currentTarget.value)
                     )}
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               >
             </div>
@@ -1281,7 +1348,7 @@
                   value={String(value('burn_video_resolution', 'source'))}
                   onchange={(event) =>
                     set('burn_video_resolution', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                   ><option value="source">Source resolution</option><option
                     value="360p">360p</option
                   ><option value="480p">480p</option><option value="720p"
@@ -1295,7 +1362,7 @@
                   value={String(value('burn_video_encoder', 'libx264'))}
                   onchange={(event) =>
                     set('burn_video_encoder', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                   >{#if !burnVideoEncoders.some((item) => item.id === String(value('burn_video_encoder', 'libx264')))}<option
                       value={String(value('burn_video_encoder', 'libx264'))}
                       >{String(value('burn_video_encoder', 'libx264'))} (currently
@@ -1316,14 +1383,14 @@
                   min="0"
                   max="51"
                   step="1"
-                  class="field"
+                  class="input mt-1.5 w-full"
                 /></label
               ><label
                 >Encoding speed<select
                   value={String(value('burn_video_speed', 'balanced'))}
                   onchange={(event) =>
                     set('burn_video_speed', event.currentTarget.value)}
-                  class="field"
+                  class="input mt-1.5 w-full"
                   ><option value="fast">Fast</option><option value="balanced"
                     >Balanced</option
                   ><option value="quality">Quality</option></select
@@ -1333,7 +1400,7 @@
                     value={String(value('burn_audio_codec', 'copy'))}
                     onchange={(event) =>
                       set('burn_audio_codec', event.currentTarget.value)}
-                    class="field"
+                    class="input mt-1.5 w-full"
                     ><option value="copy">Copy without transcoding</option
                     ><option value="aac">Transcode to AAC</option></select
                   ></label
@@ -1342,7 +1409,7 @@
                     value={String(value('burn_audio_bitrate', '192k'))}
                     oninput={(event) =>
                       set('burn_audio_bitrate', event.currentTarget.value)}
-                    class="field"
+                    class="input mt-1.5 w-full"
                   /></label
                 >{/if}
             </fieldset>
@@ -1363,24 +1430,6 @@
   />{/if}
 
 <style>
-  .field {
-    margin-top: 0.4rem;
-    width: 100%;
-    border: 1px solid var(--line);
-    border-radius: 0.7rem;
-    background: var(--paper);
-    padding: 0.65rem 0.75rem;
-    font-weight: 400;
-    min-height: 2.75rem;
-    font-size: 0.9375rem;
-    line-height: 1.4;
-  }
-  .field:hover {
-    border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
-  }
-  select.field {
-    cursor: pointer;
-  }
   .tool {
     display: flex;
     align-items: center;

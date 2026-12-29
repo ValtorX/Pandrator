@@ -26,7 +26,9 @@ from .performance_schemas import (
     PerformanceRenewRequest,
     PerformanceSubmitRequest,
 )
+from .request_errors import error_message, not_found_response
 from .settings_policy import RevisionConflict, adapt_runtime_settings
+from .source_management import ACTIVE_JOB
 
 
 def register_performance_routes(app, context) -> None:
@@ -35,8 +37,8 @@ def register_performance_routes(app, context) -> None:
 
     def failure(error):
         if isinstance(error, KeyError):
-            return guards.error_response(
-                "not_found", "Session, performance plan or batch not found.", 404
+            return not_found_response(
+                error, "Project, performance plan or batch not found.", guards.error_response
             )
         if isinstance(error, RevisionConflict):
             return guards.error_response("revision_conflict", str(error), 409)
@@ -44,7 +46,7 @@ def register_performance_routes(app, context) -> None:
             return guards.error_response(
                 error.code, str(error), 409, {"retryable": error.retryable}
             )
-        return guards.error_response("validation_error", str(error), 422)
+        return guards.error_response("validation_error", error_message(error), 422)
 
     def paging():
         offset, limit = (
@@ -154,12 +156,7 @@ def register_performance_routes(app, context) -> None:
     def enqueue(session, plan):
         plans._assert_current(session, plan, editable=True)
         existing = session.get(m.Job, plan.job_id) if plan.job_id else None
-        if existing and existing.status in {
-            "queued",
-            "running",
-            "retrying",
-            "cancelling",
-        }:
+        if existing and existing.status in ACTIVE_JOB:
             raise RevisionConflict(
                 "Performance analysis is already queued or running for this draft."
             )

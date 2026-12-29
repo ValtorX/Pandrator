@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -24,30 +22,12 @@ from ..media_input_policy import (
     media_work_timeout_seconds,
 )
 from .models import AudioAlignmentBlock
-from .srt_utils import parse_srt
 
 logger = logging.getLogger(__name__)
 
 
 class AudioSyncError(RuntimeError):
     """Raised when native dubbing audio synchronization cannot complete."""
-
-
-@dataclass(frozen=True)
-class AudioMixResult:
-    output_video_path: str = ""
-    original_audio_path: str = ""
-    amplified_dubbed_audio_path: str = ""
-    mixed_audio_path: str = ""
-
-
-@dataclass(frozen=True)
-class AudioSyncResult:
-    output_video_path: str = ""
-    aligned_audio_path: str = ""
-    original_audio_path: str = ""
-    amplified_dubbed_audio_path: str = ""
-    mixed_audio_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,13 +38,6 @@ class AudioAlignmentAdjustment:
     drift_ms: int
     start_delay_ms: int
     speed_factor: float
-
-
-def _coerce_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
 
 
 #: Gentle slowdown floor: speech is never stretched slower than this factor.
@@ -302,131 +275,6 @@ def _trim_block_wav(source: Path, destination: Path) -> tuple[Path, int, int]:
     return destination, lead_cut_ms, tail_cut_ms
 
 
-def _load_speech_blocks(speech_blocks_file: str | os.PathLike[str]) -> list[dict[str, Any]]:
-    with Path(speech_blocks_file).open("r", encoding="utf-8-sig") as handle:
-        payload = json.load(handle)
-    if not isinstance(payload, list):
-        raise ValueError("Speech blocks JSON must contain a list.")
-    return [item for item in payload if isinstance(item, dict)]
-
-
-def _sentence_sort_key(path: Path) -> tuple[int, str]:
-    match = re.search(r"_(\d+)\.wav$", path.name, re.IGNORECASE)
-    if match:
-        return int(match.group(1)), path.name.lower()
-    return 10**9, path.name.lower()
-
-
-def match_sentence_wav_files(
-    sentence_wavs_dir: str | os.PathLike[str],
-    block_number: str | int,
-) -> list[Path]:
-    wavs_dir = Path(sentence_wavs_dir)
-    if not wavs_dir.is_dir():
-        return []
-
-    normalized_number = str(block_number or "").strip()
-    block_int = _coerce_int(normalized_number, -1)
-    accepted_suffixes = {f"_{normalized_number}.wav"}
-    if block_int >= 0:
-        accepted_suffixes.update(
-            {
-                f"_{block_int}.wav",
-                f"_{block_int:04d}.wav",
-            }
-        )
-
-    matches = [
-        path
-        for path in wavs_dir.iterdir()
-        if path.is_file()
-        and path.suffix.lower() == ".wav"
-        and any(path.name.lower().endswith(suffix.lower()) for suffix in accepted_suffixes)
-    ]
-    return sorted(matches, key=_sentence_sort_key)
-
-
-def create_alignment_blocks(
-    srt_file: str | os.PathLike[str],
-    speech_blocks_file: str | os.PathLike[str],
-    sentence_wavs_dir: str | os.PathLike[str],
-) -> list[AudioAlignmentBlock]:
-    with Path(srt_file).open("r", encoding="utf-8-sig") as handle:
-        subtitles = parse_srt(handle.read())
-    if not subtitles:
-        raise ValueError(f"No subtitles found in {srt_file}.")
-
-    subtitles_by_index = {segment.index: segment for segment in subtitles}
-    speech_blocks = _load_speech_blocks(speech_blocks_file)
-    alignment_blocks: list[AudioAlignmentBlock] = []
-    alignment_group_by_number: dict[str, str] = {}
-    invalid_blocks: list[str] = []
-
-    for block in speech_blocks:
-        subtitle_ids = [_coerce_int(value, -1) for value in list(block.get("subtitles") or [])]
-        block_subtitles = sorted(
-            {
-                subtitle_id: subtitles_by_index[subtitle_id]
-                for subtitle_id in subtitle_ids
-                if subtitle_id in subtitles_by_index
-            }.values(),
-            key=lambda item: (item.start_ms, item.end_ms, item.index),
-        )
-        if not block_subtitles:
-            invalid_blocks.append(f"{block.get('number') or '?'} (no matching subtitle cues)")
-            continue
-
-        block_number = str(block.get("number") or "").strip()
-        wav_files = match_sentence_wav_files(sentence_wavs_dir, block_number)
-        if not wav_files:
-            invalid_blocks.append(f"{block_number or '?'} (no generated audio)")
-            continue
-        new_block = AudioAlignmentBlock(
-            number=block_number,
-            text=str(block.get("text") or ""),
-            start_ms=block_subtitles[0].start_ms,
-            end_ms=block_subtitles[-1].end_ms,
-            audio_files=wav_files,
-            subtitles=[segment.index for segment in block_subtitles],
-        )
-
-        alignment_blocks.append(new_block)
-        alignment_group_by_number[block_number] = str(
-            block.get("alignment_group") or ""
-        ).strip()
-
-    if invalid_blocks:
-        raise AudioSyncError("Cannot synchronize incomplete speech blocks: " + ", ".join(invalid_blocks))
-    if not alignment_blocks:
-        raise ValueError("No alignment blocks could be created from the selected subtitles and speech blocks.")
-    alignment_blocks.sort(key=lambda item: (item.start_ms, item.end_ms, item.number))
-    merged: list[AudioAlignmentBlock] = []
-    previous_group = ""
-    for block in alignment_blocks:
-        group = alignment_group_by_number.get(block.number, "")
-        same_explicit_group = bool(merged and group and group == previous_group)
-        legacy_shared_boundary = bool(
-            merged
-            and not group
-            and not previous_group
-            and merged[-1].subtitles[-1:] == block.subtitles[:1]
-        )
-        if same_explicit_group or legacy_shared_boundary:
-            previous = merged[-1]
-            merged[-1] = AudioAlignmentBlock(
-                number=f"{previous.number}-{block.number}",
-                text=f"{previous.text} {block.text}".strip(),
-                start_ms=previous.start_ms,
-                end_ms=max(previous.end_ms, block.end_ms),
-                audio_files=[*previous.audio_files, *block.audio_files],
-                subtitles=sorted(set([*previous.subtitles, *block.subtitles])),
-            )
-        else:
-            merged.append(block)
-        previous_group = group
-    return merged
-
-
 def _atempo_filter_chain(factor: float) -> str:
     filters: list[str] = []
     remaining = float(factor)
@@ -442,49 +290,6 @@ def _atempo_filter_chain(factor: float) -> str:
     if abs(remaining - 1.0) > 0.0001:
         filters.append(f"atempo={remaining:.6f}")
     return ",".join(filters)
-
-
-def _speed_up_audio_segment(
-    audio_segment: Any,
-    factor: float,
-    temp_dir: Path,
-    *,
-    ffmpeg_executable: str,
-    run_func: Callable[..., Any],
-) -> Any:
-    filter_chain = _atempo_filter_chain(factor)
-    if not filter_chain:
-        return audio_segment
-
-    from pydub import AudioSegment
-
-    temp_input = temp_dir / "temp_speedup_input.wav"
-    temp_output = temp_dir / "temp_speedup_output.wav"
-    try:
-        audio_segment.export(temp_input, format="wav")
-        run_func(
-            [
-                ffmpeg_executable,
-                *LOCAL_MEDIA_INPUT_OPTIONS,
-                "-i",
-                str(temp_input),
-                "-af",
-                filter_chain,
-                "-y",
-                str(temp_output),
-            ],
-            check=True,
-            capture_output=True,
-            timeout=media_work_timeout_seconds(len(audio_segment) / 1000),
-        )
-        return AudioSegment.from_wav(temp_output)
-    finally:
-        for path in (temp_input, temp_output):
-            if path.exists():
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
 
 
 def alignment_adjustment(
@@ -561,6 +366,25 @@ def alignment_adjustment(
     )
 
 
+def _streaming_audio_frames(path: Path) -> tuple[int, int] | None:
+    try:
+        with wave.open(str(path), "rb") as reader:
+            return reader.getnframes(), reader.getframerate()
+    except (EOFError, OSError, wave.Error):
+        return None
+
+
+def _processed_frames_and_ms(path: Path, sample_rate_hz: int) -> tuple[int, int]:
+    """Exact written frame count and its rounded millisecond equivalent."""
+
+    measured = _streaming_audio_frames(path)
+    if measured is not None and measured[1] == sample_rate_hz:
+        frames = measured[0]
+    else:
+        frames = int(round(_streaming_audio_duration_ms(path) * sample_rate_hz / 1000))
+    return frames, int(round(frames * 1000 / sample_rate_hz))
+
+
 def _streaming_audio_duration_ms(path: Path) -> int:
     from pandrator.web.audio_assembly import pcm_duration_ms
     from pandrator.web.media_process import probe_audio_stream
@@ -578,10 +402,13 @@ def _speed_up_wav_streaming(
     *,
     sample_rate_hz: int,
     channels: int,
-    ffmpeg_executable: str,
+    ffmpeg_executable: str | None = None,
     cancel_event: threading.Event | None,
 ) -> None:
-    from pandrator.web.media_process import run_media_process
+    from pandrator.web.media_process import (
+        resolve_ffmpeg_executable,
+        run_media_process,
+    )
 
     filter_chain = _atempo_filter_chain(factor)
     if not filter_chain:
@@ -589,7 +416,7 @@ def _speed_up_wav_streaming(
         return
     run_media_process(
         [
-            ffmpeg_executable,
+            resolve_ffmpeg_executable(ffmpeg_executable),
             "-nostdin",
             "-hide_banner",
             "-loglevel",
@@ -614,6 +441,7 @@ def _speed_up_wav_streaming(
             str(destination),
         ],
         cancel_event=cancel_event,
+        timeout_seconds=media_work_timeout_seconds(None),
     )
 
 
@@ -631,6 +459,8 @@ def _align_audio_blocks_streaming(
     allow_slowdown: bool = True,
     min_block_gap_ms: int = DEFAULT_MIN_BLOCK_GAP_MS,
     trim_silence: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+    speech_frames: list[tuple[int, int]] | None = None,
 ) -> str:
     from pandrator.web.audio_assembly import (
         AudioAssemblyPart,
@@ -660,6 +490,7 @@ def _align_audio_blocks_streaming(
     maximum_speed = min(4.0, max(1.0, float(speed_up_percent) / 100.0))
     sentence_gap = max(0, min(5000, int(sentence_gap_ms)))
     block_gap = max(0, min(5000, int(min_block_gap_ms)))
+    current_frame = 0
     current_time = 0
     alignment_details: list[dict[str, Any]] = []
     destination = Path(output_path) if output_path else session_path / "aligned_audio.wav"
@@ -691,7 +522,6 @@ def _align_audio_blocks_streaming(
             block_result = assemble_audio_plan(
                 block_plan,
                 block_path,
-                backend="streaming",
                 work_dir=temporary_path,
                 ffmpeg_executable=ffmpeg_executable,
                 cancel_event=cancel_event,
@@ -705,7 +535,9 @@ def _align_audio_blocks_streaming(
                     temporary_path / f"block-{index + 1:06d}-trimmed.wav",
                 )
                 if trimmed_lead_ms or trimmed_tail_ms:
-                    original_audio_duration = _streaming_audio_duration_ms(block_path)
+                    original_audio_duration = _processed_frames_and_ms(
+                        block_path, sample_rate_hz
+                    )[1]
             if original_audio_duration <= 0:
                 raise AudioSyncError(
                     f"Speech block {block.number} contains no audible generated audio."
@@ -722,8 +554,10 @@ def _align_audio_blocks_streaming(
             window_duration = slot_end_ms - block_start_ms
             effective_gap = block_gap if index < len(ordered_blocks) - 1 else 0
             speech_window_duration = max(1, int(block.end_ms) - int(block.start_ms))
-            initial_silence_ms = max(0, block_start_ms - current_time)
-            current_time += initial_silence_ms
+            block_start_frame = round(block_start_ms * sample_rate_hz / 1000)
+            initial_silence_frames = max(0, block_start_frame - current_frame)
+            current_frame += initial_silence_frames
+            current_time = int(round(current_frame * 1000 / sample_rate_hz))
             drift_at_start = max(0, current_time - block_start_ms)
             adjustment = alignment_adjustment(
                 original_audio_duration,
@@ -756,7 +590,9 @@ def _align_audio_blocks_streaming(
                         cancel_event=cancel_event,
                     )
                     processed_path = candidate
-                    processed_duration = _streaming_audio_duration_ms(candidate)
+                    _processed_frames, processed_duration = _processed_frames_and_ms(
+                        candidate, sample_rate_hz
+                    )
                     if (
                         processed_duration <= adjustment.available_ms
                         or applied_speed >= maximum_speed - 0.0001
@@ -781,7 +617,9 @@ def _align_audio_blocks_streaming(
                     ffmpeg_executable=ffmpeg_executable,
                     cancel_event=cancel_event,
                 )
-                candidate_duration = _streaming_audio_duration_ms(candidate)
+                _candidate_frames, candidate_duration = _processed_frames_and_ms(
+                    candidate, sample_rate_hz
+                )
                 speech_limit = min(
                     adjustment.available_ms,
                     max(0, speech_window_duration - adjustment.drift_ms),
@@ -793,14 +631,27 @@ def _align_audio_blocks_streaming(
                     applied_speed = 1.0
                     processed_duration = original_audio_duration
 
-            silence_before_ms = initial_silence_ms + adjustment.start_delay_ms
-            # Absolute placement of this block's processed speech in the
-            # output timeline, after start delay and accumulated drift.
-            speech_start_ms = current_time + adjustment.start_delay_ms
-            current_time += adjustment.start_delay_ms + processed_duration
-            speech_end_ms = current_time
-            silence_after_ms = max(effective_gap, slot_end_ms - current_time)
-            current_time += silence_after_ms
+            processed_frames, processed_duration = _processed_frames_and_ms(
+                processed_path, sample_rate_hz
+            )
+            delay_frames = round(adjustment.start_delay_ms * sample_rate_hz / 1000)
+            silence_before_frames = initial_silence_frames + delay_frames
+            silence_before_ms = int(round(silence_before_frames * 1000 / sample_rate_hz))
+            # Absolute placement in frames: the file is written sample by
+            # sample, while a millisecond sum rounds up for every trimmed or
+            # sped-up take and would drift ahead of the captions on a long film.
+            speech_start_frame = current_frame + delay_frames
+            speech_end_frame = speech_start_frame + processed_frames
+            speech_start_ms = int(round(speech_start_frame * 1000 / sample_rate_hz))
+            speech_end_ms = int(round(speech_end_frame * 1000 / sample_rate_hz))
+            slot_end_frame = round(slot_end_ms * sample_rate_hz / 1000)
+            effective_gap_frames = round(effective_gap * sample_rate_hz / 1000)
+            silence_after_frames = max(
+                effective_gap_frames, slot_end_frame - speech_end_frame
+            )
+            silence_after_ms = int(round(silence_after_frames * 1000 / sample_rate_hz))
+            current_frame = speech_end_frame + silence_after_frames
+            current_time = int(round(current_frame * 1000 / sample_rate_hz))
             drift_after_ms = max(0, current_time - slot_end_ms)
             effective_speed = original_audio_duration / max(1, processed_duration)
             aligned_parts.append(
@@ -843,6 +694,8 @@ def _align_audio_blocks_streaming(
                 drift_at_start,
                 drift_after_ms,
             )
+            if progress is not None:
+                progress(index + 1, len(ordered_blocks))
 
         final_plan = build_audio_assembly_plan(
             aligned_parts,
@@ -850,14 +703,31 @@ def _align_audio_blocks_streaming(
             sample_rate_hz=sample_rate_hz,
             channels=channels,
         )
-        assemble_audio_plan(
+        result = assemble_audio_plan(
             final_plan,
             destination,
-            backend="streaming",
             work_dir=temporary_path,
             ffmpeg_executable=ffmpeg_executable,
             cancel_event=cancel_event,
         )
+        # Read the diagnostics' speech positions from the frames actually
+        # written, and pass them on so sounds anchored to a passage follow its
+        # voice rather than the subtitle's times.
+        if speech_frames is not None:
+            speech_frames.extend(
+                zip(result.part_start_frames, result.part_end_frames, strict=True)
+            )
+        for index, detail in enumerate(alignment_details):
+            if index >= len(result.part_start_frames):
+                break
+            start_frame = result.part_start_frames[index]
+            end_frame = result.part_end_frames[index]
+            detail["speech_start_ms"] = int(
+                round(start_frame * 1000 / result.sample_rate_hz)
+            )
+            detail["speech_end_ms"] = int(
+                round(end_frame * 1000 / result.sample_rate_hz)
+            )
 
     if diagnostics is not None:
         adjusted = [item for item in alignment_details if item["speed_adjusted"]]
@@ -923,239 +793,30 @@ def align_audio_blocks(
     sentence_gap_ms: int = 100,
     min_block_gap_ms: int = DEFAULT_MIN_BLOCK_GAP_MS,
     ffmpeg_executable: str = "ffmpeg",
-    run_func: Callable[..., Any] = subprocess.run,
     output_path: str | os.PathLike[str] | None = None,
     diagnostics: dict[str, Any] | None = None,
-    backend: str | None = None,
     cancel_event: threading.Event | None = None,
     allow_slowdown: bool = True,
     trim_silence: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+    speech_frames: list[tuple[int, int]] | None = None,
 ) -> str:
-    from pandrator.web.audio_assembly import PYDUB_BACKEND, resolve_assembly_backend
-
-    if (
-        resolve_assembly_backend(backend) != PYDUB_BACKEND
-        and run_func is subprocess.run
-    ):
-        return _align_audio_blocks_streaming(
-            alignment_blocks,
-            session_dir,
-            delay_start_ms=delay_start_ms,
-            speed_up_percent=speed_up_percent,
-            sentence_gap_ms=sentence_gap_ms,
-            min_block_gap_ms=min_block_gap_ms,
-            ffmpeg_executable=ffmpeg_executable,
-            output_path=output_path,
-            diagnostics=diagnostics,
-            cancel_event=cancel_event,
-            allow_slowdown=allow_slowdown,
-            trim_silence=trim_silence,
-        )
-    from pydub import AudioSegment
-
-    session_path = Path(session_dir)
-    session_path.mkdir(parents=True, exist_ok=True)
-    if not alignment_blocks:
-        raise AudioSyncError("No generated speech blocks were supplied for synchronization.")
-    ordered_blocks = sorted(alignment_blocks, key=lambda item: (item.start_ms, item.end_ms, item.number))
-    final_audio = AudioSegment.silent(duration=0)
-    current_time = 0
-    maximum_speed = min(4.0, max(1.0, float(speed_up_percent) / 100.0))
-    sentence_gap = max(0, min(5000, int(sentence_gap_ms)))
-    block_gap = max(0, min(5000, int(min_block_gap_ms)))
-    alignment_details: list[dict[str, Any]] = []
-
-    for index, block in enumerate(ordered_blocks):
-        block_start_ms = max(0, int(block.start_ms))
-        if index < len(ordered_blocks) - 1:
-            slot_end_ms = max(block_start_ms + 1, int(ordered_blocks[index + 1].start_ms))
-        else:
-            slot_end_ms = max(block_start_ms + 1, int(block.end_ms))
-        window_duration = slot_end_ms - block_start_ms
-        effective_gap = block_gap if index < len(ordered_blocks) - 1 else 0
-        speech_window_duration = max(1, int(block.end_ms) - int(block.start_ms))
-
-        if current_time < block_start_ms:
-            final_audio += AudioSegment.silent(duration=block_start_ms - current_time)
-            current_time = block_start_ms
-        drift_at_start = max(0, current_time - block_start_ms)
-        block_audio = AudioSegment.silent(duration=0)
-        for wav_path in block.audio_files:
-            if not wav_path.exists():
-                raise AudioSyncError(f"Speech block {block.number} is missing generated audio: {wav_path.name}")
-            if len(block_audio) > 0:
-                block_audio += AudioSegment.silent(duration=sentence_gap)
-            block_audio += AudioSegment.from_wav(wav_path)
-        trimmed_lead_ms = 0
-        trimmed_tail_ms = 0
-        if trim_silence:
-            trimmed_raw, trimmed_lead_ms, trimmed_tail_ms = _trim_pcm_bytes(
-                block_audio.raw_data or b"",
-                sample_rate=block_audio.frame_rate,
-                channels=block_audio.channels,
-                sample_width=block_audio.sample_width,
-            )
-            if trimmed_lead_ms or trimmed_tail_ms:
-                block_audio = AudioSegment(
-                    data=trimmed_raw,
-                    sample_width=block_audio.sample_width,
-                    frame_rate=block_audio.frame_rate,
-                    channels=block_audio.channels,
-                )
-        original_audio_duration = len(block_audio)
-        if original_audio_duration <= 0:
-            raise AudioSyncError(f"Speech block {block.number} contains no audible generated audio.")
-        adjustment = alignment_adjustment(
-            original_audio_duration,
-            window_duration,
-            drift_at_start,
-            delay_start_ms=delay_start_ms,
-            max_speed_factor=maximum_speed,
-            allow_slowdown=allow_slowdown,
-            speech_window_duration_ms=speech_window_duration,
-            min_block_gap_ms=effective_gap,
-        )
-        processed_audio = block_audio
-        applied_speed = adjustment.speed_factor
-        if original_audio_duration > adjustment.available_ms and applied_speed > 1.0001:
-            with tempfile.TemporaryDirectory(prefix=".sync-", dir=session_path) as temporary:
-                temporary_path = Path(temporary)
-                for _attempt in range(2):
-                    processed_audio = _speed_up_audio_segment(
-                        block_audio,
-                        applied_speed,
-                        temporary_path,
-                        ffmpeg_executable=ffmpeg_executable,
-                        run_func=run_func,
-                    )
-                    if len(processed_audio) <= adjustment.available_ms or applied_speed >= maximum_speed - 0.0001:
-                        break
-                    # FFmpeg works in audio frames, so a theoretically exact
-                    # ratio can still leave a few milliseconds of overrun.
-                    # Recalculate once from the measured output duration.
-                    applied_speed = min(
-                        maximum_speed,
-                        applied_speed * (len(processed_audio) / max(1, adjustment.available_ms - 1)),
-                    )
-        if allow_slowdown and applied_speed < 0.9999:
-            with tempfile.TemporaryDirectory(prefix=".sync-slow-", dir=session_path) as temporary:
-                temporary_path = Path(temporary)
-                processed_candidate = _speed_up_audio_segment(
-                    block_audio,
-                    applied_speed,
-                    temporary_path,
-                    ffmpeg_executable=ffmpeg_executable,
-                    run_func=run_func,
-                )
-            speech_limit = min(
-                adjustment.available_ms,
-                max(0, speech_window_duration - adjustment.drift_ms),
-            )
-            if len(processed_candidate) + adjustment.start_delay_ms <= speech_limit:
-                processed_audio = processed_candidate
-            else:
-                applied_speed = 1.0
-                processed_audio = block_audio
-        if adjustment.start_delay_ms > 0:
-            final_audio += AudioSegment.silent(duration=adjustment.start_delay_ms)
-            current_time += adjustment.start_delay_ms
-        # Absolute placement of this block's processed speech in the output
-        # timeline, after start delay and accumulated drift.
-        speech_start_ms = current_time
-        final_audio += processed_audio
-        current_time += len(processed_audio)
-        speech_end_ms = current_time
-        silence_after_ms = max(effective_gap, slot_end_ms - current_time)
-        if silence_after_ms:
-            final_audio += AudioSegment.silent(duration=silence_after_ms)
-            current_time += silence_after_ms
-        drift_after_ms = max(0, current_time - slot_end_ms)
-        effective_speed = original_audio_duration / max(1, len(processed_audio))
-        alignment_details.append(
-            {
-                "block": block.number,
-                "window_ms": window_duration,
-                "available_ms": adjustment.available_ms,
-                "original_audio_ms": original_audio_duration,
-                "processed_audio_ms": len(processed_audio),
-                "requested_speed_factor": round(applied_speed, 6),
-                "effective_speed_factor": round(effective_speed, 6),
-                "speed_adjusted": effective_speed > 1.0001
-                or (allow_slowdown and effective_speed < 0.9999),
-                "start_delay_ms": adjustment.start_delay_ms,
-                "drift_before_ms": drift_at_start,
-                "drift_after_ms": drift_after_ms,
-                "speech_start_ms": speech_start_ms,
-                "speech_end_ms": speech_end_ms,
-                "min_block_gap_ms": effective_gap,
-                "silence_after_ms": silence_after_ms,
-                "trimmed_lead_ms": trimmed_lead_ms,
-                "trimmed_tail_ms": trimmed_tail_ms,
-            }
-        )
-        logger.info(
-            "Aligned block %s: window=%dms audio=%dms speed=%.3fx delay=%dms drift=%dms -> %dms",
-            block.number,
-            window_duration,
-            original_audio_duration,
-            applied_speed,
-            adjustment.start_delay_ms,
-            drift_at_start,
-            drift_after_ms,
-        )
-
-    destination = Path(output_path) if output_path else session_path / "aligned_audio.wav"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    final_audio.export(destination, format="wav")
-    if diagnostics is not None:
-        adjusted = [item for item in alignment_details if item["speed_adjusted"]]
-        slowed = [item for item in alignment_details if float(item["effective_speed_factor"]) < 0.9999]
-        diagnostics.clear()
-        diagnostics.update(
-            {
-                "mode": "subtitle_timed",
-                "configured_max_speed_factor": maximum_speed,
-                "configured_min_speed_factor": SLOWDOWN_FLOOR if allow_slowdown else 1.0,
-                "configured_max_start_delay_ms": max(0, int(delay_start_ms)),
-                "configured_sentence_gap_ms": sentence_gap,
-                "configured_min_block_gap_ms": block_gap,
-                "block_count": len(alignment_details),
-                "speed_adjusted_block_count": len(adjusted),
-                "slowed_block_count": len(slowed),
-                "silence_trimmed_ms": sum(
-                    int(item["trimmed_lead_ms"]) + int(item["trimmed_tail_ms"])
-                    for item in alignment_details
-                ),
-                "silence_trimmed_block_count": sum(
-                    1
-                    for item in alignment_details
-                    if int(item["trimmed_lead_ms"]) or int(item["trimmed_tail_ms"])
-                ),
-                "max_effective_speed_factor": max(
-                    (float(item["effective_speed_factor"]) for item in alignment_details),
-                    default=1.0,
-                ),
-                "min_effective_speed_factor": min(
-                    (
-                        float(item["effective_speed_factor"])
-                        for item in alignment_details
-                    ),
-                    default=1.0,
-                ),
-                "total_original_audio_ms": sum(int(item["original_audio_ms"]) for item in alignment_details),
-                "total_processed_audio_ms": sum(int(item["processed_audio_ms"]) for item in alignment_details),
-                "final_drift_ms": int(alignment_details[-1]["drift_after_ms"]) if alignment_details else 0,
-                "blocks": alignment_details,
-            }
-        )
-    return str(destination)
-
-
-def parse_ffmpeg_max_volume(stderr_text: str) -> float:
-    match = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", str(stderr_text or ""))
-    if not match:
-        raise ValueError("FFmpeg volume analysis did not contain max_volume.")
-    return float(match.group(1))
+    return _align_audio_blocks_streaming(
+        alignment_blocks,
+        session_dir,
+        delay_start_ms=delay_start_ms,
+        speed_up_percent=speed_up_percent,
+        sentence_gap_ms=sentence_gap_ms,
+        min_block_gap_ms=min_block_gap_ms,
+        ffmpeg_executable=ffmpeg_executable,
+        output_path=output_path,
+        diagnostics=diagnostics,
+        cancel_event=cancel_event,
+        allow_slowdown=allow_slowdown,
+        trim_silence=trim_silence,
+        progress=progress,
+        speech_frames=speech_frames,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1282,145 +943,6 @@ def build_mix_filter_complex(
     return f"{source};{voice};{voice_routing};{mix}"
 
 
-MIX_FILTER_COMPLEX = build_mix_filter_complex()
-
-
-def build_extract_original_audio_command(
-    video_path: str | os.PathLike[str],
-    output_audio_path: str | os.PathLike[str],
-    *,
-    ffmpeg_executable: str = "ffmpeg",
-) -> list[str]:
-    return [
-        ffmpeg_executable,
-        "-y",
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(video_path),
-        "-vn",
-        "-acodec",
-        "pcm_s16le",
-        "-ar",
-        "44100",
-        "-ac",
-        "2",
-        str(output_audio_path),
-    ]
-
-
-def build_volume_analysis_command(
-    audio_path: str | os.PathLike[str],
-    *,
-    ffmpeg_executable: str = "ffmpeg",
-) -> list[str]:
-    return [
-        ffmpeg_executable,
-        "-y",
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(audio_path),
-        "-af",
-        "volumedetect",
-        "-vn",
-        "-sn",
-        "-dn",
-        "-f",
-        "null",
-        os.devnull,
-    ]
-
-
-def build_amplify_audio_command(
-    audio_path: str | os.PathLike[str],
-    output_audio_path: str | os.PathLike[str],
-    amplification_db: float,
-    *,
-    ffmpeg_executable: str = "ffmpeg",
-) -> list[str]:
-    return [
-        ffmpeg_executable,
-        "-y",
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(audio_path),
-        "-af",
-        f"volume={amplification_db}dB",
-        str(output_audio_path),
-    ]
-
-
-def build_normalize_dubbed_audio_command(
-    audio_path: str | os.PathLike[str],
-    output_audio_path: str | os.PathLike[str],
-    *,
-    voice_lufs: float = -16.0,
-    voice_gain_db: float = 0.0,
-    ffmpeg_executable: str = "ffmpeg",
-) -> list[str]:
-    target_lufs = _bounded_float(voice_lufs, -16.0, -30.0, -8.0)
-    voice_gain = _bounded_float(voice_gain_db, 0.0, -30.0, 12.0)
-    return [
-        ffmpeg_executable,
-        "-y",
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(audio_path),
-        "-af",
-        f"loudnorm=I={target_lufs:.1f}:LRA=11:TP=-1.5,volume={voice_gain:.2f}dB,aresample=48000",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        str(output_audio_path),
-    ]
-
-
-def build_mix_audio_command(
-    original_audio_path: str | os.PathLike[str],
-    amplified_dubbed_audio_path: str | os.PathLike[str],
-    mixed_audio_path: str | os.PathLike[str],
-    *,
-    source_gain_db: float = 0.0,
-    voice_gain_db: float = 0.0,
-    voice_lufs: float = -16.0,
-    ducking: str = "strong",
-    attack_ms: int = 25,
-    release_ms: int = 350,
-    normalize_voice: bool = True,
-    output_gain_db: float = 0.0,
-    ffmpeg_executable: str = "ffmpeg",
-) -> list[str]:
-    mix_filter = build_mix_filter_complex(
-        source_gain_db=source_gain_db,
-        voice_gain_db=voice_gain_db,
-        voice_lufs=voice_lufs,
-        ducking=ducking,
-        attack_ms=attack_ms,
-        release_ms=release_ms,
-        normalize_voice=normalize_voice,
-        output_gain_db=output_gain_db,
-    )
-    return [
-        ffmpeg_executable,
-        "-y",
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(original_audio_path),
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(amplified_dubbed_audio_path),
-        "-filter_complex",
-        mix_filter,
-        "-map",
-        "[mixed]",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        str(mixed_audio_path),
-    ]
-
-
 def build_mix_preview_command(
     source_media_path: str | os.PathLike[str],
     dubbed_audio_path: str | os.PathLike[str],
@@ -1480,92 +1002,6 @@ def build_mix_preview_command(
     ]
 
 
-def build_mix_video_audio_command(
-    video_path: str | os.PathLike[str],
-    dubbed_audio_path: str | os.PathLike[str],
-    output_video_path: str | os.PathLike[str],
-    *,
-    source_gain_db: float = 0.0,
-    voice_gain_db: float = 0.0,
-    voice_lufs: float = -16.0,
-    ducking: str = "strong",
-    attack_ms: int = 25,
-    release_ms: int = 350,
-    audio_bitrate: str = "192k",
-    ffmpeg_executable: str = "ffmpeg",
-) -> list[str]:
-    mix_filter = build_mix_filter_complex(
-        source_gain_db=source_gain_db,
-        voice_gain_db=voice_gain_db,
-        voice_lufs=voice_lufs,
-        ducking=ducking,
-        attack_ms=attack_ms,
-        release_ms=release_ms,
-        pad_source=True,
-    )
-    return [
-        ffmpeg_executable,
-        "-y",
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(video_path),
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(dubbed_audio_path),
-        "-filter_complex",
-        mix_filter,
-        "-map",
-        "0:v:0",
-        "-map",
-        "[mixed]",
-        "-map_metadata",
-        "0",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        str(audio_bitrate or "192k"),
-        "-movflags",
-        "+faststart",
-        "-shortest",
-        str(output_video_path),
-    ]
-
-
-def build_mux_mixed_audio_command(
-    video_path: str | os.PathLike[str],
-    mixed_audio_path: str | os.PathLike[str],
-    output_video_path: str | os.PathLike[str],
-    *,
-    ffmpeg_executable: str = "ffmpeg",
-) -> list[str]:
-    return [
-        ffmpeg_executable,
-        "-y",
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(video_path),
-        *LOCAL_MEDIA_INPUT_OPTIONS,
-        "-i",
-        str(mixed_audio_path),
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-map_metadata",
-        "0",
-        "-movflags",
-        "+faststart",
-        "-shortest",
-        str(output_video_path),
-    ]
-
-
 def media_has_audio_stream(
     media_path: str | os.PathLike[str],
     *,
@@ -1597,218 +1033,3 @@ def media_has_audio_stream(
     return bool(str(getattr(result, "stdout", "") or "").strip())
 
 
-def _run_ffmpeg(command: list[str], *, run_func: Callable[..., Any]) -> Any:
-    logger.info("Running FFmpeg command: %s", " ".join(command))
-    return run_func(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-
-
-def mix_audio_tracks_with_result(
-    video_path: str | os.PathLike[str],
-    synced_audio_path: str | os.PathLike[str],
-    session_dir: str | os.PathLike[str],
-    *,
-    source_gain_db: float = 0.0,
-    voice_gain_db: float = 0.0,
-    voice_lufs: float = -16.0,
-    ducking: str = "strong",
-    attack_ms: int = 25,
-    release_ms: int = 350,
-    ffmpeg_executable: str = "ffmpeg",
-    run_func: Callable[..., Any] = subprocess.run,
-) -> AudioMixResult:
-    session_path = Path(session_dir)
-    original_audio_path = session_path / "original_audio.wav"
-    amplified_dubbed_audio_path = session_path / "amplified_dubbed_audio.wav"
-    mixed_audio_path = session_path / "mixed_audio.wav"
-    output_path = session_path / "final_output.mp4"
-
-    _run_ffmpeg(
-        build_extract_original_audio_command(
-            video_path,
-            original_audio_path,
-            ffmpeg_executable=ffmpeg_executable,
-        ),
-        run_func=run_func,
-    )
-    _run_ffmpeg(
-        build_normalize_dubbed_audio_command(
-            synced_audio_path,
-            amplified_dubbed_audio_path,
-            voice_lufs=voice_lufs,
-            voice_gain_db=0.0,
-            ffmpeg_executable=ffmpeg_executable,
-        ),
-        run_func=run_func,
-    )
-    _run_ffmpeg(
-        build_mix_audio_command(
-            original_audio_path,
-            amplified_dubbed_audio_path,
-            mixed_audio_path,
-            source_gain_db=source_gain_db,
-            voice_gain_db=voice_gain_db,
-            voice_lufs=voice_lufs,
-            ducking=ducking,
-            attack_ms=attack_ms,
-            release_ms=release_ms,
-            normalize_voice=False,
-            ffmpeg_executable=ffmpeg_executable,
-        ),
-        run_func=run_func,
-    )
-    _run_ffmpeg(
-        build_mux_mixed_audio_command(
-            video_path,
-            mixed_audio_path,
-            output_path,
-            ffmpeg_executable=ffmpeg_executable,
-        ),
-        run_func=run_func,
-    )
-    return AudioMixResult(
-        output_video_path=str(output_path),
-        original_audio_path=str(original_audio_path),
-        amplified_dubbed_audio_path=str(amplified_dubbed_audio_path),
-        mixed_audio_path=str(mixed_audio_path),
-    )
-
-
-def mix_audio_tracks(
-    video_path: str | os.PathLike[str],
-    synced_audio_path: str | os.PathLike[str],
-    session_dir: str | os.PathLike[str],
-    *,
-    source_gain_db: float = 0.0,
-    voice_gain_db: float = 0.0,
-    voice_lufs: float = -16.0,
-    ducking: str = "strong",
-    attack_ms: int = 25,
-    release_ms: int = 350,
-    ffmpeg_executable: str = "ffmpeg",
-    run_func: Callable[..., Any] = subprocess.run,
-) -> str:
-    return mix_audio_tracks_with_result(
-        video_path,
-        synced_audio_path,
-        session_dir,
-        source_gain_db=source_gain_db,
-        voice_gain_db=voice_gain_db,
-        voice_lufs=voice_lufs,
-        ducking=ducking,
-        attack_ms=attack_ms,
-        release_ms=release_ms,
-        ffmpeg_executable=ffmpeg_executable,
-        run_func=run_func,
-    ).output_video_path
-
-
-def synchronize_audio_video_with_result(
-    session_dir: str | os.PathLike[str],
-    video_file: str | os.PathLike[str],
-    srt_file: str | os.PathLike[str],
-    speech_blocks_file: str | os.PathLike[str],
-    *,
-    sentence_wavs_dir: str | os.PathLike[str] = "",
-    delay_start_ms: int = 2000,
-    speed_up_percent: int = 115,
-    sentence_gap_ms: int = 100,
-    min_block_gap_ms: int = DEFAULT_MIN_BLOCK_GAP_MS,
-    source_gain_db: float = 0.0,
-    voice_gain_db: float = 0.0,
-    voice_lufs: float = -16.0,
-    ducking: str = "strong",
-    attack_ms: int = 25,
-    release_ms: int = 350,
-    ffmpeg_executable: str = "ffmpeg",
-    align_func: Callable[..., str] = align_audio_blocks,
-    mix_func: Callable[..., str | AudioMixResult] = mix_audio_tracks_with_result,
-) -> AudioSyncResult:
-    sentence_wavs_path = Path(sentence_wavs_dir) if sentence_wavs_dir else Path(session_dir) / "Sentence_wavs"
-    alignment_blocks = create_alignment_blocks(
-        srt_file=srt_file,
-        speech_blocks_file=speech_blocks_file,
-        sentence_wavs_dir=sentence_wavs_path,
-    )
-    aligned_audio_path = align_func(
-        alignment_blocks,
-        session_dir,
-        delay_start_ms=delay_start_ms,
-        speed_up_percent=speed_up_percent,
-        sentence_gap_ms=sentence_gap_ms,
-        min_block_gap_ms=min_block_gap_ms,
-        ffmpeg_executable=ffmpeg_executable,
-    )
-    mix_result = mix_func(
-        video_file,
-        aligned_audio_path,
-        session_dir,
-        source_gain_db=source_gain_db,
-        voice_gain_db=voice_gain_db,
-        voice_lufs=voice_lufs,
-        ducking=ducking,
-        attack_ms=attack_ms,
-        release_ms=release_ms,
-        ffmpeg_executable=ffmpeg_executable,
-    )
-    if isinstance(mix_result, AudioMixResult):
-        return AudioSyncResult(
-            output_video_path=mix_result.output_video_path,
-            aligned_audio_path=str(aligned_audio_path),
-            original_audio_path=mix_result.original_audio_path,
-            amplified_dubbed_audio_path=mix_result.amplified_dubbed_audio_path,
-            mixed_audio_path=mix_result.mixed_audio_path,
-        )
-    return AudioSyncResult(
-        output_video_path=str(mix_result),
-        aligned_audio_path=str(aligned_audio_path),
-    )
-
-
-def synchronize_audio_video(
-    session_dir: str | os.PathLike[str],
-    video_file: str | os.PathLike[str],
-    srt_file: str | os.PathLike[str],
-    speech_blocks_file: str | os.PathLike[str],
-    *,
-    sentence_wavs_dir: str | os.PathLike[str] = "",
-    delay_start_ms: int = 2000,
-    speed_up_percent: int = 115,
-    sentence_gap_ms: int = 100,
-    min_block_gap_ms: int = DEFAULT_MIN_BLOCK_GAP_MS,
-    source_gain_db: float = 0.0,
-    voice_gain_db: float = 0.0,
-    voice_lufs: float = -16.0,
-    ducking: str = "strong",
-    attack_ms: int = 25,
-    release_ms: int = 350,
-    ffmpeg_executable: str = "ffmpeg",
-    align_func: Callable[..., str] = align_audio_blocks,
-    mix_func: Callable[..., str | AudioMixResult] = mix_audio_tracks_with_result,
-) -> str:
-    return synchronize_audio_video_with_result(
-        session_dir,
-        video_file,
-        srt_file,
-        speech_blocks_file,
-        sentence_wavs_dir=sentence_wavs_dir,
-        delay_start_ms=delay_start_ms,
-        speed_up_percent=speed_up_percent,
-        sentence_gap_ms=sentence_gap_ms,
-        min_block_gap_ms=min_block_gap_ms,
-        source_gain_db=source_gain_db,
-        voice_gain_db=voice_gain_db,
-        voice_lufs=voice_lufs,
-        ducking=ducking,
-        attack_ms=attack_ms,
-        release_ms=release_ms,
-        ffmpeg_executable=ffmpeg_executable,
-        align_func=align_func,
-        mix_func=mix_func,
-    ).output_video_path

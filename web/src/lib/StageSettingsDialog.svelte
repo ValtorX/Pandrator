@@ -9,13 +9,15 @@
   import TranscriptionStageSettings from './TranscriptionStageSettings.svelte';
   import SourcePassageSettings from './SourcePassageSettings.svelte';
   import GenerationStageSettings from './GenerationStageSettings.svelte';
-  import SubtitleLimitsSummary from './SubtitleLimitsSummary.svelte';
   import {
     TtsSettingsSelection,
     GenerationSettingsActivity
   } from './tts-settings-selection.svelte';
   import { StageSettingsDraft } from './stage-settings-draft.svelte';
+  import { changedSettings, SETTINGS_TOGETHER } from './settings-changes';
+  import UnsavedChangesDialog from './UnsavedChangesDialog.svelte';
   import {
+    isCloudEngine,
     sttLanguageProblem,
     qwenTimedLanguageProblem
   } from './stt-language-policy';
@@ -26,6 +28,7 @@
     unnamedSpeech
   } from './tts-provider-policy';
   import { defaultVoiceForLanguage } from './voice-catalog';
+  import { ApiError } from './api';
   import { errorMessage } from './errors';
   import ChoiceDialog from './ChoiceDialog.svelte';
   import { jobApi, sessionApi } from './domain-api';
@@ -37,7 +40,6 @@
     SessionRecord,
     SettingsPayload,
     SttCatalogue,
-    SubtitleReviewCatalogItem,
     VoiceRecord,
     XttsModel,
     WorkflowStage
@@ -58,7 +60,6 @@
     session,
     outcome,
     workflowStore,
-    stageSettings = $bindable({}),
     error = $bindable(''),
     onrefresh: load,
     onrun: run,
@@ -67,7 +68,6 @@
     session: SessionRecord;
     outcome: OutcomePlan;
     workflowStore: WorkflowStore;
-    stageSettings: Record<string, Record<string, unknown>>;
     error: string;
     onrefresh: (options?: { initial?: boolean }) => Promise<void>;
     onrun: (stage: Stage) => Promise<void>;
@@ -140,6 +140,7 @@
   let narrationSettings = $state<{
     persist: () => Promise<void>;
     validate: () => void;
+    changed: () => boolean;
   }>();
 
   let settingsLoading = $state(false);
@@ -151,7 +152,11 @@
     appState.canManageWorkspace(session?.workspace_id)
   );
 
+  let savedVadModel = $state('silero');
   let settingsBases: Record<string, SettingsPayload> = {};
+  let settingsUnread = $state(false);
+  let openedWith = '';
+  let confirmClose = $state(false);
 
   let stageMessage = $state('');
 
@@ -209,8 +214,6 @@
 
   onDestroy(() => sourcePassages.close());
 
-  let subtitleCatalogItems = $state<SubtitleReviewCatalogItem[]>([]);
-
   let settingsOpening = 0;
 
   let ttsSelectionRequest = 0;
@@ -244,26 +247,6 @@
     }
   }
 
-  async function loadSubtitleCatalog() {
-    try {
-      const response = await sessionApi.subtitleCatalog(session.id);
-      subtitleCatalogItems = response.items.filter((item) =>
-        ['transcription', 'correction'].includes(item.stage)
-      );
-    } catch (caught) {
-      error = errorMessage(caught);
-      subtitleCatalogItems = [];
-    }
-  }
-
-  function subtitleSourceLabel(item: SubtitleReviewCatalogItem) {
-    const stage =
-      item.stage === 'correction' ? 'Corrected subtitles' : 'Transcription';
-    const language = item.language ? ` · ${item.language}` : '';
-    const state = item.state === 'current' ? '' : ' · earlier result';
-    return `${stage} v${item.version}${language}${state}`;
-  }
-
   const normalizeSttEngine = (value: unknown) => {
     const normalized = String(value ?? '').toLowerCase();
     if (['auto', 'automatic', 'parakeet_preferred'].includes(normalized))
@@ -280,7 +263,7 @@
     )
       return azureEngine;
     if (normalized.includes('azure') && normalized.includes('mai'))
-      return 'azure_mai_transcribe_1_5';
+      return 'azure_mai_transcribe_2_5';
     if (normalized.includes('qwen')) return 'qwen3';
     if (normalized.includes('moss')) return 'moss';
     return normalized.includes('parakeet') ? 'parakeet' : 'whisper';
@@ -294,20 +277,14 @@
   );
 
   export async function generationServiceProblem() {
-    let configuredServiceId = String(
-      stageSettings.generate_audio?.tts_service ??
-        stageSettings.generate_audio?.service ??
-        ''
-    ).trim();
-    if (!configuredServiceId) {
-      try {
-        const stored = await sessionApi.settings(session.id, 'tts');
-        configuredServiceId = String(
-          stored.effective?.tts_service ?? stored.effective?.service ?? ''
-        ).trim();
-      } catch {
-        /* the catalogue check below still catches a missing selection */
-      }
+    let configuredServiceId = '';
+    try {
+      const stored = await sessionApi.settings(session.id, 'tts');
+      configuredServiceId = String(
+        stored.effective?.tts_service ?? stored.effective?.service ?? ''
+      ).trim();
+    } catch {
+      /* the catalogue check below still catches a missing selection */
     }
     await loadSpeechCatalogues();
     configuredServiceId ||= draft.ttsService;
@@ -331,8 +308,7 @@
       optimize_tts: 'text',
       clean_source: 'source_cleaning',
       prepare_text: 'text',
-      generate_audio: 'tts',
-      export: 'output'
+      generate_audio: 'tts'
     })[key] ?? 'text';
 
   export async function openSettings(stage: Stage) {
@@ -340,12 +316,14 @@
     error = '';
     settingsMutation++;
     settingsSaving = false;
+    settingsUnread = false;
+    openedWith = '';
     settingsBases = {};
     invalidateSpeechRequests();
     const isCurrent = () => !disposed && opening === settingsOpening;
     ttsSelection.ttsSwitchSource = null;
     ttsSelection.ttsSwitchReviewed = false;
-    if (stage.key === 'export' && session.workflow_kind === 'audiobook') {
+    if (stage.key === 'export') {
       await openFullSettings('output');
       return;
     }
@@ -365,20 +343,17 @@
     ) {
       dependencies.push(loadLlmModels());
     }
-    if (stage.key === 'translate') dependencies.push(loadSubtitleCatalog());
     if (stage.key === 'generate_audio')
       dependencies.push(loadSpeechCatalogues());
     try {
       await Promise.all(dependencies);
       if (!isCurrent()) return;
     } catch (caught) {
-      if (!isCurrent()) return;
-      settingsLoading = false;
-      error = errorMessage(caught);
+      if (isCurrent()) failOpening(caught);
       return;
     }
-    let saved = stageSettings[stage.key] ?? {};
-    let storedSettings: SettingsPayload | null = null;
+    let saved: Record<string, unknown>;
+    let storedSettings: SettingsPayload;
     try {
       const stored = await sessionApi.settings(
         session.id,
@@ -386,13 +361,14 @@
       );
       if (!isCurrent()) return;
       storedSettings = stored;
-      saved = { ...saved, ...stored.effective };
+      saved = { ...stored.effective };
       settingsBases[stageSection(stage.key)] = stored;
-      stageSettings[stage.key] = saved;
-    } catch {
-      /* use stage-local values */
+      if (stage.key === 'transcribe')
+        savedVadModel = String(saved.crispasr_vad_model ?? 'silero');
+    } catch (caught) {
+      if (isCurrent()) failOpening(caught);
+      return;
     }
-    if (!isCurrent()) return;
     draft.targetLanguage = String(
       (stage.key === 'generate_audio'
         ? saved.language
@@ -410,8 +386,9 @@
     );
     draft.model =
       String(
-        saved.model_name ??
-          saved.tts_optimization_model ??
+        (stage.key === 'optimize_tts'
+          ? saved.tts_optimization_model
+          : saved.model_name) ??
           saved[`${stage.key}_model`] ??
           ''
       ).trim() || 'default';
@@ -426,25 +403,10 @@
       saved.web_research_context_fraction ?? 0.8
     );
     draft.backend = String(saved.backend ?? saved.translation_backend ?? 'llm');
-    if (stage.key === 'translate') {
-      const selectedCorrection = snapshot?.stages.find(
-        (item) => item.key === 'correct'
-      )?.selected_artifact_id;
-      const selectedTranscription = snapshot?.stages.find(
-        (item) => item.key === 'transcribe'
-      )?.selected_artifact_id;
-      const requestedSource = String(saved.source_artifact_id ?? '');
-      draft.translationSourceArtifactId =
-        [requestedSource, selectedCorrection, selectedTranscription].find(
-          (artifactId) =>
-            artifactId &&
-            subtitleCatalogItems.some((item) => item.artifact_id === artifactId)
-        ) ?? '';
-    }
     const hasSavedSttModel = Boolean(
-      storedSettings?.override?.stt_engine ||
-      storedSettings?.global?.stt_engine ||
-      stageSettings[stage.key]?.stt_engine
+      storedSettings.override?.stt_engine ||
+      storedSettings.global?.stt_engine ||
+      saved.stt_engine
     );
     const preferredSttEngine = String(
       capabilities?.stt?.default_engine ?? 'auto'
@@ -495,6 +457,7 @@
     draft.sttChunkSeconds = Number(saved.stt_chunk_seconds ?? 0);
     draft.sttChunkOverlap = Number(saved.stt_chunk_overlap_seconds ?? 3);
     draft.sttHotwords = String(saved.stt_hotwords ?? '');
+    draft.tellSpeakersApart = saved.diarization_enabled === true;
     draft.sttTranscribeStyle =
       saved.stt_transcribe_style === 'verbatim' ? 'verbatim' : 'readability';
     draft.sttLidBackend = String(saved.stt_lid_backend ?? 'whisper');
@@ -526,8 +489,10 @@
       subtitleSettingsPayload = subtitlePayload;
       settingsBases.subtitles = subtitlePayload;
       subtitleSettings = subtitleSettingsPayload.effective;
-    } catch {
-      /* Stage snapshots still work when the settings request fails. */
+    } catch (caught) {
+      if (!isCurrent()) return;
+      if (stage.key === 'transcribe') return failOpening(caught);
+      /* The other stages do not store these limits. */
     }
     if (!isCurrent()) return;
     const legacyCustomSubtitleLimits =
@@ -585,7 +550,6 @@
         ? 'faithful'
         : 'publishable';
     draft.instructions = String(saved.instructions ?? '');
-    draft.optimizationPrompt = String(saved.combined_prompt ?? '');
     draft.optimizationConcurrent = Number(saved.llm_concurrent_calls ?? 1);
     const savedTimingContextMode = String(
       saved.timing_context_mode ??
@@ -622,10 +586,6 @@
       ? (saved.llm_tts_annotation_mode as 'dialogue' | 'speakers')
       : 'off';
     draft.speechAnnotationOnly = Boolean(saved.llm_tts_annotation_only);
-    draft.optimizationMultiStage = Boolean(saved.llm_multi_stage ?? false);
-    draft.optimizationFirstPrompt = String(saved.first_prompt ?? '');
-    draft.optimizationSecondPrompt = String(saved.second_prompt ?? '');
-    draft.optimizationThirdPrompt = String(saved.third_prompt ?? '');
     draft.optimizationEnabled = Boolean(
       saved.llm_tts_optimization ??
       (stage.key === 'optimize_tts' ? stage.enabled : false) ??
@@ -647,7 +607,6 @@
         ? saved.epub_image_mode
         : 'descriptions';
     draft.maxIterations = Number(saved.max_iterations ?? 53);
-    draft.splitSentences = Boolean(saved.enable_sentence_splitting ?? true);
     draft.appendSentences = Boolean(saved.enable_sentence_appending ?? true);
     draft.audiobookDialogueFlow =
       saved.audiobook_dialogue_flow === 'off' ? 'off' : 'auto';
@@ -670,8 +629,8 @@
     draft.removeDiacritics = Boolean(saved.remove_diacritics ?? false);
     draft.removeQuotationMarks = Boolean(saved.remove_quotation_marks ?? false);
     const explicitlySelectedServiceId = String(
-      storedSettings?.override?.tts_service ??
-        storedSettings?.override?.service ??
+      storedSettings.override?.tts_service ??
+        storedSettings.override?.service ??
         ''
     ).trim();
     const configuredServiceId = String(
@@ -728,22 +687,6 @@
     draft.ttsConcurrentRequests = Number(saved.tts_concurrent_requests ?? 1);
     draft.ttsMaxAttempts = Number(saved.max_attempts ?? 10);
     draft.ttsRetryTimeoutSeconds = Number(saved.retry_timeout_seconds ?? 900);
-    draft.subtitleMode = String(saved.subtitle_mode ?? 'soft');
-    draft.subtitleSelection = String(saved.subtitle_selection ?? 'dual');
-    draft.audioMode = String(
-      saved.audio_mode ??
-        (session.workflow_kind === 'voiceover' ? 'mixed' : 'preserve')
-    );
-    draft.exportMode = String(
-      saved.export_mode ??
-        (session.workflow_kind === 'subtitles' ? 'subtitles' : 'media')
-    );
-    if (
-      session.workflow_kind === 'subtitles' &&
-      !['subtitles', 'text'].includes(draft.exportMode)
-    )
-      draft.exportMode = 'subtitles';
-    draft.subtitleFormat = String(saved.subtitle_format ?? 'srt');
     if (!isCurrent()) return;
     if (stage.key === 'generate_audio' && ttsSelection.selectedTtsService) {
       draft.ttsService = String(
@@ -793,27 +736,38 @@
         }
       }
     }
+    openedWith = contents(stage);
     settingsLoading = false;
+  }
+
+  function failOpening(caught: unknown) {
+    settingsLoading = false;
+    settingsUnread = true;
+    error = `The saved settings could not be read. ${errorMessage(caught)}`;
+  }
+
+  function changedIn(
+    section: string,
+    value: Record<string, unknown>,
+    stored: SettingsPayload
+  ) {
+    return changedSettings(value, stored.effective, SETTINGS_TOGETHER[section]);
   }
 
   async function persistSection(
     section: string,
     value: Record<string, unknown>,
-    base?: SettingsPayload
+    stored: SettingsPayload
   ) {
-    const stored = base ?? (await sessionApi.settings(session.id, section));
-    if (section === 'stt') {
-      return sessionApi.patchSettings(
-        session.id,
-        section,
-        stored.revision,
-        value
-      );
-    }
-    return sessionApi.saveSettings(session.id, section, stored.revision, {
-      ...stored.override,
-      ...value
-    });
+    const changed = changedIn(section, value, stored);
+    // Saving the speech settings also keeps a copy of the chosen voice.
+    if (section !== 'tts' && !Object.keys(changed).length) return stored;
+    return sessionApi.patchSettings(
+      session.id,
+      section,
+      stored.revision,
+      changed
+    );
   }
 
   async function persistDefaultSection(
@@ -881,8 +835,25 @@
     activity.refreshingTtsServices = false;
   }
 
+  /** What the window would store now, to tell whether anything was changed. */
+  const contents = (stage: Stage) =>
+    JSON.stringify([stageSectionUpdates(stage), draft.instructions]);
+
+  /** Escape and a click beside the window: nothing typed is lost by accident. */
+  function leaveStageSettings() {
+    if (settingsSaving) return;
+    if (
+      settingsStage &&
+      openedWith &&
+      (contents(settingsStage) !== openedWith || narrationSettings?.changed())
+    )
+      confirmClose = true;
+    else closeStageSettings();
+  }
+
   function closeStageSettings() {
     confirmRevert = false;
+    confirmClose = false;
     settingsOpening++;
     settingsMutation++;
     settingsSaving = false;
@@ -1044,6 +1015,8 @@
       activity.xttsModelUploadMessage = '';
       return;
     }
+    const opening = settingsOpening;
+    const isCurrent = () => !disposed && opening === settingsOpening;
     activity.uploadingXttsModel = true;
     activity.xttsModelUploadProgress = 0;
     activity.xttsModelUploadPhase = 'transferring';
@@ -1064,8 +1037,10 @@
         },
         speechCatalogues.catalogue.workspace_id
       );
+      if (!isCurrent()) return;
       await loadSpeechCatalogues(true, true);
       await loadXttsModels();
+      if (!isCurrent()) return;
       const xttsService = speechCatalogues.catalogue.services.find(
         (service) => String(service.id).toLowerCase() === 'xtts'
       );
@@ -1080,7 +1055,11 @@
       activity.xttsModelFiles = [];
       activity.xttsModelUploadMessage = `Installed ${uploaded.id} (${(uploaded.bytes / (1024 * 1024)).toFixed(1)} MB) and selected it for this generation.`;
     } catch (caught) {
-      activity.xttsModelUploadError = errorMessage(caught);
+      activity.xttsModelUploadError =
+        errorMessage(caught) +
+        (caught instanceof ApiError && caught.code === 'network_error'
+          ? ' The Pandrator Manager has the logs of XTTS.'
+          : '');
       activity.xttsModelUploadMessage = '';
     } finally {
       activity.uploadingXttsModel = false;
@@ -1317,16 +1296,29 @@
     voiceLibraryOpen = true;
   }
 
-  async function usePublishedVoice(providerVoiceId: string) {
-    draft.voiceName = providerVoiceId;
+  async function usePublishedVoice(
+    providerVoiceId: string,
+    from?: { service_id: string; model?: string | null }
+  ) {
     voiceLibraryOpen = false;
+    if (from && from.service_id !== ttsSelection.selectedTtsServiceId) {
+      const name =
+        speechCatalogues.catalogue.services.find(
+          (service) => service.id === from.service_id
+        )?.name ?? from.service_id;
+      error = `This voice belongs to ${name}. Choose that service first, then the voice.`;
+      return;
+    }
+    if (from?.model && ttsSelection.ttsModels.includes(from.model))
+      draft.ttsModel = from.model;
+    draft.voiceName = providerVoiceId;
     const isCurrent = captureTtsSelection();
     await loadSpeechCatalogues(true, true);
     if (isCurrent()) draft.voiceName = providerVoiceId;
   }
 
   async function waitForVoiceJob(id: string) {
-    for (let attempt = 0; attempt < 240; attempt += 1) {
+    for (let attempt = 0; attempt < 240 && !disposed; attempt += 1) {
       const job = await jobApi.get(id);
       if (job.status === 'succeeded') return job;
       if (['failed', 'canceled', 'interrupted'].includes(job.status))
@@ -1485,14 +1477,16 @@
   }
 
   function stageSectionUpdates(
-    key: string
+    stage: Stage
   ): { section: string; value: Record<string, unknown> }[] {
+    const key = stage.key;
+    const shown = shownValues(stage);
     if (key === 'transcribe') {
       const updates: { section: string; value: Record<string, unknown> }[] = [
         {
           section: 'stt',
           value: Object.fromEntries(
-            Object.entries(stageSettings[key]).filter(
+            Object.entries(shown).filter(
               ([field]) =>
                 field !== 'original_language' && !field.startsWith('subtitle_')
             )
@@ -1558,7 +1552,6 @@
             model_name: draft.model === 'default' ? '' : draft.model,
             reasoning_effort: draft.reasoningEffort,
             instructions: draft.instructions,
-            source_artifact_id: draft.translationSourceArtifactId,
             llm_concurrent_calls: draft.optimizationConcurrent,
             char_limit: draft.correctionBatchCharLimit,
             max_segments_per_batch: draft.correctionBatchSegmentLimit,
@@ -1580,7 +1573,6 @@
           section: 'text',
           value: {
             llm_tts_optimization: draft.optimizationEnabled,
-            llm_processing_enabled: draft.optimizationEnabled,
             llm_tts_document_optimization: draft.documentOptimizationEnabled,
             tts_optimization_model:
               draft.model === 'default' ? '' : draft.model,
@@ -1589,16 +1581,11 @@
             llm_tts_annotation_only: draft.speechAnnotationOnly,
             llm_tts_batch_size: draft.optimizationBatchSize,
             llm_tts_document_batch_size: draft.documentOptimizationBatchSize,
-            llm_concurrent_calls: draft.optimizationConcurrent,
-            llm_multi_stage: draft.optimizationMultiStage,
-            combined_prompt: draft.optimizationPrompt,
-            first_prompt: draft.optimizationFirstPrompt,
-            second_prompt: draft.optimizationSecondPrompt,
-            third_prompt: draft.optimizationThirdPrompt
+            llm_concurrent_calls: draft.optimizationConcurrent
           }
         }
       ];
-    return [{ section: stageSection(key), value: stageSettings[key] }];
+    return [{ section: stageSection(key), value: shown }];
   }
 
   /**
@@ -1606,11 +1593,7 @@
    * who speaks, the speech blocks and the prompts of another stage must stay.
    */
   function shownSectionKeys(stage: Stage) {
-    // Only the names are needed here. What is typed in the window must not
-    // reach the next run when the revert fails.
-    const before = stageSettings[stage.key];
-    captureStageSettings(stage);
-    const shown = stageSectionUpdates(stage.key).map(({ section, value }) => ({
+    return stageSectionUpdates(stage).map(({ section, value }) => ({
       section,
       keys: [
         ...Object.keys(value),
@@ -1620,9 +1603,13 @@
           : [])
       ]
     }));
-    if (before) stageSettings[stage.key] = before;
-    else delete stageSettings[stage.key];
-    return shown;
+  }
+
+  /** The passages can be read a second time, long after the rest. */
+  function basesForSaving() {
+    if (sourcePassages.settingsPayload)
+      settingsBases.source_passages ??= sourcePassages.settingsPayload;
+    return settingsBases;
   }
 
   async function revertStageToDefaults() {
@@ -1630,7 +1617,7 @@
     if (!settingsStage || settingsLoading || settingsSaving) return;
     const stage = settingsStage;
     const updates = shownSectionKeys(stage);
-    const bases = settingsBases;
+    const bases = basesForSaving();
     const opening = settingsOpening;
     const mutation = ++settingsMutation;
     const isCurrent = () =>
@@ -1654,9 +1641,6 @@
         if (isCurrent()) settingsBases[update.section] = saved;
       }
       if (!isCurrent()) return;
-      const next = { ...stageSettings };
-      delete next[stage.key];
-      stageSettings = next;
       await openSettings(stage);
       if (
         !disposed &&
@@ -1672,14 +1656,15 @@
     }
   }
 
-  function captureStageSettings(stage: Stage) {
+  /** What this window shows now, under the names a stage has for it. */
+  function shownValues(stage: Stage): Record<string, unknown> {
     const key = stage.key;
     const common = {
       model_name: draft.model === 'default' ? '' : draft.model,
       [`${key}_model`]: draft.model
     };
     if (key === 'transcribe')
-      stageSettings[key] = {
+      return {
         stt_engine: draft.sttEngine,
         qwen_asr_model: draft.qwenAsrModel,
         qwen_asr_chunk_mode: draft.qwenChunkMode,
@@ -1700,6 +1685,10 @@
           draft.sttEngine === 'moss' ? 0 : draft.sttChunkSeconds,
         stt_chunk_overlap_seconds: draft.sttChunkOverlap,
         stt_hotwords: draft.sttHotwords,
+        // Hidden for a cloud engine, which refuses it.
+        diarization_enabled:
+          draft.tellSpeakersApart &&
+          !isCloudEngine(draft.sttEngine, sttCatalogue),
         stt_transcribe_style: draft.sttTranscribeStyle,
         stt_lid_backend: draft.sttLidBackend,
         stt_beam_size: draft.sttBeamSize,
@@ -1729,8 +1718,8 @@
         subtitle_sentence_boundary_threshold:
           draft.subtitleSentenceBoundaryThreshold
       };
-    else if (key === 'correct')
-      stageSettings[key] = {
+    if (key === 'correct')
+      return {
         ...common,
         reasoning_effort: draft.reasoningEffort,
         correction_style: draft.correctionStyle,
@@ -1748,12 +1737,11 @@
         web_research_mode: draft.webResearchMode,
         web_research_context_fraction: draft.webResearchContextFraction
       };
-    else if (key === 'translate')
-      stageSettings[key] = {
+    if (key === 'translate')
+      return {
         ...common,
         translation_backend: draft.backend,
         target_language: draft.targetLanguage,
-        source_artifact_id: draft.translationSourceArtifactId,
         reasoning_effort: draft.reasoningEffort,
         instructions: draft.instructions,
         llm_concurrent_calls: draft.optimizationConcurrent,
@@ -1769,7 +1757,7 @@
         web_research_mode: draft.webResearchMode,
         web_research_context_fraction: draft.webResearchContextFraction
       };
-    else if (key === 'optimize_tts') {
+    if (key === 'optimize_tts') {
       const enabled = Boolean(stage.enabled);
       if (draft.speechAnnotationMode !== 'off')
         draft.optimizationTiming = 'document';
@@ -1777,7 +1765,7 @@
         enabled && draft.optimizationTiming === 'generation';
       draft.documentOptimizationEnabled =
         enabled && draft.optimizationTiming === 'document';
-      stageSettings[key] = {
+      return {
         ...common,
         llm_tts_optimization: draft.optimizationEnabled,
         llm_tts_document_optimization: draft.documentOptimizationEnabled,
@@ -1789,24 +1777,19 @@
             ? draft.documentOptimizationBatchSize
             : draft.optimizationBatchSize,
         llm_tts_document_batch_size: draft.documentOptimizationBatchSize,
-        combined_prompt: draft.optimizationPrompt,
-        llm_concurrent_calls: draft.optimizationConcurrent,
-        llm_multi_stage: draft.optimizationMultiStage,
-        first_prompt: draft.optimizationFirstPrompt,
-        second_prompt: draft.optimizationSecondPrompt,
-        third_prompt: draft.optimizationThirdPrompt
+        llm_concurrent_calls: draft.optimizationConcurrent
       };
-    } else if (key === 'clean_source')
-      stageSettings[key] = {
+    }
+    if (key === 'clean_source')
+      return {
         ...common,
         agentic: draft.agentic,
         epub_table_mode: draft.epubTableMode,
         epub_image_mode: draft.epubImageMode,
         max_iterations: draft.maxIterations
       };
-    else if (key === 'prepare_text')
-      stageSettings[key] = {
-        enable_sentence_splitting: draft.splitSentences,
+    if (key === 'prepare_text')
+      return {
         enable_sentence_appending: draft.appendSentences,
         audiobook_dialogue_flow: draft.audiobookDialogueFlow,
         max_sentence_length: draft.maxSentenceLength,
@@ -1820,8 +1803,8 @@
         remove_diacritics: draft.removeDiacritics,
         remove_quotation_marks: draft.removeQuotationMarks
       };
-    else if (key === 'generate_audio')
-      stageSettings[key] = {
+    if (key === 'generate_audio')
+      return {
         tts_service: draft.ttsService,
         service: draft.ttsService,
         model: draft.ttsModel,
@@ -1855,47 +1838,28 @@
         language: draft.targetLanguage,
         target_language: draft.targetLanguage
       };
-    else if (key === 'export')
-      stageSettings[key] = {
-        export_mode: draft.exportMode,
-        subtitle_format: draft.subtitleFormat,
-        subtitle_mode: draft.subtitleMode,
-        subtitle_selection: draft.subtitleSelection,
-        audio_mode: draft.audioMode,
-        subtitle_language_defaults: draft.subtitleLanguageDefaults,
-        subtitle_max_chars_per_line: draft.subtitleChars,
-        subtitle_max_lines: draft.subtitleLines,
-        subtitle_min_duration_ms: draft.subtitleMinDuration,
-        subtitle_max_duration_ms: draft.subtitleMaxDuration,
-        subtitle_max_cps: draft.subtitleCps,
-        subtitle_min_gap_ms: draft.subtitleMinGap,
-        subtitle_phrase_gap_ms: draft.subtitlePhraseGap,
-        subtitle_hard_gap_ms: draft.subtitleHardGap,
-        subtitle_sentence_boundary_threshold:
-          draft.subtitleSentenceBoundaryThreshold
-      };
-    else stageSettings[key] = common;
+    return common;
   }
 
   async function openFullSettingsFromStage() {
     if (!settingsStage) return;
     const stage = settingsStage;
-    captureStageSettings(stage);
     const section = stageSection(stage.key);
-    const draft = stageSectionUpdates(stage.key).find(
-      (update) => update.section === section
-    )?.value;
-    await openFullSettings(section, draft ?? stageSettings[stage.key]);
+    const shown =
+      stageSectionUpdates(stage).find((update) => update.section === section)
+        ?.value ?? shownValues(stage);
+    const stored = settingsBases[section];
+    await openFullSettings(
+      section,
+      stored ? changedIn(section, shown, stored) : shown
+    );
   }
 
-  async function syncStageAfterFullSettings(payload: SettingsPayload) {
-    if (!settingsStage) return;
-    const stage = settingsStage;
-    stageSettings[stage.key] = {
-      ...(stageSettings[stage.key] ?? {}),
-      ...(payload.effective ?? {})
-    };
-    await openSettings(stage);
+  async function syncStageAfterFullSettings() {
+    if (settingsStage) return openSettings(settingsStage);
+    // The export settings have no dialog of their own to come back to.
+    notifySessionFlowChange(session.id);
+    await load();
   }
 
   function closeFullSettings() {
@@ -2001,14 +1965,6 @@
       return;
     }
     if (
-      mode === 'session' &&
-      key === 'translate' &&
-      !draft.translationSourceArtifactId
-    ) {
-      error = 'Choose the exact transcription or correction to translate.';
-      return;
-    }
-    if (
       (key === 'transcribe' || key === 'correct') &&
       sourcePassages.customized &&
       !sourcePassages.valid
@@ -2016,18 +1972,11 @@
       error = 'Correct the highlighted source-passage values before saving.';
       return;
     }
-    captureStageSettings(settingsStage);
-    const updates = stageSectionUpdates(key).map((update) => {
-      if (mode !== 'defaults' || key !== 'translate') return update;
-      const value = { ...update.value };
-      delete value.source_artifact_id;
-      return { ...update, value };
-    });
-    const submitted = updates.map((update) => ({
+    const submitted = stageSectionUpdates(stage).map((update) => ({
       ...update,
       value: structuredClone($state.snapshot(update.value))
     }));
-    const bases = structuredClone($state.snapshot(settingsBases));
+    const bases = structuredClone($state.snapshot(basesForSaving()));
     const submittedOutcome = structuredClone($state.snapshot(outcome));
     const transformations: Record<string, boolean> | null =
       mode !== 'session'
@@ -2070,8 +2019,10 @@
           completed.push(`${sectionDisplay(update.section)} project settings`);
           if (isCurrent()) settingsBases[update.section] = saved;
         }
-        if (isCurrent())
+        if (isCurrent()) {
+          openedWith = contents(stage);
           stageMessage = 'Saved as workspace defaults for future projects.';
+        }
       } else {
         for (const update of submitted) {
           const saved = await persistSection(
@@ -2115,10 +2066,10 @@
     class="fixed inset-0 z-[60] grid place-items-center bg-black/35 p-5 backdrop-blur-sm"
     role="presentation"
     onclick={(event) =>
-      event.target === event.currentTarget && closeStageSettings()}
+      event.target === event.currentTarget && leaveStageSettings()}
   >
     <div
-      use:modalFocus={{ onclose: () => closeStageSettings() }}
+      use:modalFocus={{ onclose: () => leaveStageSettings() }}
       class="surface flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-[1.7rem]"
       role="dialog"
       aria-modal="true"
@@ -2133,7 +2084,7 @@
             </h2>
           </div>
           <button
-            onclick={() => closeStageSettings()}
+            onclick={() => leaveStageSettings()}
             aria-label="Close stage settings"
             class="rounded-lg p-2"><X size={19} /></button
           >
@@ -2153,7 +2104,7 @@
               class="text-sm font-semibold"
               >LLM model<select
                 bind:value={draft.model}
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                class="input mt-2 w-full"
                 ><option value="default">Application default</option
                 >{#each llmModels as item}<option value={item.value}
                     >{item.label}{item.isDefault ? ' · default' : ''}</option
@@ -2167,7 +2118,7 @@
               <label class="text-sm font-semibold"
                 >Reasoning level<select
                   bind:value={draft.reasoningEffort}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                  class="input mt-2 w-full"
                   ><option value="">Use model default</option><option
                     value="minimal">Minimal · fastest</option
                   ><option value="low">Low · economical</option><option
@@ -2194,7 +2145,7 @@
                   min="1"
                   max="16"
                   bind:value={draft.optimizationConcurrent}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                  class="input mt-2 w-full"
                 /></label
               >
               <p class="muted mt-2 text-xs leading-relaxed">
@@ -2214,7 +2165,7 @@
               <label class="block text-sm font-semibold"
                 >Cue timing context<select
                   bind:value={draft.timingContextMode}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                  class="input mt-2 w-full"
                 >
                   <option value="full">Full timing · best quality</option>
                   <option value="overlap_only"
@@ -2244,7 +2195,7 @@
                     max="10000"
                     step="100"
                     bind:value={draft.timingContextGap}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+                    class="input mt-1 w-full"
                   /><span class="muted mt-1 block font-normal"
                     >The model is asked to preserve a rhetorical boundary at or
                     above this gap, and Pandrator prefers it when forming model
@@ -2263,7 +2214,7 @@
                     max="100000"
                     step="100"
                     bind:value={draft.correctionBatchCharLimit}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+                    class="input mt-1 w-full"
                   /></label
                 ><label class="text-xs font-semibold"
                   >Maximum cues per batch<input
@@ -2271,7 +2222,7 @@
                     min="1"
                     max="500"
                     bind:value={draft.correctionBatchSegmentLimit}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+                    class="input mt-1 w-full"
                   /></label
                 >
               </div>
@@ -2288,7 +2239,7 @@
                       min="0"
                       max="20"
                       bind:value={draft.contextBefore}
-                      class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+                      class="input mt-1 w-full"
                     /></label
                   ><label class="text-xs font-semibold"
                     >Following source cues<input
@@ -2296,7 +2247,7 @@
                       min="0"
                       max="20"
                       bind:value={draft.contextAfter}
-                      class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+                      class="input mt-1 w-full"
                     /></label
                   >
                 </div>
@@ -2347,7 +2298,7 @@
                     Researcher model
                     <select
                       bind:value={draft.webResearchModel}
-                      class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+                      class="input mt-1 w-full"
                     >
                       <option value="">Use the task model</option>
                       {#each llmModels as item}
@@ -2359,7 +2310,7 @@
                     Research mode
                     <select
                       bind:value={draft.webResearchMode}
-                      class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
+                      class="input mt-1 w-full"
                     >
                       <option value="global"
                         >Research once for the full document</option
@@ -2405,9 +2356,7 @@
               {sttLanguageIssue}
               {subtitleSettingsPayload}
               sessionId={session.id}
-              savedVadModel={String(
-                stageSettings.transcribe?.crispasr_vad_model ?? 'silero'
-              )}
+              {savedVadModel}
             />
           {/if}
           {#if settingsStage.key === 'transcribe' || settingsStage.key === 'correct'}
@@ -2421,7 +2370,7 @@
                 label="Correction approach"
               /><select
                 bind:value={draft.correctionStyle}
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                class="input mt-2 w-full"
                 ><option value="publishable"
                   >Publication-ready · remove disfluencies</option
                 ><option value="faithful"
@@ -2432,8 +2381,7 @@
               >Additional correction guidance<textarea
                 bind:value={draft.instructions}
                 rows="4"
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-              ></textarea><span
+                class="input mt-2 w-full"></textarea><span
                 class="muted mt-1 block text-xs font-normal leading-relaxed"
                 >These instructions and the approach above are sent to the
                 model. Cue size and silence controls are applied separately by
@@ -2442,26 +2390,9 @@
             >{/if}
           {#if settingsStage.key === 'translate'}<label
               class="text-sm font-semibold"
-              >Translate from<select
-                bind:value={draft.translationSourceArtifactId}
-                required
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-                >{#if !draft.translationSourceArtifactId}<option
-                    value=""
-                    disabled>Choose subtitle input</option
-                  >{/if}{#each subtitleCatalogItems as item (item.artifact_id)}<option
-                    value={item.artifact_id}>{subtitleSourceLabel(item)}</option
-                  >{/each}</select
-              ><span
-                class="muted mt-1 block text-xs font-normal leading-relaxed"
-                >Choose the exact transcription or corrected revision. A
-                correction no longer silently replaces your selected
-                transcription.</span
-              ></label
-            ><label class="text-sm font-semibold"
               >Translation backend<select
                 bind:value={draft.backend}
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                class="input mt-2 w-full"
                 ><option value="llm">LLM</option><option value="deepl"
                   >DeepL</option
                 ></select
@@ -2469,7 +2400,7 @@
             ><label class="text-sm font-semibold"
               >Target language<select
                 bind:value={draft.targetLanguage}
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                class="input mt-2 w-full"
                 >{#each LANGUAGE_OPTIONS.filter((item) => item.value !== 'auto') as item}<option
                     value={item.value}>{item.label}</option
                   >{/each}</select
@@ -2478,8 +2409,7 @@
                 >Translation guidance<textarea
                   bind:value={draft.instructions}
                   rows="3"
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-                ></textarea><span
+                  class="input mt-2 w-full"></textarea><span
                   class="muted mt-1 block text-xs font-normal leading-relaxed"
                   >The model creates natural display subtitles. Optional speech
                   optimization remains a separate, reviewable layer for
@@ -2594,7 +2524,7 @@
                 bind:value={draft.speechOptimizationMode}
                 disabled={draft.speechAnnotationMode !== 'off' &&
                   draft.speechAnnotationOnly}
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                class="input mt-2 w-full"
               >
                 <option value="guarded">Guarded · safest</option>
                 <option value="flexible">Flexible · contextual rewrite</option>
@@ -2611,13 +2541,13 @@
                     min="1"
                     max="64"
                     bind:value={draft.documentOptimizationBatchSize}
-                    class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                    class="input mt-2 w-full"
                   />{:else}<input
                     type="number"
                     min="1"
                     max="64"
                     bind:value={draft.optimizationBatchSize}
-                    class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                    class="input mt-2 w-full"
                   />{/if}</label
               >
               <p class="muted mt-2 text-xs leading-relaxed">
@@ -2653,7 +2583,7 @@
                   min="5"
                   max="500"
                   bind:value={draft.maxIterations}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                  class="input mt-2 w-full"
                 /></label
               >{/if}{/if}
           {#if settingsStage.key === 'prepare_text'}<div
@@ -2693,7 +2623,7 @@
               <label class="text-sm font-semibold sm:col-span-2"
                 >Segment length policy<select
                   bind:value={draft.audiobookChunking}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                  class="input mt-2 w-full"
                   ><option value="model"
                     >Automatic · selected model with headroom</option
                   ><option value="manual">Custom character limit</option
@@ -2701,13 +2631,6 @@
                 ></label
               >
               <label
-                class="flex items-center gap-3 rounded-xl border border-[var(--line)] p-3 text-sm font-semibold"
-                ><input
-                  type="checkbox"
-                  bind:checked={draft.splitSentences}
-                  class="size-4 accent-[var(--accent)]"
-                /> Split long sentences</label
-              ><label
                 class="flex items-center gap-3 rounded-xl border border-[var(--line)] p-3 text-sm font-semibold"
                 ><input
                   type="checkbox"
@@ -2721,7 +2644,7 @@
                   max="8192"
                   disabled={draft.audiobookChunking !== 'manual'}
                   bind:value={draft.maxSentenceLength}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
+                  class="input mt-2 w-full"
                 /></label
               ><label
                 class="flex items-center gap-3 rounded-xl border border-[var(--line)] p-3 text-sm font-semibold"
@@ -2795,255 +2718,42 @@
               />
             {/if}
           {/if}
-          {#if settingsStage.key === 'export'}
-            <label class="text-sm font-semibold"
-              ><ParameterLabel
-                section="output"
-                name="export_mode"
-                label="Export target"
-              /><select
-                bind:value={draft.exportMode}
-                class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-                >{#if session.workflow_kind !== 'subtitles'}<option
-                    value="media">Rendered video / media</option
-                  >{/if}<option value="subtitles">Subtitle file</option><option
-                  value="text">Concatenated plain text</option
-                ></select
-              ></label
-            >
-            {#if draft.exportMode === 'media'}
-              <label class="text-sm font-semibold"
-                ><ParameterLabel
-                  section="output"
-                  name="audio_mode"
-                  label="Audio"
-                /><select
-                  bind:value={draft.audioMode}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-                  ><option value="mixed"
-                    >Mix source and dubbing (recommended)</option
-                  ><option value="preserve">Preserve source audio</option
-                  ><option value="dubbing_only">Dubbing only</option></select
-                ></label
-              ><label class="text-sm font-semibold"
-                ><ParameterLabel
-                  section="output"
-                  name="subtitle_mode"
-                  label="Subtitles"
-                /><select
-                  bind:value={draft.subtitleMode}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-                  ><option value="none">None</option><option value="soft"
-                    >Injected soft tracks</option
-                  ><option value="burned">Burned subtitles</option></select
-                ></label
-              >
-            {:else if draft.exportMode === 'subtitles'}
-              <label class="text-sm font-semibold"
-                ><ParameterLabel
-                  section="output"
-                  name="subtitle_format"
-                  label="Subtitle format"
-                /><select
-                  bind:value={draft.subtitleFormat}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-                  ><option value="srt">SubRip (.srt)</option><option value="vtt"
-                    >WebVTT (.vtt)</option
-                  ></select
-                ></label
-              >
-            {:else}<p
-                class="muted rounded-xl bg-[var(--accent-soft)] p-3 text-xs"
-              >
-                Cue timestamps and numbering are removed and the selected
-                subtitle text is joined into one plain-text document.
-              </p>{/if}
-            {#if draft.exportMode !== 'media' || draft.subtitleMode !== 'none'}<label
-                class="text-sm font-semibold"
-                ><ParameterLabel
-                  section="output"
-                  name="subtitle_selection"
-                  label="Subtitle tracks"
-                /><select
-                  bind:value={draft.subtitleSelection}
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 font-normal"
-                  ><option value="source">Source / corrected</option><option
-                    value="translation">Translation</option
-                  ><option value="dual">Source and translation</option></select
-                ></label
-              >{/if}
-            <div class="rounded-xl border border-[var(--line)] p-4">
-              <div class="text-sm font-semibold">Final subtitle layout</div>
-              <p class="muted mt-1 text-xs">
-                Applied only to derived export subtitles; source and reviewed
-                revisions remain unchanged.
-              </p>
-              <label class="mt-3 flex items-center gap-2 text-xs font-semibold">
-                <input
-                  type="checkbox"
-                  bind:checked={draft.subtitleLanguageDefaults}
-                />
-                Automatic language limits
-              </label>
-              <SubtitleLimitsSummary
-                automatic={draft.subtitleLanguageDefaults}
-                profiles={subtitleSettingsPayload?.subtitle_automatic_profiles}
-                chars={draft.subtitleChars}
-                cps={draft.subtitleCps}
-                lines={draft.subtitleLines}
-              />
-              <div class="mt-3 grid grid-cols-2 gap-3">
-                {#if !draft.subtitleLanguageDefaults}<label
-                    class="text-xs font-semibold"
-                    ><ParameterLabel
-                      section="subtitles"
-                      name="max_chars_per_line"
-                      label="Display units / line"
-                      compact
-                    /><input
-                      type="number"
-                      min="8"
-                      max="100"
-                      bind:value={draft.subtitleChars}
-                      class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                    /></label
-                  >{/if}<label class="text-xs font-semibold"
-                  ><ParameterLabel
-                    section="subtitles"
-                    name="max_lines"
-                    label="Lines"
-                    compact
-                  /><input
-                    type="number"
-                    min="1"
-                    max="3"
-                    bind:value={draft.subtitleLines}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                  /></label
-                ><label class="text-xs font-semibold"
-                  ><ParameterLabel
-                    section="subtitles"
-                    name="min_duration_ms"
-                    label="Minimum duration (ms)"
-                    compact
-                  /><input
-                    type="number"
-                    min="250"
-                    bind:value={draft.subtitleMinDuration}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                  /></label
-                ><label class="text-xs font-semibold"
-                  ><ParameterLabel
-                    section="subtitles"
-                    name="max_duration_ms"
-                    label="Maximum duration (ms)"
-                    compact
-                  /><input
-                    type="number"
-                    min="1000"
-                    bind:value={draft.subtitleMaxDuration}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                  /></label
-                >{#if !draft.subtitleLanguageDefaults}<label
-                    class="text-xs font-semibold"
-                    ><ParameterLabel
-                      section="subtitles"
-                      name="max_cps"
-                      label="Reading-speed target (units/second)"
-                      compact
-                    /><input
-                      type="number"
-                      min="1"
-                      max="40"
-                      step="0.5"
-                      bind:value={draft.subtitleCps}
-                      class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                    /></label
-                  >{/if}<label class="text-xs font-semibold"
-                  ><ParameterLabel
-                    section="subtitles"
-                    name="min_gap_ms"
-                    label="Minimum cue gap (ms)"
-                    compact
-                  /><input
-                    type="number"
-                    min="0"
-                    max="500"
-                    bind:value={draft.subtitleMinGap}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                  /></label
-                ><label class="text-xs font-semibold"
-                  ><ParameterLabel
-                    section="subtitles"
-                    name="phrase_gap_ms"
-                    label="Subtitle grouping gap (ms)"
-                    compact
-                  /><input
-                    type="number"
-                    min="100"
-                    max="3000"
-                    bind:value={draft.subtitlePhraseGap}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                  /></label
-                ><label class="text-xs font-semibold"
-                  ><ParameterLabel
-                    section="subtitles"
-                    name="hard_gap_ms"
-                    label="Hard silence boundary (ms)"
-                    compact
-                  /><input
-                    type="number"
-                    min="250"
-                    max="5000"
-                    bind:value={draft.subtitleHardGap}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                  /></label
-                ><label class="text-xs font-semibold"
-                  ><ParameterLabel
-                    section="subtitles"
-                    name="sentence_boundary_threshold"
-                    label="Sentence boundary threshold"
-                    compact
-                  /><input
-                    type="number"
-                    min="0.01"
-                    max="0.99"
-                    step="0.01"
-                    bind:value={draft.subtitleSentenceBoundaryThreshold}
-                    class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-normal"
-                  /></label
-                >
-              </div>
-            </div>
-          {/if}
         </fieldset>
+      </div>
+      <footer class="shrink-0 border-t border-[var(--line)] px-7 py-4">
         {#if stageMessage}<p
             role="status"
-            class="mt-5 rounded-xl bg-[var(--accent-soft)] p-3 text-xs"
+            class="mb-3 rounded-xl bg-[var(--accent-soft)] p-3 text-sm"
           >
             {stageMessage}
           </p>{/if}
-        {#if error}<p
+        {#if error}<div
             role="alert"
-            class="mt-5 rounded-xl border border-red-400/40 bg-red-500/10 p-3 text-xs"
+            class="mb-3 flex max-h-32 flex-wrap items-center gap-3 overflow-y-auto rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 text-sm"
           >
-            {error}
-          </p>{/if}
-        <div class="mt-7 flex flex-wrap justify-end gap-3">
+            <span class="min-w-0 flex-1 basis-60">{error}</span>
+            {#if settingsUnread}<button
+                class="btn btn-sm btn-secondary"
+                onclick={() => settingsStage && openSettings(settingsStage)}
+                >Try again</button
+              >{/if}
+          </div>{/if}
+        <div class="flex flex-wrap justify-end gap-2">
           <button
             onclick={openFullSettingsFromStage}
-            disabled={settingsLoading || settingsSaving}
+            disabled={settingsLoading || settingsSaving || settingsUnread}
             class="mr-auto rounded-xl border border-[var(--line)] px-4 py-2.5 text-sm font-semibold"
             >All {sectionDisplay(stageSection(settingsStage.key))} settings</button
           ><button
             onclick={() => (confirmRevert = true)}
-            disabled={settingsLoading || settingsSaving}
+            disabled={settingsLoading || settingsSaving || settingsUnread}
             class="flex items-center gap-2 rounded-xl border border-[var(--line)] px-4 py-2.5 text-sm font-semibold"
             ><RotateCcw size={15} /> Revert to defaults</button
           ><button
             onclick={() => saveSettings('defaults')}
             disabled={!canManageDefaults ||
               settingsLoading ||
+              settingsUnread ||
               settingsSaving ||
               Boolean(activity.publishingLibraryVoiceId) ||
               (settingsStage.key === 'prepare_text' &&
@@ -3078,6 +2788,7 @@
               )}
             disabled={settingsLoading ||
               settingsSaving ||
+              settingsUnread ||
               Boolean(activity.publishingLibraryVoiceId) ||
               (settingsStage.key === 'prepare_text' &&
                 !narrationPackingValid) ||
@@ -3085,8 +2796,6 @@
                 settingsStage.key === 'correct') &&
                 sourcePassages.customized &&
                 !sourcePassages.valid) ||
-              (settingsStage.key === 'translate' &&
-                !draft.translationSourceArtifactId) ||
               (settingsStage.key === 'generate_audio' &&
                 (!ttsSelection.selectedTtsServiceUsable ||
                   ttsSelection.selectedVoiceLanguageMismatch ||
@@ -3097,7 +2806,7 @@
                   (Boolean(ttsSelection.ttsSwitchSource) &&
                     (!ttsSelection.ttsSwitchReviewed ||
                       !ttsSelection.ttsModels.includes(draft.ttsModel)))))}
-            class="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40"
+            class="rounded-xl bg-[var(--action-bg)] px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40"
             >{session.workflow_kind === 'media_edit' &&
             settingsStage.key === 'transcribe' &&
             settingsStage.status !== 'running'
@@ -3107,10 +2816,21 @@
               : 'Save settings'}</button
           >
         </div>
-      </div>
+      </footer>
     </div>
   </div>
 {/if}
+
+{#if confirmClose}<UnsavedChangesDialog
+    description="The settings in this window have not been saved."
+    saveLabel="Save settings"
+    oncancel={() => (confirmClose = false)}
+    ondiscard={closeStageSettings}
+    onsave={() => {
+      confirmClose = false;
+      void saveSettings();
+    }}
+  />{/if}
 
 {#if confirmRevert}<ChoiceDialog
     title="Go back to the default settings?"
@@ -3127,13 +2847,14 @@
 {#if fullSettingsSection && SettingsModalComponent}<SettingsModalComponent
     sessionId={session.id}
     section={fullSettingsSection}
-    title={`${sectionDisplay(fullSettingsSection)} settings`}
-    description="These settings are saved as project overrides and inherited by future runs."
+    title={`${sectionDisplay(fullSettingsSection).replace(/^[a-z]/, (letter) => letter.toUpperCase())} settings`}
+    description="Saved for this project and used by its next runs."
     initialOverride={fullSettingsDraft ?? {}}
     onpersisted={syncStageAfterFullSettings}
     onclose={closeFullSettings}
   />{/if}
 {#if ttsServicesOpen && TtsServicesModalComponent}<TtsServicesModalComponent
+    workspaceId={session.workspace_id}
     onclose={async () => {
       ttsServicesOpen = false;
       await loadSpeechCatalogues(true, true);
@@ -3143,6 +2864,8 @@
     sessionId={session.id}
     initialView={voiceLibraryView}
     initialService={voiceLibraryService}
+    initialModel={voiceLibraryView === 'prebuilt' ? draft.ttsModel : ''}
+    currentModel={draft.ttsModel}
     initialVoice={voiceLibraryInitialVoice}
     onvoicepublished={usePublishedVoice}
     onclose={async () => {

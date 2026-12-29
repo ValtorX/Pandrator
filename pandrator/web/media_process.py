@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Sequence
 
+from pandrator.logic.ffprobe_answer import read_ffprobe_json
 from pandrator.logic.media_input_policy import (
     LOCAL_MEDIA_INPUT_OPTIONS,
     MEDIA_PROBE_TIMEOUT_SECONDS,
@@ -47,6 +48,22 @@ class AudioStreamInfo:
     duration_ms: int
     sample_rate_hz: int
     channels: int
+
+
+@dataclass(frozen=True)
+class MediaTimelineInfo:
+    duration_ms: int
+    frame_rate: float | None = None
+    variable_frame_rate: bool = False
+
+
+def _rational_fps(value: Any) -> float | None:
+    try:
+        numerator, denominator = str(value).split("/")
+        rate = float(numerator) / float(denominator)
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    return rate if math.isfinite(rate) and rate > 0 else None
 
 
 def resolve_ffmpeg_executable(explicit: str | None = None) -> str:
@@ -250,7 +267,7 @@ def probe_audio_stream(
         timeout_seconds=MEDIA_PROBE_TIMEOUT_SECONDS,
     )
     try:
-        payload = json.loads(result.stdout)
+        payload = read_ffprobe_json(result.stdout)
         streams = payload.get("streams") if isinstance(payload, dict) else None
         stream = streams[0] if isinstance(streams, list) and streams else {}
         format_payload = payload.get("format") if isinstance(payload, dict) else {}
@@ -277,6 +294,78 @@ def probe_audio_stream(
         duration_ms=duration_ms,
         sample_rate_hz=sample_rate,
         channels=channels,
+    )
+
+
+def probe_media_timeline(
+    path: str | os.PathLike[str],
+    *,
+    ffprobe_executable: str | None = None,
+    cancel_event: threading.Event | None = None,
+) -> MediaTimelineInfo:
+    """Measure a recording's picture length and frame grid.
+
+    The picture gives the timeline and the frame grid; the audio stream is only
+    a fallback when there is no usable video stream or no duration on it. A
+    variable frame rate has no single grid that matches every picture, so its
+    grid comes from ``r_frame_rate`` (capped to 30 when outside 10 to 120) and
+    the trim filter first normalises the picture to that rate.
+    """
+
+    source = Path(path)
+    result = run_media_process(
+        [
+            resolve_ffprobe_executable(ffprobe_executable),
+            *LOCAL_MEDIA_INPUT_OPTIONS,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration,avg_frame_rate,r_frame_rate:"
+            "stream_disposition=attached_pic:format=duration",
+            "-of",
+            "json",
+            str(source),
+        ],
+        cancel_event=cancel_event,
+        capture_stdout=True,
+        timeout_seconds=MEDIA_PROBE_TIMEOUT_SECONDS,
+    )
+    try:
+        payload = read_ffprobe_json(result.stdout)
+        streams = payload.get("streams") if isinstance(payload, dict) else None
+        stream = streams[0] if isinstance(streams, list) and streams else {}
+        format_payload = payload.get("format") if isinstance(payload, dict) else {}
+        has_video = bool(stream) and not (stream.get("disposition") or {}).get("attached_pic")
+        duration_seconds = (
+            _positive_float(stream.get("duration")) if has_video else 0.0
+        )
+        if not duration_seconds and isinstance(format_payload, dict):
+            duration_seconds = _positive_float(format_payload.get("duration"))
+        average_rate = _rational_fps(stream.get("avg_frame_rate")) if has_video else None
+        real_rate = _rational_fps(stream.get("r_frame_rate")) if has_video else None
+        frame_rate = average_rate or real_rate
+        variable = bool(
+            average_rate is not None
+            and real_rate is not None
+            and abs(average_rate - real_rate) > 0.005 * max(average_rate, real_rate)
+        )
+        if variable and real_rate is not None:
+            frame_rate = real_rate if 10 <= real_rate <= 120 else 30.0
+    except (AttributeError, IndexError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise MediaProcessError(
+            f"FFprobe returned invalid video metadata for {source.name}."
+        ) from error
+    if duration_seconds <= 0 or frame_rate is None:
+        audio = probe_audio_stream(
+            source,
+            ffprobe_executable=ffprobe_executable,
+            cancel_event=cancel_event,
+        )
+        return MediaTimelineInfo(audio.duration_ms, frame_rate, False)
+    return MediaTimelineInfo(
+        max(1, int(round(duration_seconds * 1000))), frame_rate, variable
     )
 
 

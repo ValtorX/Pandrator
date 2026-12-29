@@ -20,7 +20,7 @@ from pandrator.web.models import (
 )
 from pandrator.web.projects.artifact_identity import resolve_artifact_ownership
 from pandrator.web.projects.identity import create_session_project
-from tests.web_test_support import prepare_web_test_data_root
+from tests.web_test_support import prepare_agent_resume, prepare_web_test_data_root
 
 
 class AgenticRunStoreTests(unittest.TestCase):
@@ -139,12 +139,12 @@ class AgenticRunStoreTests(unittest.TestCase):
         )
         store.fail(started.id, "quota")
 
-        resumed, previous_job = store.prepare_resume(started.id)
+        resumed, previous_job = prepare_agent_resume(store, started.id)
 
         self.assertEqual(job.id, previous_job.id)
         self.assertEqual("retrying", resumed.status)
         with self.assertRaisesRegex(ValueError, "failed or interrupted"):
-            store.prepare_resume(started.id)
+            prepare_agent_resume(store, started.id)
 
     def test_startup_reconciliation_makes_crashed_agent_run_resumable(self):
         queue = JobQueue(self.database)
@@ -205,6 +205,52 @@ class AgenticRunStoreTests(unittest.TestCase):
         self.assertEqual(
             research["payload"]["conflicts"][0]["rejected"],
             "Federal Diet",
+        )
+
+    def test_a_run_brings_no_term_back_that_was_changed_while_it_worked(self):
+        store = KnowledgeLedgerStore(self.database)
+        languages = {"source_language": "de", "target_language": "en"}
+        first = {
+            "Bund": "Union", "Land": "Land", "Amt": "Office", "Rat": "Council",
+            "Gift": "poison", "Kasse": "cashier",
+        }
+        store.merge_glossary(
+            self.session_id, **languages, origin="translation",
+            entries=[{"source": source, "target": target} for source, target in first.items()],
+        )
+        given = store.learned_glossary(self.session_id, **languages)
+        self.assertEqual({item["source"] for item in given}, set(first))
+        # While the run works, a person switches one off, corrects one and removes one.
+        ledger = store.get(self.session_id, "glossary", **languages)
+        payload = {**ledger["payload"], "entries": [
+            {
+                **item,
+                "status": "disabled" if item["source"] == "Bund" else "active",
+                "target": {"Land": "State", "Kasse": "Cashier"}.get(item["source"], item["target"]),
+            }
+            for item in ledger["payload"]["entries"]
+            if item["source"] != "Amt"
+        ]}
+        store.replace(ledger["id"], ledger["revision"], payload)
+        found = {
+            "Bund": "Federation", "Land": "Country", "Amt": "Office", "Rat": "Board", "Tag": "Day",
+            "Gift": "Poison", "Kasse": "till",
+        }
+        merged = store.merge_glossary(
+            self.session_id, **languages, origin="translation", given=given,
+            entries=[{"source": source, "target": target} for source, target in found.items()],
+        )
+        self.assertEqual(
+            {(item["source"], item["target"], item["status"]) for item in merged["payload"]["entries"]},
+            {
+                ("Bund", "Union", "disabled"),
+                ("Land", "State", "active"),
+                ("Rat", "Board", "active"),
+                ("Tag", "Day", "active"),
+                # Capitals alone are a change as well, of a run or of a person.
+                ("Gift", "Poison", "active"),
+                ("Kasse", "Cashier", "active"),
+            },
         )
 
     def test_context_batches_respect_eighty_percent_default(self):

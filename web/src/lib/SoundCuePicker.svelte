@@ -272,7 +272,8 @@
             ></button
           >{/each}
         {#if !loading && !items.length}<p class="muted p-3 text-sm">
-            No saved sounds yet.
+            Nothing is saved in the library yet. Something you made or imported
+            is offered here once you have saved it.
           </p>{/if}
       </div>{/if}
     {#if selected}<SoundPreview candidate={selected} />{/if}
@@ -333,7 +334,7 @@
         />Include in the mix</label
       >
     </div>
-    {#if error}<p class="mt-3 text-sm text-red-700" role="alert">
+    {#if error}<p class="mt-3 text-sm text-[var(--danger)]" role="alert">
         {error}
       </p>{/if}
     <footer class="mt-4 flex items-center justify-between gap-3">

@@ -46,12 +46,14 @@
         ><RefreshCw size={16} /> Detect services</button
       ><button
         onclick={() => (voicesOpen = true)}
-        class="tool bg-[var(--accent)] text-white"
+        class="tool bg-[var(--action-bg)] text-white"
         ><Mic2 size={16} /> Voice library</button
       >
     </div>
   </div>
-  {#if error}<p role="alert" class="text-sm text-red-600">{error}</p>{/if}
+  {#if error}<p role="alert" class="text-sm text-[var(--danger)]">
+      {error}
+    </p>{/if}
   {#if context.session && ['audiobook', 'voiceover'].includes(context.session.workflow_kind)}
     <VoiceSetupCard
       {sessionId}
@@ -89,7 +91,7 @@
     border: 1px solid var(--line);
     border-radius: 0.75rem;
     padding: 0.65rem 0.8rem;
-    font-size: 0.78rem;
+    font-size: 0.8125rem;
     font-weight: 700;
   }
 </style>

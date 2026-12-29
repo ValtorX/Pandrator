@@ -8,7 +8,7 @@
   import { voiceLibraryApi, type CatalogVoice } from './voice-library-api';
   import { readinessLabel, setupHref } from './voice-presentation';
   import { LANGUAGE_OPTIONS } from './settings-fields';
-  import { errorMessage } from './errors';
+  import { errorMessage, impossibleAnswer } from './errors';
   import ReviewWorkspace from './ReviewWorkspace.svelte';
   let toolsOpen = $state(false);
   import AudioPlayer from './AudioPlayer.svelte';
@@ -199,9 +199,7 @@
           snapshot.workspace
         );
         if (queued.workspace_id !== snapshot.workspace)
-          throw new Error(
-            'The audition returned a different workspace. Check Activity & logs before trying again.'
-          );
+          throw impossibleAnswer('the voice sample is of another workspace');
         directionNotice = queued.preview
           ? queued.preview.directions.present
             ? 'Saved directions are included in this audition.'
@@ -333,7 +331,7 @@
       </div>{/snippet}
     {#snippet notices()}{#if checkError}<p
           role="alert"
-          class="px-4 py-2 text-sm text-red-600"
+          class="px-4 py-2 text-sm text-[var(--danger)]"
         >
           {checkError}
         </p>{/if}{/snippet}
@@ -406,7 +404,10 @@
                   >{/if}
               {/if}
             {/if}
-            {#if errors[voice.key]}<p role="alert" class="text-sm text-red-600">
+            {#if errors[voice.key]}<p
+                role="alert"
+                class="text-sm text-[var(--danger)]"
+              >
                 {errors[voice.key]}
               </p>{/if}
             {#if results[voice.key]?.context === context}<div
@@ -436,16 +437,3 @@
     </div>
   </ReviewWorkspace>
 {/if}
-
-<style>
-  .input {
-    min-width: 0;
-    min-height: 2.75rem;
-    border: 1px solid var(--line);
-    border-radius: 0.65rem;
-    background: var(--paper);
-    padding: 0.6rem 0.7rem;
-    font-weight: 400;
-    font-size: 0.875rem;
-  }
-</style>

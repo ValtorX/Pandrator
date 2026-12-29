@@ -12,12 +12,13 @@ from sqlalchemy.orm import Session
 from ..models import ProjectFolder, SessionRecord
 from ..projects.models import Project
 from .contracts import AccessContext
+from .not_found import NotFound
 from .workspace_policy import WorkspaceAction, require_workspace_access
 
 
-class FolderNotFound(KeyError):
+class FolderNotFound(NotFound):
     def __init__(self) -> None:
-        super().__init__("Folder or session not found.")
+        super().__init__("Folder or project not found.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,9 +67,7 @@ def require_folder_inputs(
                     select(ProjectFolder.id, ProjectFolder.workspace_id).where(
                         ProjectFolder.id.in_(all_folders)
                     )
-                )
-                .tuples()
-                .all()
+                ).all()
             )
             if (not allow_missing and not required_folders <= rows.keys()) or any(
                 owner != workspace_id for owner in rows.values()
@@ -81,9 +80,7 @@ def require_folder_inputs(
                     select(SessionRecord.id, Project.workspace_id)
                     .join(Project, Project.id == SessionRecord.project_id)
                     .where(SessionRecord.id.in_(requested_sessions))
-                )
-                .tuples()
-                .all()
+                ).all()
             )
             if (not allow_missing and owners.keys() != requested_sessions) or any(
                 owner != workspace_id for owner in owners.values()

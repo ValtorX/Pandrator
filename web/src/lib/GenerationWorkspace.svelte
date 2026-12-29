@@ -59,7 +59,7 @@
     WandSparkles
   } from '@lucide/svelte';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import { beforeNavigate, goto } from '$app/navigation';
+  import { beforeNavigate, goto, replaceState } from '$app/navigation';
   import { page } from '$app/state';
   import { appState } from './app-state.svelte';
   import {
@@ -75,8 +75,10 @@
   } from './api-models';
   import {
     GenerationStore,
+    NEWEST_RUNS,
     SEGMENT_FILTER_OPTIONS,
     type GenerationLoadResult,
+    type GenerationPlace,
     type SegmentFilter
   } from './generation-store.svelte';
   import TtsServicesModal from './TtsServicesModal.svelte';
@@ -90,6 +92,7 @@
   import SpeechEditingHelp from './SpeechEditingHelp.svelte';
   import GenerationStartDialog from './GenerationStartDialog.svelte';
   import ChoiceDialog from './ChoiceDialog.svelte';
+  import FailureText from './FailureText.svelte';
   import type { GenerationStartMode } from './generation-start';
   import {
     sessionFlowAction,
@@ -138,7 +141,24 @@
   const simpleMode = $derived(projectInterface?.mode === 'simple');
   const isVoiceover = $derived(workflowKind === 'voiceover');
   const workspaceState = useGenerationWorkspace(untrack(() => sessionId));
-  const preferences = workspaceState.preferences;
+  /** A segment named in the address, counted from 0. */
+  const addressOrdinal = untrack(() => {
+    const number = Number(page.url.searchParams.get('segment'));
+    return Number.isInteger(number) && number > 0 ? number - 1 : null;
+  });
+  // The address comes before the place, the filter and the search of the last visit.
+  const preferences: typeof workspaceState.preferences =
+    workspaceState.preferences && addressOrdinal !== null
+      ? {
+          ...workspaceState.preferences,
+          filter: 'all',
+          searchQuery: '',
+          selectedRow: '',
+          selectedRows: [],
+          anchorId: '',
+          startOrdinal: Math.max(0, addressOrdinal - 10)
+        }
+      : workspaceState.preferences;
   const editingEntry = untrack(
     () =>
       page.url.searchParams.get('mode') === 'editing' ||
@@ -155,20 +175,20 @@
   let planHistory = $state<SpeechPlanHistory>();
   const generationStore = new GenerationStore(untrack(() => sessionId));
   const summaryStore = workspaceState.summary;
-  let mode = $state<'collapsed' | 'half' | 'full'>('full');
   const payload = $derived(generationStore.payload);
   const run = $derived(generationStore.activeRun);
   const summary = $derived(summaryStore.value);
-  const headerRun = $derived(mode === 'collapsed' ? summary?.active_run : run);
+  const headerRun = $derived(run);
   const headerTotal = $derived(
-    mode === 'collapsed' || generationStore.status === 'idle'
-      ? (summary?.total ?? 0)
-      : payload.total
+    generationStore.status === 'idle' ? (summary?.total ?? 0) : payload.total
   );
   const headerPlanId = $derived(
     payload.plan_revision_id ?? summary?.plan_revision_id
   );
   const runs = $derived(visibleGenerationRuns(generationStore.runs));
+  const olderRuns = $derived(
+    !generationStore.historyComplete && runs.length >= NEWEST_RUNS
+  );
   const takeNumbers = $derived.by(() => {
     const numbers = new Map<string, number>();
     for (const item of payload.items) {
@@ -276,6 +296,7 @@
     ordinal: (preferences?.startOrdinal ?? 0) + 10
   };
   let segmentTable = $state<{
+    stopReveal: () => void;
     restoreSegment: (id: string) => void;
     editSegmentText: (
       id: string,
@@ -471,7 +492,15 @@
   async function speechChanged() {
     speechPreviews = {};
     soundControls?.refresh();
-    await load(true, false);
+    // A direction can change other passages too: they are read when they are
+    // scrolled to, and the edited one now, wherever it is.
+    generationStore.reconcileActivity();
+    await load();
+    const edited = inspectorTarget?.item;
+    if (edited && !visibleRows().some((item) => item.id === edited.id))
+      await generationStore
+        .refreshSegment(edited, loadOptions())
+        .catch(() => undefined);
     if (inspectorTarget) {
       const updated = payload.items.find(
         (item) => item.id === inspectorTarget?.item.id
@@ -575,7 +604,7 @@
       )
     )
       return 'The text or passage mapping changed. Close this preview and inspect it again.';
-    return error || '';
+    return '';
   }
   const passageDisabledReason = $derived(
     passageTargetDisabledReason(passagePreview)
@@ -1157,9 +1186,7 @@
       ? selectedRun.status === 'completed'
       : !selectedRunId && !run && Boolean(headerPlanId) && headerTotal > 0
   );
-  const headerAssembly = $derived(
-    mode === 'collapsed' ? summary?.assembly : selectedAssembly
-  );
+  const headerAssembly = $derived(selectedAssembly);
   const selectedRunUsage = $derived(
     selectedHistoryRun?.timing_repair?.usage ??
       (summary?.active_run?.id === selectedRun?.id ||
@@ -1312,7 +1339,6 @@
       searchOptions: { ...searchOptions },
       searchOpen,
       searchScope,
-      scrollTop: segmentScrollRoot?.scrollTop ?? 0,
       startOrdinal: Math.max(0, lastVisibleAnchor.ordinal - 10),
       anchorId: lastVisibleAnchor.id
     };
@@ -1331,55 +1357,75 @@
             visibleOrdinals: {
               start: rows[0].ordinal,
               end: rows.at(-1)!.ordinal
-            }
+            },
+            place: { ordinal: rows[0].ordinal, top: topOf(rows[0].id) ?? 0 }
           }
         : {}),
-      ...(generationStore.status === 'idle' && preferences
-        ? { startOrdinal: preferences.startOrdinal }
+      ...(generationStore.status === 'idle' && firstOrdinal
+        ? { startOrdinal: firstOrdinal }
         : {})
     };
   }
 
-  async function load(reset = true, preserveLoaded = reset) {
+  function topOf(id: string) {
+    const row = segmentScrollRoot?.querySelector<HTMLElement>(
+      `[data-segment-id="${CSS.escape(id)}"]`
+    );
+    if (!row || !segmentScrollRoot) return undefined;
+    return (
+      row.getBoundingClientRect().top -
+      segmentScrollRoot.getBoundingClientRect().top
+    );
+  }
+
+  /** Show a passage as far below the edge of the list as it was before. */
+  async function showPlace(place: GenerationPlace) {
+    const row =
+      payload.items.find((item) => item.ordinal >= place.ordinal) ??
+      payload.items.at(-1);
+    if (!row || !segmentScrollRoot) return;
+    await revealSegment(row.id, 'start');
+    const now = topOf(row.id);
+    if (now !== undefined) segmentScrollRoot.scrollTop += now - place.top;
+  }
+
+  /** The next page below. An error stays in the store until the next try. */
+  async function loadNext() {
+    await generationStore
+      .loadNext(loadOptions())
+      .then(applyLoadResult)
+      .catch(() => undefined);
+  }
+
+  /**
+   * Read what is chosen: view, filter, search. The place in the list is kept.
+   * An error stays in the store until the next try.
+   */
+  async function load() {
     try {
-      applyLoadResult(
-        await generationStore.load({ ...loadOptions(), reset, preserveLoaded })
-      );
-      if (!restoredPosition && preferences && payload.items.length) {
+      await applyLoadResult(await generationStore.load(loadOptions()));
+      if (!restoredPosition && payload.items.length) {
         restoredPosition = true;
         await tick();
-        if (preferences.anchorId)
+        if (preferences?.anchorId)
           await revealSegment(preferences.anchorId, 'start');
+        else if (addressOrdinal) await readFrom(addressOrdinal);
       }
-    } catch (caught) {
-      error = errorMessage(caught);
+    } catch {
+      /* The list shows it, with a button to try again. */
     }
   }
 
   async function loadPrevious() {
-    const rows = visibleRows();
-    const anchor = rows[0]?.id;
-    const element = anchor
-      ? segmentScrollRoot?.querySelector<HTMLElement>(
-          `[data-segment-id="${CSS.escape(anchor)}"]`
-        )
-      : null;
-    const before = element?.getBoundingClientRect().top;
+    const first = visibleRows()[0];
+    const before = first && topOf(first.id);
     try {
       await generationStore.loadPrevious(loadOptions());
-      await tick();
-      if (anchor && before != null && segmentScrollRoot) {
-        await revealSegment(anchor);
-        const after = segmentScrollRoot
-          .querySelector<HTMLElement>(
-            `[data-segment-id="${CSS.escape(anchor)}"]`
-          )
-          ?.getBoundingClientRect().top;
-        if (after != null) segmentScrollRoot.scrollTop += after - before;
-      }
-    } catch (caught) {
-      error = errorMessage(caught);
+    } catch {
+      return;
     }
+    if (first && before !== undefined)
+      await showPlace({ ordinal: first.ordinal, top: before });
   }
 
   function onSegmentScroll() {
@@ -1393,7 +1439,7 @@
         ) &&
         !generationStore.paging
       )
-        void load(true, true);
+        void load();
     }, 200);
   }
 
@@ -1405,14 +1451,15 @@
     }
   }
 
-  function expandIfCollapsed() {
-    if (mode === 'collapsed') mode = 'full';
-  }
+  const firstOrdinal =
+    preferences?.startOrdinal ?? Math.max(0, (addressOrdinal ?? 0) - 10);
 
-  function applyLoadResult(result: GenerationLoadResult) {
+  async function applyLoadResult(result: GenerationLoadResult) {
     if (result.discarded) return;
     selectedRunId = result.selectedRunId;
-    if (result.shouldExpand) expandIfCollapsed();
+    if (!result.place) return;
+    await tick();
+    await showPlace(result.place);
   }
 
   async function patchSegment(
@@ -1503,7 +1550,7 @@
         );
         if (fresh) savedEditRows.set(id, fresh);
       } catch {
-        await load(true, true);
+        await load();
       }
       await patchSegment(edit.item, edit.changes, account);
     } finally {
@@ -1559,14 +1606,14 @@
           await generationStore.refreshSegment(updated, loadOptions());
         } catch {
           // The edit is saved either way; a full reload settles the row.
-          await load(true, true);
+          await load();
         }
       } else if (updated.id !== item.id) {
         selectedRunId = '';
         selectedRow = '';
         selectedRows = [];
         filter = 'all';
-        await load(true, true);
+        await load();
         const byOrdinal = new Map(
           payload.items.map((row) => [row.ordinal, row])
         );
@@ -1654,12 +1701,12 @@
       selectedRows = [];
       selectionAnchor = '';
       notifySessionFlowChange(sessionId);
-      await load(true, false);
+      await load();
       await refreshAssembly();
       return true;
     } catch (caught) {
       error = errorMessage(caught);
-      await load(true, true);
+      await load();
     } finally {
       topologyBusy = false;
     }
@@ -1716,7 +1763,7 @@
   );
 
   async function handleSceneBreaksApplied() {
-    await load(true, false);
+    await load();
     await refreshAssembly();
     notifySessionFlowChange(sessionId);
   }
@@ -1730,11 +1777,19 @@
   }
 
   async function selectTake(item: GenerationSegment, takeId: string) {
-    await generationStore.selectTake(item, takeId);
+    error = '';
+    try {
+      await generationStore.selectTake(item, takeId);
+    } catch (caught) {
+      error = `The recording of segment ${item.ordinal + 1} was not changed. ${errorMessage(caught)}`;
+      await load();
+      return false;
+    }
     // Take selection is a current mix edit, never a request to preview the
     // run that originally produced the selected take.
     selectedRunId = '';
-    await load(true, false);
+    await load();
+    return true;
   }
 
   function waitForStartedRunReconciliation(
@@ -1767,7 +1822,7 @@
       // A terminal event can arrive immediately after the first running
       // snapshot. Do one prompt authoritative refresh so status-filtered rows
       // return without waiting for the long-lived SSE safety interval.
-      await load(true, true);
+      await load();
     } finally {
       if (startedRunReconciliation === controller)
         startedRunReconciliation = undefined;
@@ -1830,7 +1885,6 @@
     }
     if (operation === 'rvc' && !rvcModel) {
       openRvc();
-      expandIfCollapsed();
       error = 'Choose an RVC model before converting audio.';
       return false;
     }
@@ -1878,10 +1932,14 @@
         selectedRunId && ids.length ? null : payload.plan_revision_id || null,
         staleOnly,
         settingsSourceRunId || null,
-        attempt
+        attempt,
+        ({ detail }) => (regenerationNotice = detail)
       );
       // Acceptance survives a later refresh error; retrying would create another take.
       accepted = true;
+      // The page was left meanwhile: the run is shown when it is opened again.
+      if (disposed) return accepted;
+      regenerationNotice = '';
       generationStore.upsertRun(started);
       if (operation === 'regenerate') {
         regenerationNotice = started.resume_source_on_completion
@@ -1892,10 +1950,10 @@
       // New generation should be visible in the live Active mix while it
       // runs; history remains an explicit comparison view.
       selectedRunId = '';
-      expandIfCollapsed();
       await load();
       void reconcileStartedRun();
     } catch (caught) {
+      regenerationNotice = '';
       error = errorMessage(caught);
     } finally {
       loading = false;
@@ -1936,7 +1994,7 @@
       (summary?.plan_revision_id &&
         summary.plan_revision_id !== payload.plan_revision_id)
     ) {
-      await load(true, false);
+      await load();
       if (generationStore.error) return;
     }
     if (selectedRun) settingsSourceRunId = selectedRun.id;
@@ -1965,7 +2023,6 @@
     // New generation is visible in the live Active mix while it runs;
     // history remains an explicit comparison view.
     selectedRunId = '';
-    expandIfCollapsed();
     await load();
     void reconcileStartedRun();
   }
@@ -2022,10 +2079,21 @@
     ]);
   }
 
+  let disposed = false;
+  let runActionBusy = $state(false);
   async function action(name: 'pause' | 'resume' | 'cancel') {
-    if (!run) return;
-    generationStore.upsertRun(await generationApi.runAction(run.id, name));
-    await load();
+    if (!run || runActionBusy) return;
+    runActionBusy = true;
+    error = '';
+    try {
+      await generationApi.runAction(run.id, name);
+      generationStore.reconcileActivity();
+      await load();
+    } catch (caught) {
+      error = errorMessage(caught);
+    } finally {
+      runActionBusy = false;
+    }
   }
 
   async function continueTimingRepair() {
@@ -2106,6 +2174,93 @@
   $effect(() => {
     if (playback.activePlayingId) selectedRow = playback.activePlayingId;
   });
+  // The page goes along with what is read until the person scrolls away.
+  const SCROLL_KEYS = new Set([
+    'ArrowUp',
+    'ArrowDown',
+    'PageUp',
+    'PageDown',
+    'Home',
+    'End',
+    ' '
+  ]);
+  let followPlayback = $state(true);
+  $effect(() => {
+    if (!playback.active) followPlayback = true;
+  });
+  const playingHere = $derived(
+    payload.items.some((item) => item.id === playback.activePlayingId)
+  );
+  $effect(() => {
+    const id = playback.activePlayingId;
+    if (id && playingHere && followPlayback)
+      untrack(() => void revealSegment(id));
+  });
+  $effect(() => {
+    const root = segmentScrollRoot;
+    if (!root || !playback.active) return;
+    const byHand = (event: Event) => {
+      if (event instanceof KeyboardEvent && !SCROLL_KEYS.has(event.key)) return;
+      // A press counts on the scroll bar itself only.
+      if (event.type === 'pointerdown' && event.target !== root) return;
+      followPlayback = false;
+      segmentTable?.stopReveal();
+    };
+    const signs = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
+    for (const sign of signs)
+      root.addEventListener(sign, byHand, { passive: true });
+    return () => {
+      for (const sign of signs) root.removeEventListener(sign, byHand);
+    };
+  });
+  /** Read the list from a passage on and show that passage, or the next one. */
+  async function readFrom(ordinal: number) {
+    if (!payload.items.some((item) => item.ordinal === ordinal)) {
+      const result = await generationStore
+        .load({
+          ...loadOptions(),
+          startOrdinal: Math.max(0, ordinal - 10)
+        })
+        .catch(() => undefined);
+      if (!result || result.discarded) return;
+      await applyLoadResult(result);
+    }
+    const row =
+      payload.items.find((item) => item.ordinal >= ordinal) ??
+      payload.items.at(-1);
+    if (row) await revealSegment(row.id, 'center');
+    return row;
+  }
+
+  async function backToVoice() {
+    followPlayback = true;
+    const playing = workspaceState.items.find(
+      (item) => item.id === playback.activePlayingId
+    );
+    if (playing?.ordinal !== undefined) await readFrom(playing.ordinal);
+  }
+
+  let wantedNumber = $state<number | null>(null);
+  function goToSegment(event: SubmitEvent) {
+    event.preventDefault();
+    if (!wantedNumber) return;
+    const wanted = Math.max(1, Math.trunc(wantedNumber));
+    const number =
+      filter === 'all' && !searchQuery
+        ? Math.min(wanted, payload.total)
+        : wanted;
+    afterDraft(() => {
+      followPlayback = false;
+      void readFrom(number - 1).then((row) => {
+        if (!row) return;
+        selectedRow = row.id;
+        wantedNumber = row.ordinal + 1;
+        const address = new URL(page.url);
+        address.searchParams.set('segment', String(row.ordinal + 1));
+        replaceState(address, page.state);
+      });
+    });
+  }
   const playlistActive = $derived(playback.active);
   const playlistPaused = $derived(playback.paused);
   const activePlayingId = $derived(playback.activePlayingId);
@@ -2116,12 +2271,15 @@
 
   async function togglePlaylistPlayback() {
     if (generationStore.status === 'idle') {
-      await load(true, false);
+      await load();
       if (generationStore.error) return;
     }
     // Starting the playlist takes over audibility: drop any mounted row
     // preview so the previous take stops with its unmounted element.
-    if (!playback.active) previewSegmentId = '';
+    if (!playback.active) {
+      previewSegmentId = '';
+      workspaceState.playFromList();
+    }
     playback.toggle(selectedRow);
   }
 
@@ -2129,6 +2287,7 @@
     // Controller playback (keyboard shortcut, reading view, popovers) also
     // takes over: unmount the row preview so it stops.
     previewSegmentId = '';
+    workspaceState.playFromList();
     const queued = workspaceState.items.find(
       (candidate) => candidate.id === item.id
     );
@@ -2159,7 +2318,7 @@
     const task = generationStore.runs.find(
       (item) => item.id === take.generation_task_run_id
     );
-    const tts = task?.settings_snapshot?.tts as
+    const tts = (task?.settings_snapshot?.tts ?? task?.speech_settings) as
       Record<string, unknown> | undefined;
     const alternate = tts
       ? [...new Set([tts.service, tts.model, tts.voice].filter(Boolean))].join(
@@ -2242,7 +2401,7 @@
       generationStore.removeRun(selectedHistoryRun.id);
       settingsSourceRunId = '';
       selectedRunId = '';
-      await load(true, false);
+      await load();
     } catch (caught) {
       error = errorMessage(caught);
     } finally {
@@ -2275,16 +2434,12 @@
 
   async function searchAllMatches(controller: AbortController) {
     searchItems = [];
-    if (!searchQuery) {
-      searchLoading = false;
-      await load(true, false);
-      return;
-    }
     // The full-plan scan below only runs for a live query. A hidden panel
     // always clears its query on close, so it never triggers this path.
-    if (!searchOpen) {
+    // Opening the panel or showing the other text changes no rows.
+    if (!searchQuery || !searchOpen) {
       searchLoading = false;
-      await load(true, false);
+      if (!generationStore.shows(loadOptions())) await load();
       return;
     }
     searchLoading = true;
@@ -2324,7 +2479,7 @@
         if (page.next_cursor == null) break;
         query.set('cursor', String(page.next_cursor));
       } while (!controller.signal.aborted);
-      await load(true, false);
+      await load();
       if (!controller.signal.aborted) searchItems = items;
     } catch (caught) {
       if (!controller.signal.aborted) error = errorMessage(caught);
@@ -2355,7 +2510,7 @@
     selectedRows = [];
     selectionAnchor = '';
     stopPlayback();
-    await load(true, false);
+    await load();
     if (selectedRun) settingsSourceRunId = selectedRun.id;
   }
 
@@ -2377,7 +2532,7 @@
     selectedRows = [];
     selectionAnchor = '';
     stopPlayback();
-    await load(true, false);
+    await load();
   }
 
   // Adopt an edit-copy (R1 -> R2) returned by a bulk save: remap
@@ -2415,9 +2570,9 @@
           ? { ...item, ...fresh, id: idMap.get(item.id) ?? item.id }
           : item;
       });
-      await load(true, true);
+      await load();
       if (copiedRevision && payload.plan_revision_id !== copiedRevision) {
-        await load(true, true);
+        await load();
       }
       if (copiedRevision && payload.plan_revision_id !== copiedRevision) {
         throw new Error(
@@ -2495,15 +2650,9 @@
     const item = searchItems[match.itemIndex];
     if (!item) return;
     if (!payload.items.some((row) => row.id === item.id)) {
-      applyLoadResult(
+      await applyLoadResult(
         await generationStore.load({
-          filter,
-          selectedRunId,
-          selectedRunVersionId,
-          search: searchParams,
-          audioVersionSide,
-          reset: true,
-          preserveLoaded: false,
+          ...loadOptions(),
           startOrdinal: item.ordinal
         })
       );
@@ -2639,10 +2788,9 @@
   }
 
   function onGlobalDrawerKeydown(event: KeyboardEvent) {
-    if (mode === 'collapsed' || event.defaultPrevented || event.isComposing)
-      return;
+    if (event.defaultPrevented || event.isComposing) return;
     // Search is reachable from an editor too, but never steal shortcuts from
-    // a modal or intercept browser shortcuts while this drawer is collapsed.
+    // a modal.
     if (
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
@@ -2812,7 +2960,7 @@
 
   onMount(() => {
     workspaceState.loadFromView = async () => {
-      await Promise.all([load(false), speechOptions.refreshSettings()]);
+      await Promise.all([loadNext(), speechOptions.refreshSettings()]);
       await tick();
     };
     if (settingsSourceRunId)
@@ -2836,7 +2984,7 @@
     const visible = () => {
       if (document.visibilityState === 'visible') {
         generationStore.reconcileActivity();
-        void load(true, true);
+        void load();
         void speechOptions.refreshSettings();
       }
     };
@@ -2859,6 +3007,7 @@
       () => document.visibilityState !== 'hidden'
     );
     return () => {
+      disposed = true;
       rememberView();
       workspaceState.loadFromView = null;
       // The project retains only the compact audio queue while it is playing.
@@ -2891,7 +3040,7 @@
           entries.some((entry) => entry.isIntersecting) &&
           !generationStore.paging
         )
-          void load(false);
+          void loadNext();
       },
       { root: segmentScrollRoot, rootMargin: '0px 0px 400px 0px' }
     );
@@ -2923,8 +3072,7 @@
   });
   $effect(() => {
     const editing = !simpleMode;
-    if (mode !== 'collapsed')
-      void untrack(() => loadSupportingOptions(editing));
+    void untrack(() => loadSupportingOptions(editing));
   });
   let lastSpeechScope = '';
   $effect(() => {
@@ -2959,7 +3107,6 @@
     void searchOpen;
     void searchScope;
     void searchField;
-    if (mode === 'collapsed') return;
     searchLoading = Boolean(searchQuery);
     const controller = new AbortController();
     searchController = controller;
@@ -2992,7 +3139,7 @@
         () => {
           if (document.visibilityState !== 'hidden') {
             generationStore.reconcileActivity();
-            void load(true, true);
+            void load();
           }
         },
         appState.eventsHealthy ? 10_000 : 2_500
@@ -3074,7 +3221,7 @@
       <a
         class="btn btn-sm btn-secondary"
         href={`/sessions/${encodeURIComponent(sessionId)}/speech`}
-        >Annotate &amp; review</a
+        >Speakers &amp; delivery</a
       >
       <span
         class="drawer-summary muted min-w-0 whitespace-nowrap text-xs"
@@ -3085,6 +3232,16 @@
             'Active mix'}{#if headerAssembly}
             · output {headerAssembly.status}{/if}{/if}</span
       >
+      {#if headerTotal > 20}<form onsubmit={goToSegment}>
+          <label class="muted flex items-center gap-2 text-xs whitespace-nowrap"
+            >Go to segment <input
+              type="number"
+              min="1"
+              bind:value={wantedNumber}
+              class="input input-sm w-20"
+            /></label
+          >
+        </form>{/if}
       {#if selectedRunUsage?.commercial}<span class="cost-pill"
           >{selectedRunUsage.estimated ? 'Est.' : ''}
           {selectedRunCost}{selectedRunUsage.has_unpriced_usage
@@ -3104,12 +3261,12 @@
         >
           <span style={`width:${progressPercent(headerRun.progress)}%`}></span>
         </div>
-        <span class="muted text-[.65rem] tabular-nums"
+        <span class="muted text-xs tabular-nums"
           >{progressPercent(headerRun.progress)}%</span
         >
         {#if headerRun.progress_detail || ['queued', 'running'].includes(headerRun.status)}
           <span
-            class="activity-detail muted text-[.65rem]"
+            class="activity-detail muted text-xs"
             title={headerRun.progress_detail ?? ''}
             >{headerRun.progress_detail ??
               (headerRun.status === 'queued'
@@ -3130,28 +3287,27 @@
           <span style={`width:${progressPercent(headerAssembly.progress)}%`}
           ></span>
         </div>
-        <span class="muted text-[.65rem] tabular-nums"
+        <span class="muted text-xs tabular-nums"
           >{progressPercent(headerAssembly.progress)}%</span
         >
         {#if headerAssembly.progress_detail || headerAssembly.status === 'queued'}
           <span
-            class="activity-detail muted text-[.65rem]"
+            class="activity-detail muted text-xs"
             title={headerAssembly.progress_detail ?? ''}
             >{headerAssembly.progress_detail ??
               'Waiting for an available worker'}</span
           >
         {/if}
       {/if}
-      {#if !simpleMode && mode !== 'collapsed' && boundaryRiskCount > 0}
+      {#if !simpleMode && boundaryRiskCount > 0}
         <button
-          class="boundary-flags inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-amber-500/25 bg-amber-500/12 px-2.5 py-1 text-[.62rem] font-semibold text-[var(--ink)] hover:bg-amber-500/20"
+          class="boundary-flags inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--warning-soft)]"
           aria-pressed={filter === 'boundary_flags'}
           aria-label={`Show ${boundaryRiskCount} flagged speech blocks`}
           onclick={() =>
             afterDraft(() => {
               filter = filter === 'boundary_flags' ? 'all' : 'boundary_flags';
               viewMode = 'segments';
-              mode = 'full';
             })}
           title="Show only speech blocks with boundary review flags"
         >
@@ -3198,6 +3354,12 @@
             title="Stop playlist"
             aria-label="Stop playlist"><Square size={14} /></button
           >
+          {#if !followPlayback || !playingHere}<button
+              onclick={() => void backToVoice()}
+              class="action"
+              title="Show what is being read and go along with it"
+              >Back to the voice</button
+            >{/if}
         {/if}
       </div>
       <ProjectSoundControls
@@ -3217,310 +3379,301 @@
               : null;
         }}
       />
-      {#if mode !== 'collapsed'}
-        <button
-          type="button"
-          data-generation-search-toggle
-          onclick={() => (searchOpen ? closeSearch() : openSearch())}
-          class="action icon-action"
-          class:active={searchOpen}
-          title={simpleMode ? 'Search (Ctrl+K)' : 'Search and replace (Ctrl+K)'}
-          aria-label={simpleMode ? 'Search' : 'Search and replace'}
-          aria-keyshortcuts="Control+k Meta+k"
-          aria-expanded={searchOpen}
-          aria-controls="generation-search-panel"
-        >
-          <Search size={14} />
-        </button>
-        {#if !simpleMode}
-          <div class="dropdown-wrapper">
-            <button
-              onclick={() => {
-                displayMenuOpen = !displayMenuOpen;
-                settingsMenuOpen = false;
-                regenerateMenuOpen = false;
-                planMenuOpen = false;
-              }}
-              class="action icon-action"
-              class:active={displayMenuOpen}
-              title={`Display options · ${activeFilterLabel}`}
-              aria-label="Display options"
-              aria-expanded={displayMenuOpen}
-            >
-              <Eye size={14} />
-            </button>
-            {#if displayMenuOpen}
-              <div class="dropdown-menu left">
-                <span class="dropdown-section-title">Show segments</span>
-                <label class="dropdown-item"
-                  >Filter<select
-                    aria-label="Segments to display"
-                    value={filter}
-                    onchange={(event) => {
-                      displayMenuOpen = false;
-                      const next = event.currentTarget.value as SegmentFilter;
-                      afterDraft(() => {
-                        filter = next;
-                      });
-                    }}
-                    class="mini"
-                    >{#each SEGMENT_FILTER_OPTIONS as option}<option
-                        value={option.value}>{option.label}</option
-                      >{/each}</select
-                  ></label
-                >
-                <span class="dropdown-section-title">View Mode</span>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  class:active={viewMode === 'segments'}
-                  onclick={() => {
-                    viewMode = 'segments';
+      <button
+        type="button"
+        data-generation-search-toggle
+        onclick={() => (searchOpen ? closeSearch() : openSearch())}
+        class="action icon-action"
+        class:active={searchOpen}
+        title={simpleMode ? 'Search (Ctrl+K)' : 'Search and replace (Ctrl+K)'}
+        aria-label={simpleMode ? 'Search' : 'Search and replace'}
+        aria-keyshortcuts="Control+k Meta+k"
+        aria-expanded={searchOpen}
+        aria-controls="generation-search-panel"
+      >
+        <Search size={14} />
+      </button>
+      {#if !simpleMode}
+        <div class="dropdown-wrapper">
+          <button
+            onclick={() => {
+              displayMenuOpen = !displayMenuOpen;
+              settingsMenuOpen = false;
+              regenerateMenuOpen = false;
+              planMenuOpen = false;
+            }}
+            class="action icon-action"
+            class:active={displayMenuOpen}
+            title={`Display options · ${activeFilterLabel}`}
+            aria-label="Display options"
+            aria-expanded={displayMenuOpen}
+          >
+            <Eye size={14} />
+          </button>
+          {#if displayMenuOpen}
+            <div class="dropdown-menu left">
+              <span class="dropdown-section-title">Show segments</span>
+              <label class="dropdown-item"
+                >Filter<select
+                  aria-label="Segments to display"
+                  value={filter}
+                  onchange={(event) => {
                     displayMenuOpen = false;
+                    const next = event.currentTarget.value as SegmentFilter;
+                    afterDraft(() => {
+                      filter = next;
+                    });
                   }}
-                >
-                  <ListMusic size={13} /> Segments table
-                </button>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  class:active={viewMode === 'reading'}
-                  onclick={() => {
-                    viewMode = 'reading';
-                    displayMenuOpen = false;
-                  }}
-                >
-                  <BookOpenText size={13} /> Reading view
-                </button>
-                <div class="dropdown-divider"></div>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  aria-pressed={showAudioColumns}
-                  onclick={() => {
-                    showAudioColumns = !showAudioColumns;
-                    displayMenuOpen = false;
-                  }}
-                >
-                  {showAudioColumns
-                    ? 'Hide audio columns'
-                    : 'Show audio columns'}
-                </button>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  aria-pressed={showDirectionDetails}
-                  onclick={() => {
-                    showDirectionDetails = !showDirectionDetails;
-                    displayMenuOpen = false;
-                  }}
-                >
-                  {showDirectionDetails
-                    ? 'Hide direction details'
-                    : 'Show direction details'}
-                </button>
-                <div class="dropdown-divider"></div>
-                <span class="dropdown-section-title">Text layer</span>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  class:active={textMode === 'display'}
-                  onclick={() => {
-                    changeTextMode('display');
-                    displayMenuOpen = false;
-                  }}
-                >
-                  Script / subtitle text
-                </button>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  class:active={textMode === 'speech'}
-                  onclick={() => {
-                    changeTextMode('speech');
-                    displayMenuOpen = false;
-                  }}
-                >
-                  Speech text · optimized where available
-                </button>
-                <div class="dropdown-divider"></div>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  aria-pressed={showSpeechAnnotations}
-                  onclick={() => {
-                    showSpeechAnnotations = !showSpeechAnnotations;
-                    if (showSpeechAnnotations) showPassageBoundaries = false;
-                    displayMenuOpen = false;
-                  }}
-                  >{showSpeechAnnotations
-                    ? 'Hide voices and delivery'
-                    : 'Show voices and delivery'}</button
-                >
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  aria-pressed={showPassageBoundaries}
-                  onclick={() => {
-                    showPassageBoundaries = !showPassageBoundaries;
-                    if (showPassageBoundaries) showSpeechAnnotations = false;
-                    savePassageVisibility(showPassageBoundaries);
-                    passageActions = null;
-                    displayMenuOpen = false;
-                  }}
-                >
-                  {showPassageBoundaries
-                    ? 'Hide passage boundaries'
-                    : 'Show passage boundaries'}
-                </button>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  aria-pressed={showRepairHistory}
-                  disabled={!repairHistoryRun?.timing_repair}
-                  title={repairHistoryRun?.timing_repair
-                    ? 'Show or hide automatic split and timing-repair history'
-                    : secondPassSkipExplanation(repairHistoryRun) ||
-                      'No timing-repair history is available for this audio view'}
-                  onclick={() => {
-                    showRepairHistory = !showRepairHistory;
-                    displayMenuOpen = false;
-                  }}
-                >
-                  {showRepairHistory
-                    ? 'Hide split / repair history'
-                    : 'Show split / repair history'}
-                </button>
-              </div>
-            {/if}
-          </div>
-          <div class="dropdown-wrapper">
-            <button
-              type="button"
-              class="action"
-              aria-label="Speech plans"
-              aria-expanded={planMenuOpen}
-              disabled={!payload.plan_revision_id}
-              onclick={() => {
-                planMenuOpen = !planMenuOpen;
-                displayMenuOpen = false;
-                settingsMenuOpen = false;
-                regenerateMenuOpen = false;
-              }}>Plans</button
-            >
-            {#if planMenuOpen}<div
-                class="dropdown-menu plan-menu left"
-                use:positionPlanMenu
+                  class="mini"
+                  >{#each SEGMENT_FILTER_OPTIONS as option}<option
+                      value={option.value}>{option.label}</option
+                    >{/each}</select
+                ></label
               >
-                {#if payload.plan_revision_id}{#key `${sessionId}:${payload.plan_revision_id}:${selectedRunId}`}<GenerationPlanReviewBar
-                      {sessionId}
-                      revisionId={payload.plan_revision_id}
-                      current={!selectedRunId &&
-                        payload.is_active_revision !== false}
-                      refreshKey={payload.plan_revision_id}
-                      blocked={loading ||
-                        generationStore.status === 'loading' ||
-                        generationStore.status === 'stale' ||
-                        topologyBusy ||
-                        inspectorDirty ||
-                        inspectorPending ||
-                        pendingSegmentUpdates > 0 ||
-                        [
-                          'queued',
-                          'running',
-                          'pausing',
-                          'cancel_requested'
-                        ].includes(run?.status ?? '')}
-                      beforeReview={settlePlanReviewEdits}
-                      onrefresh={() => load(true, false)}
-                    />{/key}{/if}
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  onclick={() => {
-                    planMenuOpen = false;
-                    openCurrentPlan();
-                  }}><PencilLine size={14} />Edit current plan</button
-                >
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  disabled={sceneBreaksBlocked}
-                  title={sceneBreaksBlocked
-                    ? 'Available on the active plan, with no run selected or running and no edit pending.'
-                    : undefined}
-                  onclick={() => {
-                    planMenuOpen = false;
-                    sceneBreaksOpen = true;
-                  }}>Mark scene breaks…</button
-                >
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  disabled={Boolean(selectedRunId)}
-                  onclick={() => {
-                    planMenuOpen = false;
-                    planHistory?.openHistory();
-                  }}>Details &amp; versions…</button
-                >
-              </div>{/if}
-          </div>
-          <SpeechPlanHistory
-            bind:this={planHistory}
-            showTrigger={false}
-            {sessionId}
-            activeRevisionId={selectedRunId
-              ? null
-              : payload.plan_revision_id || null}
-            disabled={loading ||
-              topologyBusy ||
-              inspectorDirty ||
-              inspectorPending ||
-              pendingSegmentUpdates > 0 ||
-              ['queued', 'running', 'pausing', 'cancel_requested'].includes(
-                run?.status ?? ''
-              )}
-            onselect={async (revisionId) => {
-              await sessionFlowAction(sessionId, 'generation-plan/select', {
-                revision_id: revisionId,
-                expected_plan_revision_id: payload.plan_revision_id
-              });
-              selectedRunId = '';
-              settingsSourceRunId = '';
-              await load(true, false);
-            }}
-            onrestore={(revisionId) =>
-              reviseSpeechBlocks({
-                action: 'restore',
-                target_revision_id: revisionId
-              })}
-            ongenerate={async (staleOnly) => {
-              openGenerationStart(staleOnly ? 'refresh' : 'all');
-            }}
-          />
-          {#if payload.parent_revision_id && !selectedRunId}
-            <button
-              type="button"
-              onclick={undoSpeechBlockRevision}
-              disabled={topologyDisabled}
-              class="action icon-action"
-              title={topologyUndoLabel}
-              aria-label={topologyUndoLabel}
-            >
-              <Undo2 size={14} />
-            </button>
+              <span class="dropdown-section-title">View Mode</span>
+              <button
+                type="button"
+                class="dropdown-item"
+                class:active={viewMode === 'segments'}
+                onclick={() => {
+                  viewMode = 'segments';
+                  displayMenuOpen = false;
+                }}
+              >
+                <ListMusic size={13} /> Segments table
+              </button>
+              <button
+                type="button"
+                class="dropdown-item"
+                class:active={viewMode === 'reading'}
+                onclick={() => {
+                  viewMode = 'reading';
+                  displayMenuOpen = false;
+                }}
+              >
+                <BookOpenText size={13} /> Reading view
+              </button>
+              <div class="dropdown-divider"></div>
+              <button
+                type="button"
+                class="dropdown-item"
+                aria-pressed={showAudioColumns}
+                onclick={() => {
+                  showAudioColumns = !showAudioColumns;
+                  displayMenuOpen = false;
+                }}
+              >
+                {showAudioColumns ? 'Hide audio columns' : 'Show audio columns'}
+              </button>
+              <button
+                type="button"
+                class="dropdown-item"
+                aria-pressed={showDirectionDetails}
+                onclick={() => {
+                  showDirectionDetails = !showDirectionDetails;
+                  displayMenuOpen = false;
+                }}
+              >
+                {showDirectionDetails
+                  ? 'Hide direction details'
+                  : 'Show direction details'}
+              </button>
+              <div class="dropdown-divider"></div>
+              <span class="dropdown-section-title">Text layer</span>
+              <button
+                type="button"
+                class="dropdown-item"
+                class:active={textMode === 'display'}
+                onclick={() => {
+                  changeTextMode('display');
+                  displayMenuOpen = false;
+                }}
+              >
+                Script / subtitle text
+              </button>
+              <button
+                type="button"
+                class="dropdown-item"
+                class:active={textMode === 'speech'}
+                onclick={() => {
+                  changeTextMode('speech');
+                  displayMenuOpen = false;
+                }}
+              >
+                Speech text · optimized where available
+              </button>
+              <div class="dropdown-divider"></div>
+              <button
+                type="button"
+                class="dropdown-item"
+                aria-pressed={showSpeechAnnotations}
+                onclick={() => {
+                  showSpeechAnnotations = !showSpeechAnnotations;
+                  if (showSpeechAnnotations) showPassageBoundaries = false;
+                  displayMenuOpen = false;
+                }}
+                >{showSpeechAnnotations
+                  ? 'Hide voices and delivery'
+                  : 'Show voices and delivery'}</button
+              >
+              <button
+                type="button"
+                class="dropdown-item"
+                aria-pressed={showPassageBoundaries}
+                onclick={() => {
+                  showPassageBoundaries = !showPassageBoundaries;
+                  if (showPassageBoundaries) showSpeechAnnotations = false;
+                  savePassageVisibility(showPassageBoundaries);
+                  passageActions = null;
+                  displayMenuOpen = false;
+                }}
+              >
+                {showPassageBoundaries
+                  ? 'Hide passage boundaries'
+                  : 'Show passage boundaries'}
+              </button>
+              <button
+                type="button"
+                class="dropdown-item"
+                aria-pressed={showRepairHistory}
+                disabled={!repairHistoryRun?.timing_repair}
+                title={repairHistoryRun?.timing_repair
+                  ? 'Show or hide automatic split and timing-repair history'
+                  : secondPassSkipExplanation(repairHistoryRun) ||
+                    'No timing-repair history is available for this audio view'}
+                onclick={() => {
+                  showRepairHistory = !showRepairHistory;
+                  displayMenuOpen = false;
+                }}
+              >
+                {showRepairHistory
+                  ? 'Hide split / repair history'
+                  : 'Show split / repair history'}
+              </button>
+            </div>
           {/if}
+        </div>
+        <div class="dropdown-wrapper">
+          <button
+            type="button"
+            class="action"
+            aria-label="Speech plans"
+            aria-expanded={planMenuOpen}
+            disabled={!payload.plan_revision_id}
+            onclick={() => {
+              planMenuOpen = !planMenuOpen;
+              displayMenuOpen = false;
+              settingsMenuOpen = false;
+              regenerateMenuOpen = false;
+            }}>Plans</button
+          >
+          {#if planMenuOpen}<div
+              class="dropdown-menu plan-menu left"
+              use:positionPlanMenu
+            >
+              {#if payload.plan_revision_id}{#key `${sessionId}:${payload.plan_revision_id}:${selectedRunId}`}<GenerationPlanReviewBar
+                    {sessionId}
+                    revisionId={payload.plan_revision_id}
+                    current={!selectedRunId &&
+                      payload.is_active_revision !== false}
+                    refreshKey={payload.plan_revision_id}
+                    blocked={loading ||
+                      generationStore.status === 'loading' ||
+                      generationStore.status === 'stale' ||
+                      topologyBusy ||
+                      inspectorDirty ||
+                      inspectorPending ||
+                      pendingSegmentUpdates > 0 ||
+                      [
+                        'queued',
+                        'running',
+                        'pausing',
+                        'cancel_requested'
+                      ].includes(run?.status ?? '')}
+                    beforeReview={settlePlanReviewEdits}
+                    onrefresh={() => load()}
+                  />{/key}{/if}
+              <button
+                type="button"
+                class="dropdown-item"
+                onclick={() => {
+                  planMenuOpen = false;
+                  openCurrentPlan();
+                }}><PencilLine size={14} />Edit current plan</button
+              >
+              <button
+                type="button"
+                class="dropdown-item"
+                disabled={sceneBreaksBlocked}
+                title={sceneBreaksBlocked
+                  ? 'Available on the active plan, with no run selected or running and no edit pending.'
+                  : undefined}
+                onclick={() => {
+                  planMenuOpen = false;
+                  sceneBreaksOpen = true;
+                }}>Mark scene breaks…</button
+              >
+              <button
+                type="button"
+                class="dropdown-item"
+                disabled={Boolean(selectedRunId)}
+                onclick={() => {
+                  planMenuOpen = false;
+                  planHistory?.openHistory();
+                }}>Details &amp; versions…</button
+              >
+            </div>{/if}
+        </div>
+        <SpeechPlanHistory
+          bind:this={planHistory}
+          {sessionId}
+          activeRevisionId={selectedRunId
+            ? null
+            : payload.plan_revision_id || null}
+          disabled={loading ||
+            topologyBusy ||
+            inspectorDirty ||
+            inspectorPending ||
+            pendingSegmentUpdates > 0 ||
+            ['queued', 'running', 'pausing', 'cancel_requested'].includes(
+              run?.status ?? ''
+            )}
+          onselect={async (revisionId) => {
+            await sessionFlowAction(sessionId, 'generation-plan/select', {
+              revision_id: revisionId,
+              expected_plan_revision_id: payload.plan_revision_id
+            });
+            selectedRunId = '';
+            settingsSourceRunId = '';
+            await load();
+          }}
+          onrestore={(revisionId) =>
+            reviseSpeechBlocks({
+              action: 'restore',
+              target_revision_id: revisionId
+            })}
+          ongenerate={async (staleOnly) => {
+            openGenerationStart(staleOnly ? 'refresh' : 'all');
+          }}
+        />
+        {#if payload.parent_revision_id && !selectedRunId}
+          <button
+            type="button"
+            onclick={undoSpeechBlockRevision}
+            disabled={topologyDisabled}
+            class="action icon-action"
+            title={topologyUndoLabel}
+            aria-label={topologyUndoLabel}
+          >
+            <Undo2 size={14} />
+          </button>
         {/if}
       {/if}
       <div class="drawer-actions ml-auto flex flex-wrap gap-2">
         {#if simpleMode}<a class="action" href={`/sessions/${sessionId}/output`}
             >Output</a
           >{/if}
-        {#if mode === 'collapsed' && headerRun}
-          <button class="action" onclick={() => (mode = 'full')}
-            >Open generation controls</button
-          >
-        {:else if !run || ['completed', 'partial', 'failed', 'canceled', 'paused'].includes(run.status)}
+        {#if !run || ['completed', 'partial', 'failed', 'canceled', 'paused'].includes(run.status)}
           <button
             onclick={() => openGenerationStart(selectedRun ? 'all' : 'refresh')}
             disabled={loading ||
@@ -3534,16 +3687,18 @@
             ><Play size={14} /> Generate</button
           >
         {/if}
-        {#if mode !== 'collapsed' && run?.status === 'paused'}
+        {#if run?.status === 'paused'}
           <button
             onclick={() => action('resume')}
+            disabled={runActionBusy}
             class="action"
             title="Continue the paused run with its saved voice and settings"
             ><Play size={14} /> Resume previous run</button
           >
-        {:else if mode !== 'collapsed' && run && ['queued', 'running'].includes(run.status)}
+        {:else if run && ['queued', 'running'].includes(run.status)}
           <button
             onclick={() => action('pause')}
+            disabled={runActionBusy}
             class="action icon-action"
             title="Stop safely after the current segment"
             aria-label="Stop safely after the current segment"
@@ -3551,7 +3706,8 @@
           >
           <button
             onclick={() => action('cancel')}
-            class="action icon-action text-red-500"
+            disabled={runActionBusy}
+            class="action icon-action text-[var(--danger)]"
             title="Cancel generation run immediately"
             aria-label="Cancel generation run immediately"
             ><Square size={14} /></button
@@ -3568,546 +3724,525 @@
     </div>
   </header>
 
-  {#if mode !== 'collapsed'}
-    <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
-      {#if !simpleMode}<div
-          class="flex flex-wrap items-center justify-end gap-2 border-b border-[var(--line)] p-3"
-        >
-          <span class="mr-auto text-xs text-[var(--muted)]">
-            {textMode === 'speech'
-              ? 'TTS speech'
-              : 'Display / subtitles'}{textMode === 'speech' && optimizedPlan
-              ? ' · optimized source'
-              : ''} ·
-            <a class="underline" href={`/sessions/${sessionId}#voice-setup`}
-              >{projectMultiVoice
-                ? 'Multiple voices'
-                : isVoiceover
-                  ? 'One voice'
-                  : 'One narrator'}</a
-            >
-            {#if filter !== 'all'}
-              · {activeFilterLabel}{/if}
+  <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+    {#if !simpleMode}<div
+        class="flex flex-wrap items-center justify-end gap-2 border-b border-[var(--line)] p-3"
+      >
+        <span class="mr-auto text-xs text-[var(--muted)]">
+          {textMode === 'speech'
+            ? 'TTS speech'
+            : 'Display / subtitles'}{textMode === 'speech' && optimizedPlan
+            ? ' · optimized source'
+            : ''} ·
+          <a class="underline" href={`/sessions/${sessionId}#voice-setup`}
+            >{projectMultiVoice
+              ? 'Multiple voices'
+              : isVoiceover
+                ? 'One voice'
+                : 'One narrator'}</a
+          >
+          {#if filter !== 'all'}
+            · {activeFilterLabel}{/if}
+        </span>
+        {#if settingsSourceRunId}
+          <span class="muted text-xs" data-generation-settings-source>
+            Settings from {settingsSourceRun?.label ?? 'selected run'}
           </span>
-          {#if settingsSourceRunId}
-            <span class="muted text-xs" data-generation-settings-source>
-              Settings from {settingsSourceRun?.label ?? 'selected run'}
-            </span>
-          {/if}
-          {#if runs.length}
-            <label
-              class="run-picker flex items-center gap-2 text-xs font-semibold"
-              >Audio view
-              <select
-                value={selectedRunId}
-                onchange={changeSelectedRun}
-                class="mini max-w-[22rem]"
-              >
-                <option value="">Active mix · current selections</option>
-                {#each runs as item}<option value={item.id}
-                    >History · {item.label} · {generationHistoryStatus(
-                      item
-                    )}</option
-                  >{/each}
-              </select>
-            </label>
-            <button
-              onclick={deleteSelectedRun}
-              disabled={loading ||
-                !selectedRun ||
-                outputRunBusy(selectedHistoryRun?.id ?? selectedRun.id)}
-              class="action text-red-500"
-              title={selectedRun
-                ? 'Delete this run and the audio only it uses'
-                : 'Choose a run from Audio view to delete it'}
-              ><Trash2 size={14} /> Delete run</button
+        {/if}
+        {#if runs.length}
+          <label
+            class="run-picker flex items-center gap-2 text-xs font-semibold"
+            >Audio view
+            <select
+              value={selectedRunId}
+              onchange={changeSelectedRun}
+              class="input input-sm max-w-[22rem]"
             >
-            <span class="h-6 w-px bg-[var(--line)]"></span>
-          {/if}
-          <div class="dropdown-wrapper">
-            <button
-              onclick={() => {
-                regenerateMenuOpen = !regenerateMenuOpen;
-                if (regenerateMenuOpen) showMarked();
-                displayMenuOpen = false;
-                settingsMenuOpen = false;
-              }}
-              disabled={loading ||
-                topologyBusy ||
-                pendingSegmentUpdates > 0 ||
-                (!payload.plan_revision_id && !selectedSegmentIds.length)}
-              class="action icon-action"
-              class:active={regenerateMenuOpen}
-              title="Regenerate stale, selected, or marked takes"
-              aria-label="Regeneration options"
-              aria-expanded={regenerateMenuOpen}
-            >
-              <RefreshCw size={14} />
-            </button>
-            {#if regenerateMenuOpen}
-              <div class="dropdown-menu">
-                <span class="dropdown-section-title">Standard settings</span>
-                {#if !selectedRunId}
-                  <button
-                    type="button"
-                    class="dropdown-item"
-                    onclick={regenerateAllStale}
-                  >
-                    <RefreshCw size={13} /> Regenerate all stale
-                  </button>
-                {/if}
-                {#if selectedSegmentIds.length}
-                  <button
-                    type="button"
-                    class="dropdown-item"
-                    onclick={() => {
-                      regenerateMenuOpen = false;
-                      void start('regenerate', selectedSegmentIds);
-                    }}
-                  >
-                    <RefreshCw size={13} />
-                    Regenerate selected ({selectedSegmentIds.length})
-                  </button>
-                {/if}
-                {#if markedIds.length}
-                  <button
-                    type="button"
-                    class="dropdown-item"
-                    onclick={() => {
-                      regenerateMenuOpen = false;
-                      void withMarked((ids) => start('regenerate', ids));
-                    }}
-                  >
-                    <RefreshCw size={13} />
-                    Regenerate marked ({markedIds.length})
-                  </button>
-                {/if}
-                <div class="dropdown-divider"></div>
+              <option value="">Active mix · current selections</option>
+              {#each runs as item}<option value={item.id}
+                  >History · {item.label} · {generationHistoryStatus(
+                    item
+                  )}</option
+                >{/each}
+            </select>
+          </label>
+          {#if olderRuns}<button
+              class="action"
+              disabled={generationStore.historyLoading}
+              onclick={() => void generationStore.loadHistory()}
+              >{generationStore.historyLoading
+                ? 'Reading older runs…'
+                : 'Older runs'}</button
+            >{/if}
+          <button
+            onclick={deleteSelectedRun}
+            disabled={loading ||
+              !selectedRun ||
+              outputRunBusy(selectedHistoryRun?.id ?? selectedRun.id)}
+            class="action text-[var(--danger)]"
+            title={selectedRun
+              ? 'Delete this run and the audio only it uses'
+              : 'Choose a run from Audio view to delete it'}
+            ><Trash2 size={14} /> Delete run</button
+          >
+          <span class="h-6 w-px bg-[var(--line)]"></span>
+        {/if}
+        <div class="dropdown-wrapper">
+          <button
+            onclick={() => {
+              regenerateMenuOpen = !regenerateMenuOpen;
+              if (regenerateMenuOpen) showMarked();
+              displayMenuOpen = false;
+              settingsMenuOpen = false;
+            }}
+            disabled={loading ||
+              topologyBusy ||
+              pendingSegmentUpdates > 0 ||
+              (!payload.plan_revision_id && !selectedSegmentIds.length)}
+            class="action icon-action"
+            class:active={regenerateMenuOpen}
+            title="Regenerate stale, selected, or marked takes"
+            aria-label="Regeneration options"
+            aria-expanded={regenerateMenuOpen}
+          >
+            <RefreshCw size={14} />
+          </button>
+          {#if regenerateMenuOpen}
+            <div class="dropdown-menu">
+              <span class="dropdown-section-title">Standard settings</span>
+              {#if !selectedRunId}
+                <button
+                  type="button"
+                  class="dropdown-item"
+                  onclick={regenerateAllStale}
+                >
+                  <RefreshCw size={13} /> Regenerate all stale
+                </button>
+              {/if}
+              {#if selectedSegmentIds.length}
                 <button
                   type="button"
                   class="dropdown-item"
                   onclick={() => {
                     regenerateMenuOpen = false;
-                    if (selectedSegmentIds.length)
-                      openAlternateRegeneration(selectedSegmentIds);
-                    else void withMarked(openAlternateRegeneration);
+                    void start('regenerate', selectedSegmentIds);
                   }}
-                  disabled={!selectedSegmentIds.length && !markedIds.length}
                 >
-                  <WandSparkles size={13} />
-                  Different settings / provider…
+                  <RefreshCw size={13} />
+                  Regenerate selected ({selectedSegmentIds.length})
                 </button>
-              </div>
-            {/if}
-          </div>
-          <button
-            onclick={assemble}
-            disabled={loading ||
-              !assemblyInputReady ||
-              selectedAssembly?.status === 'queued' ||
-              selectedAssembly?.status === 'running'}
-            class="action icon-action"
-            title={!assemblyInputReady
-              ? headerPlanId
-                ? 'Finish recording the speech plan before assembly'
-                : 'Prepare a speech plan before assembly'
-              : selectedAssembly?.status === 'stale'
-                ? 'Reassemble output'
-                : 'Assemble output'}
-            aria-label={selectedAssembly?.status === 'stale'
+              {/if}
+              {#if markedIds.length}
+                <button
+                  type="button"
+                  class="dropdown-item"
+                  onclick={() => {
+                    regenerateMenuOpen = false;
+                    void withMarked((ids) => start('regenerate', ids));
+                  }}
+                >
+                  <RefreshCw size={13} />
+                  Regenerate marked ({markedIds.length})
+                </button>
+              {/if}
+              <div class="dropdown-divider"></div>
+              <button
+                type="button"
+                class="dropdown-item"
+                onclick={() => {
+                  regenerateMenuOpen = false;
+                  if (selectedSegmentIds.length)
+                    openAlternateRegeneration(selectedSegmentIds);
+                  else void withMarked(openAlternateRegeneration);
+                }}
+                disabled={!selectedSegmentIds.length && !markedIds.length}
+              >
+                <WandSparkles size={13} />
+                Different settings / provider…
+              </button>
+            </div>
+          {/if}
+        </div>
+        <button
+          onclick={assemble}
+          disabled={loading ||
+            !assemblyInputReady ||
+            selectedAssembly?.status === 'queued' ||
+            selectedAssembly?.status === 'running'}
+          class="action icon-action"
+          title={!assemblyInputReady
+            ? headerPlanId
+              ? 'Finish recording the speech plan before assembly'
+              : 'Prepare a speech plan before assembly'
+            : selectedAssembly?.status === 'stale'
               ? 'Reassemble output'
               : 'Assemble output'}
-          >
-            <Sparkles size={14} />
-          </button>
-          <div class="dropdown-wrapper">
-            <button
-              onclick={() => {
-                settingsMenuOpen = !settingsMenuOpen;
-                displayMenuOpen = false;
-                regenerateMenuOpen = false;
-              }}
-              class="action icon-action"
-              class:active={settingsMenuOpen}
-              title="Project generation settings & speech services"
-              aria-label="Settings and speech services"
-              aria-expanded={settingsMenuOpen}
-            >
-              <Settings size={14} />
-            </button>
-            {#if settingsMenuOpen}
-              <div class="dropdown-menu">
-                <a
-                  href={`/sessions/${sessionId}/output`}
-                  class="dropdown-item"
-                  onclick={() => (settingsMenuOpen = false)}
-                >
-                  Output settings
-                </a>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  onclick={() => {
-                    ttsServicesOpen = true;
-                    settingsMenuOpen = false;
-                  }}
-                >
-                  Speech services & catalogue
-                </button>
-                <button
-                  type="button"
-                  class="dropdown-item"
-                  onclick={() => {
-                    openRvc();
-                    settingsMenuOpen = false;
-                  }}
-                >
-                  <WandSparkles size={13} />
-                  RVC conversion…
-                </button>
-              </div>
-            {/if}
-          </div>
-        </div>
-        {#if showRepairHistory && repairHistoryRun?.timing_repair}
-          <div class="border-b border-[var(--line)] p-3">
-            <GenerationRunHistory
-              run={repairHistoryRun}
-              versionId={selectedRunId ? selectedRunVersionId : ''}
-              activeMix={!selectedRunId}
-              disabled={loading}
-              onSelectVersion={selectRepairVersion}
-              onContinueRepair={continueTimingRepair}
-            />
-          </div>
-        {/if}
-        {#if selectedRun?.audio_version}
-          <div class="border-b border-[var(--line)] p-3">
-            <GenerationAudioVersionHistory
-              run={selectedRun}
-              side={audioVersionSide}
-              disabled={loading}
-              onchoose={(side) => {
-                audioVersionSide = side;
-                stopPlayback();
-                void load(true, false);
-              }}
-              onundone={(updated) => {
-                generationStore.upsertRun(updated);
-                selectedRunId = '';
-                selectedRunVersionId = '';
-                audioVersionSide = 'after';
-                void load(true, false);
-              }}
-            />
-          </div>
-        {/if}
-      {/if}
-      {#if searchOpen}
-        <div
-          id="generation-search-panel"
-          class="border-b border-[var(--line)] px-3 py-2"
+          aria-label={selectedAssembly?.status === 'stale'
+            ? 'Reassemble output'
+            : 'Assemble output'}
         >
-          <SearchReplaceBar
-            readOnly={simpleMode}
-            texts={editableTexts}
-            onreplace={applySearchReplacements}
-            onnavigate={navigateSearchMatch}
-            onedit={simpleMode ? undefined : editSearchMatch}
-            disabled={searchLoading ||
-              loading ||
-              inspectorDirty ||
-              inspectorPending}
-            label={searchScopeLabel}
-            onsearch={changeSearch}
-            searching={searchLoading}
-            showScopeSelector={isVoiceover && !simpleMode}
-            {searchScope}
-            onScopeChange={(scope) => {
-              searchScope = scope;
-            }}
-            onclose={closeSearch}
-            autoFocus
-            serverMatches={searchItems.flatMap((item, itemIndex) =>
-              (item.search_matches ?? []).map((match) => ({
-                ...match,
-                itemIndex
-              }))
-            )}
-          />
-          {#if searchQuery}<p
-              class="muted mt-1 px-1 text-[.65rem]"
-              aria-live="polite"
-            >
-              {searchLoading
-                ? 'Searching the complete plan…'
-                : `${searchItems.length} matching segments across the complete plan · ${isVoiceover ? (searchField === 'spoken' ? 'TTS text' : 'Cue text') : searchField === 'spoken' ? 'spoken overrides' : 'script text'}`}
-            </p>{/if}
-        </div>
-      {/if}
-
-      {#if selectedAssembly?.status === 'completed' && selectedAssembly.artifact_id}
-        <div
-          class="flex flex-wrap items-center gap-3 border-b border-[var(--line)] bg-[var(--accent-soft)] px-4 py-2"
-        >
-          <strong class="text-xs"
-            >{mixedAssemblyArtifactId
-              ? 'Speech with sound effects'
-              : 'Assembled speech'}</strong
-          >
-          <div class="min-w-64 flex-1">
-            <AudioPlayer
-              src={projectLinkUrl(
-                `/api/v1/artifacts/${mixedAssemblyArtifactId ?? selectedAssembly.artifact_id}/content`
-              )}
-              label={mixedAssemblyArtifactId
-                ? 'Speech with sound effects'
-                : 'Assembled speech'}
-              preload="none"
-            />
-          </div>
-          <a
-            class="action"
-            download
-            href={projectLinkUrl(
-              `/api/v1/artifacts/${mixedAssemblyArtifactId ?? selectedAssembly.artifact_id}/content`
-            )}><Download size={14} /> Download</a
-          >
-        </div>
-      {:else if selectedAssembly?.status === 'stale'}
-        <div
-          class="border-b border-amber-400/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-700"
-        >
-          The output is out of date because segment order, chapter boundaries,
-          silence, or selected takes changed. Reassemble to apply the changes.
-        </div>
-      {:else if selectedAssembly?.status === 'failed'}
-        <div
-          class="border-b border-red-400/30 bg-red-500/10 px-4 py-2 text-xs text-red-600"
-        >
-          Assembly failed: {selectedAssembly.error_message}
-        </div>
-      {/if}
-
-      {#if run?.status === 'failed' || latestFailure}
-        <div
-          class="border-b border-red-400/30 bg-red-500/10 px-4 py-2 text-xs text-red-600"
-        >
-          Generation failed: {(run?.status === 'failed'
-            ? run.error_message
-            : latestFailure?.error_message) ||
-            'Open Activity & logs for details, then retry.'}
-          <p class="mt-2 text-[var(--ink)]">
-            Completed recordings are still available. Continue unfinished audio
-            keeps them and generates only missing, edited, or failed blocks.
-          </p>
+          <Sparkles size={14} />
+        </button>
+        <div class="dropdown-wrapper">
           <button
-            type="button"
-            class="action mt-2"
-            disabled={loading || topologyBusy || pendingSegmentUpdates > 0}
-            onclick={() => openGenerationStart('continue')}
-            data-testid="generation-recovery-continue"
-            >Continue unfinished audio…</button
-          >
-        </div>
-      {/if}
-
-      {#if generationStore.loading}<p
-          class="muted px-4 py-3 text-sm"
-          role="status"
-        >
-          Loading segments…
-        </p>{/if}
-
-      {#each failedEdits as edit (edit)}
-        <div
-          class="flex flex-wrap items-center gap-3 p-3 text-sm text-red-500"
-          role="alert"
-        >
-          <p>{edit.message}</p>
-          <button
-            type="button"
-            class="action"
-            disabled={retryingEdit ||
-              inspectorPending ||
-              pendingSegmentUpdates > 0}
-            onclick={() => afterDraft(() => void retryFailedEdit(edit))}
-            >Try again</button
-          >
-          <button
-            type="button"
-            class="action"
-            disabled={retryingEdit ||
-              inspectorPending ||
-              pendingSegmentUpdates > 0}
-            onclick={() => afterDraft(() => discardFailedEdit(edit))}
-            >Discard my change</button
-          >
-        </div>
-      {/each}
-      {#if error && !failedEdits.some((edit) => edit.message === error)}<p
-          class="p-3 text-sm text-red-500"
-          role="alert"
-        >
-          {error}
-        </p>{/if}
-      {#if speechOptions.error || speakerNamesError}
-        <div
-          class="flex flex-wrap items-center gap-3 p-3 text-sm text-red-500"
-          role="alert"
-        >
-          <p>
-            Could not refresh speech options: {speechOptions.error ||
-              speakerNamesError}
-          </p>
-          <button
-            type="button"
-            class="action"
-            disabled={speechOptions.loading}
             onclick={() => {
-              void speechOptions.load({ editing: !simpleMode });
-              void loadSpeakerNames();
-            }}>Retry speech options</button
+              settingsMenuOpen = !settingsMenuOpen;
+              displayMenuOpen = false;
+              regenerateMenuOpen = false;
+            }}
+            class="action icon-action"
+            class:active={settingsMenuOpen}
+            title="Project generation settings & speech services"
+            aria-label="Settings and speech services"
+            aria-expanded={settingsMenuOpen}
           >
+            <Settings size={14} />
+          </button>
+          {#if settingsMenuOpen}
+            <div class="dropdown-menu">
+              <a
+                href={`/sessions/${sessionId}/output`}
+                class="dropdown-item"
+                onclick={() => (settingsMenuOpen = false)}
+              >
+                Output settings
+              </a>
+              <button
+                type="button"
+                class="dropdown-item"
+                onclick={() => {
+                  ttsServicesOpen = true;
+                  settingsMenuOpen = false;
+                }}
+              >
+                Speech services & catalogue
+              </button>
+              <button
+                type="button"
+                class="dropdown-item"
+                onclick={() => {
+                  openRvc();
+                  settingsMenuOpen = false;
+                }}
+              >
+                <WandSparkles size={13} />
+                RVC conversion…
+              </button>
+            </div>
+          {/if}
+        </div>
+      </div>
+      {#if showRepairHistory && repairHistoryRun?.timing_repair}
+        <div class="border-b border-[var(--line)] p-3">
+          <GenerationRunHistory
+            run={repairHistoryRun}
+            versionId={selectedRunId ? selectedRunVersionId : ''}
+            activeMix={!selectedRunId}
+            disabled={loading}
+            onSelectVersion={selectRepairVersion}
+            onContinueRepair={continueTimingRepair}
+          />
         </div>
       {/if}
-      {#if run?.status === 'queued' && run.waiting_for_job}
-        <p class="px-4 py-2 text-sm" role="status">
-          Generation queued — waiting for {run.waiting_for_job.kind.startsWith(
-            'export'
-          )
-            ? 'export'
-            : 'other project work'}.
-          {run.waiting_for_job.progress_detail ?? ''}
-        </p>
+      {#if selectedRun?.audio_version}
+        <div class="border-b border-[var(--line)] p-3">
+          <GenerationAudioVersionHistory
+            run={selectedRun}
+            side={audioVersionSide}
+            disabled={loading}
+            onchoose={(side) => {
+              audioVersionSide = side;
+              stopPlayback();
+              void load();
+            }}
+            onundone={(updated) => {
+              generationStore.upsertRun(updated);
+              selectedRunId = '';
+              selectedRunVersionId = '';
+              audioVersionSide = 'after';
+              void load();
+            }}
+          />
+        </div>
       {/if}
-      {#if regenerationNotice}<p
-          class="p-3 text-sm text-[var(--muted)]"
-          role="status"
-        >
-          {regenerationNotice}
-        </p>{/if}
+    {/if}
+    {#if searchOpen}
+      <div
+        id="generation-search-panel"
+        class="border-b border-[var(--line)] px-3 py-2"
+      >
+        <SearchReplaceBar
+          readOnly={simpleMode}
+          texts={editableTexts}
+          onreplace={applySearchReplacements}
+          onnavigate={navigateSearchMatch}
+          onedit={simpleMode ? undefined : editSearchMatch}
+          disabled={searchLoading ||
+            loading ||
+            inspectorDirty ||
+            inspectorPending}
+          label={searchScopeLabel}
+          onsearch={changeSearch}
+          searching={searchLoading}
+          showScopeSelector={isVoiceover && !simpleMode}
+          {searchScope}
+          onScopeChange={(scope) => {
+            searchScope = scope;
+          }}
+          onclose={closeSearch}
+          autoFocus
+          serverMatches={searchItems.flatMap((item, itemIndex) =>
+            (item.search_matches ?? []).map((match) => ({
+              ...match,
+              itemIndex
+            }))
+          )}
+        />
+        {#if searchQuery}<p class="muted mt-1 px-1 text-xs" aria-live="polite">
+            {searchLoading
+              ? 'Searching the complete plan…'
+              : `${searchItems.length} matching segments across the complete plan · ${isVoiceover ? (searchField === 'spoken' ? 'TTS text' : 'Cue text') : searchField === 'spoken' ? 'spoken overrides' : 'script text'}`}
+          </p>{/if}
+      </div>
+    {/if}
 
-      <div class="flex min-h-0 flex-1">
-        <div
-          bind:this={segmentScrollRoot}
-          onscroll={onSegmentScroll}
-          data-testid="generation-scroll-root"
-          class="min-h-[12rem] min-w-0 flex-1 overflow-auto"
+    {#if selectedAssembly?.status === 'completed' && selectedAssembly.artifact_id}
+      <div
+        class="flex flex-wrap items-center gap-3 border-b border-[var(--line)] bg-[var(--accent-soft)] px-4 py-2"
+      >
+        <strong class="text-xs"
+          >{mixedAssemblyArtifactId
+            ? 'Speech with sound effects'
+            : 'Assembled speech'}</strong
         >
-          {#if generationStore.startOrdinal > 0}<div
-              bind:this={previousPageSentinel}
-              class="py-2 text-center"
+        <div class="min-w-64 flex-1">
+          <AudioPlayer
+            src={projectLinkUrl(
+              `/api/v1/artifacts/${mixedAssemblyArtifactId ?? selectedAssembly.artifact_id}/content`
+            )}
+            label={mixedAssemblyArtifactId
+              ? 'Speech with sound effects'
+              : 'Assembled speech'}
+            preload="none"
+          />
+        </div>
+        <a
+          class="action"
+          download
+          href={projectLinkUrl(
+            `/api/v1/artifacts/${mixedAssemblyArtifactId ?? selectedAssembly.artifact_id}/content`
+          )}><Download size={14} /> Download</a
+        >
+      </div>
+    {:else if selectedAssembly?.status === 'stale'}
+      <div
+        class="border-b border-[var(--warning)]/40 bg-[var(--warning-soft)] px-4 py-2 text-xs text-[var(--warning)]"
+      >
+        The output is out of date because segment order, chapter boundaries,
+        silence, or selected takes changed. Reassemble to apply the changes.
+      </div>
+    {:else if selectedAssembly?.status === 'failed'}
+      <div
+        class="border-b border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-2 text-xs text-[var(--danger)]"
+      >
+        <FailureText
+          text={`Assembly failed: ${selectedAssembly.error_message}`}
+        />
+      </div>
+    {/if}
+
+    {#if run?.status === 'failed' || latestFailure}
+      <div
+        class="border-b border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-2 text-xs text-[var(--danger)]"
+      >
+        <FailureText
+          text={`Generation failed: ${
+            (run?.status === 'failed'
+              ? run.error_message
+              : latestFailure?.error_message) ||
+            'Open Activity & logs for details, then retry.'
+          }`}
+        />
+        <p class="mt-2 text-[var(--ink)]">
+          Completed recordings are still available. Continue unfinished audio
+          keeps them and generates only missing, edited, or failed blocks.
+        </p>
+        <button
+          type="button"
+          class="action mt-2"
+          disabled={loading || topologyBusy || pendingSegmentUpdates > 0}
+          onclick={() => openGenerationStart('continue')}
+          data-testid="generation-recovery-continue"
+          >Continue unfinished audio…</button
+        >
+      </div>
+    {/if}
+
+    {#if generationStore.loading}<p
+        class="muted px-4 py-3 text-sm"
+        role="status"
+      >
+        Loading segments…
+      </p>{/if}
+
+    {#each failedEdits as edit (edit)}
+      <div
+        class="flex flex-wrap items-center gap-3 p-3 text-sm text-[var(--danger)]"
+        role="alert"
+      >
+        <p>{edit.message}</p>
+        <button
+          type="button"
+          class="action"
+          disabled={retryingEdit ||
+            inspectorPending ||
+            pendingSegmentUpdates > 0}
+          onclick={() => afterDraft(() => void retryFailedEdit(edit))}
+          >Try again</button
+        >
+        <button
+          type="button"
+          class="action"
+          disabled={retryingEdit ||
+            inspectorPending ||
+            pendingSegmentUpdates > 0}
+          onclick={() => afterDraft(() => discardFailedEdit(edit))}
+          >Discard my change</button
+        >
+      </div>
+    {/each}
+    {#if error && !failedEdits.some((edit) => edit.message === error)}<div
+        class="flex flex-wrap items-center gap-3 p-3 text-sm text-[var(--danger)]"
+        role="alert"
+      >
+        <p class="min-w-0 flex-1">{error}</p>
+        <button type="button" class="action" onclick={() => (error = '')}
+          >Dismiss</button
+        >
+      </div>{/if}
+    {#if workspaceState.error}<div
+        class="flex flex-wrap items-center gap-3 p-3 text-sm text-[var(--danger)]"
+        role="alert"
+      >
+        <p class="min-w-0 flex-1">{workspaceState.error}</p>
+        <button
+          type="button"
+          class="action"
+          onclick={() => (workspaceState.error = '')}>Dismiss</button
+        >
+      </div>{/if}
+    {#if generationStore.error}<div
+        class="flex flex-wrap items-center gap-3 p-3 text-sm text-[var(--danger)]"
+        role="alert"
+      >
+        <p class="min-w-0 flex-1">
+          The passages could not be read. {generationStore.error}
+        </p>
+        <button
+          type="button"
+          class="action"
+          disabled={generationStore.loading || generationStore.paging}
+          onclick={() => load()}>Try again</button
+        >
+      </div>{/if}
+    {#if speechOptions.error || speakerNamesError}
+      <div
+        class="flex flex-wrap items-center gap-3 p-3 text-sm text-[var(--danger)]"
+        role="alert"
+      >
+        <p>
+          Could not refresh speech options: {speechOptions.error ||
+            speakerNamesError}
+        </p>
+        <button
+          type="button"
+          class="action"
+          disabled={speechOptions.loading}
+          onclick={() => {
+            void speechOptions.load({ editing: !simpleMode });
+            void loadSpeakerNames();
+          }}>Retry speech options</button
+        >
+      </div>
+    {/if}
+    {#if run?.status === 'queued' && run.waiting_for_job}
+      <p class="px-4 py-2 text-sm" role="status">
+        Generation queued — waiting for {run.waiting_for_job.kind.startsWith(
+          'export'
+        )
+          ? 'export'
+          : 'other project work'}.
+        {run.waiting_for_job.progress_detail ?? ''}
+      </p>
+    {/if}
+    {#if regenerationNotice}<p
+        class="p-3 text-sm text-[var(--muted)]"
+        role="status"
+      >
+        {regenerationNotice}
+      </p>{/if}
+
+    <div class="flex min-h-0 flex-1">
+      <div
+        bind:this={segmentScrollRoot}
+        onscroll={onSegmentScroll}
+        data-testid="generation-scroll-root"
+        class="min-h-[12rem] min-w-0 flex-1 overflow-auto"
+      >
+        {#if generationStore.startOrdinal > 0}<div
+            bind:this={previousPageSentinel}
+            class="py-2 text-center"
+          >
+            <button
+              class="btn btn-secondary"
+              disabled={generationStore.paging}
+              onclick={loadPrevious}>Load earlier segments</button
             >
-              <button
-                class="btn btn-secondary"
-                disabled={generationStore.paging}
-                onclick={loadPrevious}>Load earlier segments</button
-              >
-            </div>{/if}
-          {#if !headerPlanId && generationStore.status === 'empty'}<p
-              class="muted p-8 text-center"
-            >
-              Prepare the speech plan from the project overview to start
-              generating audio.
-            </p>{/if}
-          {#if simpleMode || viewMode === 'segments'}
-            {#key simpleMode}<GenerationSegmentTable
-                previewOnly={simpleMode}
-                wordEditingDisabled={topologyBusy || !payload.plan_revision_id}
-                showAudioColumns={simpleMode || showAudioColumns}
-                showDirectionDetails={!simpleMode && showDirectionDetails}
-                {optimizedPlan}
-                multiVoice={projectMultiVoice}
-                {speakerNames}
-                inlineEditorId={inspectorTarget?.presentation === 'inline'
-                  ? inspectorTarget.item.id
-                  : ''}
-                inlineEditor={speechEditor}
-                inlineInstructionEditorId={inspectorTarget?.presentation ===
-                'block-instruction'
-                  ? inspectorTarget.item.id
-                  : ''}
-                oninstruction={editBlockInstruction}
-                oneditstart={() => {
-                  speechSelection = null;
-                  closeInspector();
-                }}
-                compactRows={simpleMode || workflowKind === 'audiobook'}
-                bind:this={segmentTable}
-                scrollRoot={segmentScrollRoot}
-                activeSegmentId={activePlayingId}
-                pinnedSegmentIds={[
-                  selectedRow,
-                  speechSelection?.item.id ?? '',
-                  inspectorTarget?.item.id ?? '',
-                  passageActions?.item.id ?? ''
-                ]}
-                {showSpeechAnnotations}
-                {speechPreviews}
-                soundCues={soundControls?.store.cues ?? {}}
-                onvisiblesegments={(ids) => soundControls?.store.show(ids)}
-                onsound={(item) => soundControls?.addSegment(item)}
-                onsoundedit={(cue) => soundControls?.editCue(cue)}
-                {speechCapabilities}
-                performanceEnabled={Boolean(
-                  directionTtsSettings
-                    ? directionTtsSettings.performance_enabled
-                    : true
-                )}
-                vocalizationsEnabled={Boolean(
-                  directionTtsSettings
-                    ? directionTtsSettings.performance_allow_vocalizations
-                    : true
-                )}
-                onspeech={inspectSpeech}
-                onselection={selectedRunId ? undefined : editSelectedSpeech}
-                showPassageBoundaries={!simpleMode && showPassageBoundaries}
-                onpassage={inspectPassage}
-                items={payload.items}
-                {pendingGeneration}
-                {selectedRows}
-                loading={loading || inspectorDirty || inspectorPending}
-                speechOptionsLoading={speechOptions.loading}
-                selectedTtsServiceName={selectedTtsService?.name}
-                selectedTtsAdapter={selectedTtsService?.adapter ??
-                  selectedTtsService?.id}
-                {selectedTtsModel}
-                {inheritedVoice}
-                {inheritedLanguage}
-                textMode={simpleMode ? 'speech' : textMode}
-                onselect={selectSegment}
-                onpatch={patchSegment}
-                onnotice={(message) => (error = message)}
-                onreview={openOptimizationReview}
-                onvoices={voiceOptionsFor}
-                onvoicelabel={voiceLabel}
-                onlanguages={languageOptionsFor}
-                onlanguagelabel={languageLabel}
-                onlanguagechange={changeSegmentLanguage}
-                onactivetake={activeTake}
-                onselecttake={selectTake}
-                ontakehistory={openTakeHistory}
-                ontakelabel={takeLabel}
-                onverificationtitle={verificationTitle}
-                onregenerate={(item) => start('regenerate', [item.id])}
-                onregeneratewith={(item) =>
-                  openAlternateRegeneration([item.id])}
-                onmerge={mergeSpeechBlocks}
-                onsplit={splitSpeechBlock}
-                {topologyDisabled}
-                {previewSegmentId}
-                onpreviewrequest={requestSegmentPreview}
-              />{/key}
-          {:else}
-            <GenerationReadingView
-              bind:this={readingView}
-              scrollRoot={segmentScrollRoot}
+          </div>{/if}
+        {#if !headerPlanId && generationStore.status === 'empty'}<p
+            class="muted p-8 text-center"
+          >
+            Prepare the speech plan from the project overview to start
+            generating audio.
+          </p>{/if}
+        {#if simpleMode || viewMode === 'segments'}
+          {#key simpleMode}<GenerationSegmentTable
+              previewOnly={simpleMode}
+              wordEditingDisabled={topologyBusy || !payload.plan_revision_id}
+              showAudioColumns={simpleMode || showAudioColumns}
+              showDirectionDetails={!simpleMode && showDirectionDetails}
+              {optimizedPlan}
               multiVoice={projectMultiVoice}
               {speakerNames}
-              detailsVisible={showDirectionDetails}
+              inlineEditorId={inspectorTarget?.presentation === 'inline'
+                ? inspectorTarget.item.id
+                : ''}
+              inlineEditor={speechEditor}
+              inlineInstructionEditorId={inspectorTarget?.presentation ===
+              'block-instruction'
+                ? inspectorTarget.item.id
+                : ''}
+              oninstruction={editBlockInstruction}
+              oneditstart={() => {
+                speechSelection = null;
+                closeInspector();
+              }}
+              compactRows={simpleMode || workflowKind === 'audiobook'}
+              bind:this={segmentTable}
+              scrollRoot={segmentScrollRoot}
+              activeSegmentId={activePlayingId}
+              pinnedSegmentIds={[
+                selectedRow,
+                speechSelection?.item.id ?? '',
+                inspectorTarget?.item.id ?? '',
+                passageActions?.item.id ?? ''
+              ]}
               {showSpeechAnnotations}
               {speechPreviews}
+              soundCues={soundControls?.store.cues ?? {}}
+              onvisiblesegments={(ids) => soundControls?.store.show(ids)}
+              onsound={(item) => soundControls?.addSegment(item)}
+              onsoundedit={(cue) => soundControls?.editCue(cue)}
               {speechCapabilities}
               performanceEnabled={Boolean(
                 directionTtsSettings
@@ -4121,57 +4256,111 @@
               )}
               onspeech={inspectSpeech}
               onselection={selectedRunId ? undefined : editSelectedSpeech}
-              {showPassageBoundaries}
+              showPassageBoundaries={!simpleMode && showPassageBoundaries}
               onpassage={inspectPassage}
-              pinnedSegmentIds={[
-                selectedRow,
-                speechSelection?.item.id ?? '',
-                inspectorTarget?.item.id ?? '',
-                passageActions?.item.id ?? ''
-              ]}
-              blocks={readingBlocks}
-              selectedRunLabel={selectedHistoryRun?.label ?? 'Active mix'}
-              {textMode}
-              loaded={payload.items.length}
-              total={payload.total}
+              items={payload.items}
               {activePlayingId}
+              {pendingGeneration}
               {selectedRows}
               loading={loading || inspectorDirty || inspectorPending}
-              ontextmode={changeTextMode}
-              onactivate={activateReadingSegment}
-              onactivatekeyboard={activateReadingSegmentFromKeyboard}
-              ontext={readingSegmentText}
-              onhasaudio={(item) => Boolean(activeTake(item))}
-              onplay={playOnly}
+              speechOptionsLoading={speechOptions.loading}
+              selectedTtsServiceName={selectedTtsService?.name}
+              selectedTtsAdapter={selectedTtsService?.adapter ??
+                selectedTtsService?.id}
+              {selectedTtsModel}
+              {inheritedVoice}
+              {inheritedLanguage}
+              textMode={simpleMode ? 'speech' : textMode}
+              onselect={selectSegment}
+              onpatch={patchSegment}
+              onnotice={(message) => (error = message)}
+              onreview={openOptimizationReview}
+              onvoices={voiceOptionsFor}
+              onvoicelabel={voiceLabel}
+              onlanguages={languageOptionsFor}
+              onlanguagelabel={languageLabel}
+              onlanguagechange={changeSegmentLanguage}
+              onactivetake={activeTake}
+              onselecttake={selectTake}
+              ontakehistory={openTakeHistory}
+              ontakelabel={takeLabel}
+              onverificationtitle={verificationTitle}
               onregenerate={(item) => start('regenerate', [item.id])}
               onregeneratewith={(item) => openAlternateRegeneration([item.id])}
-              onpatch={patchSegment}
               onmerge={mergeSpeechBlocks}
+              onsplit={splitSpeechBlock}
               {topologyDisabled}
-            />
-          {/if}
-          {#if payload.next_cursor != null}
-            <div bind:this={nextPageSentinel} class="p-3 text-center">
-              <button
-                class="btn btn-secondary"
-                disabled={generationStore.paging}
-                onclick={() => load(false)}
-              >
-                {generationStore.paging
-                  ? 'Loading segments…'
-                  : generationStore.error
-                    ? 'Retry loading segments'
-                    : 'Load more'}
-              </button>
-            </div>
-          {/if}
-        </div>
-        {#if inspectorTarget && (!inspectorTarget.presentation || inspectorTarget.presentation === 'selection')}{@render speechEditor(
-            inspectorTarget.item
-          )}{/if}
+              {previewSegmentId}
+              onpreviewrequest={requestSegmentPreview}
+            />{/key}
+        {:else}
+          <GenerationReadingView
+            bind:this={readingView}
+            scrollRoot={segmentScrollRoot}
+            multiVoice={projectMultiVoice}
+            {speakerNames}
+            detailsVisible={showDirectionDetails}
+            {showSpeechAnnotations}
+            {speechPreviews}
+            {speechCapabilities}
+            performanceEnabled={Boolean(
+              directionTtsSettings
+                ? directionTtsSettings.performance_enabled
+                : true
+            )}
+            vocalizationsEnabled={Boolean(
+              directionTtsSettings
+                ? directionTtsSettings.performance_allow_vocalizations
+                : true
+            )}
+            onspeech={inspectSpeech}
+            onselection={selectedRunId ? undefined : editSelectedSpeech}
+            {showPassageBoundaries}
+            onpassage={inspectPassage}
+            pinnedSegmentIds={[
+              selectedRow,
+              speechSelection?.item.id ?? '',
+              inspectorTarget?.item.id ?? '',
+              passageActions?.item.id ?? ''
+            ]}
+            blocks={readingBlocks}
+            selectedRunLabel={selectedHistoryRun?.label ?? 'Active mix'}
+            {textMode}
+            loaded={payload.items.length}
+            total={payload.total}
+            {activePlayingId}
+            {selectedRows}
+            loading={loading || inspectorDirty || inspectorPending}
+            ontextmode={changeTextMode}
+            onactivate={activateReadingSegment}
+            onactivatekeyboard={activateReadingSegmentFromKeyboard}
+            ontext={readingSegmentText}
+            onhasaudio={(item) => Boolean(activeTake(item))}
+            onplay={playOnly}
+            onregenerate={(item) => start('regenerate', [item.id])}
+            onregeneratewith={(item) => openAlternateRegeneration([item.id])}
+            onpatch={patchSegment}
+            onmerge={mergeSpeechBlocks}
+            {topologyDisabled}
+          />
+        {/if}
+        {#if payload.next_cursor != null}
+          <div bind:this={nextPageSentinel} class="p-3 text-center">
+            <button
+              class="btn btn-secondary"
+              disabled={generationStore.paging}
+              onclick={() => loadNext()}
+            >
+              {generationStore.paging ? 'Loading segments…' : 'Load more'}
+            </button>
+          </div>
+        {/if}
       </div>
+      {#if inspectorTarget && (!inspectorTarget.presentation || inspectorTarget.presentation === 'selection')}{@render speechEditor(
+          inspectorTarget.item
+        )}{/if}
     </div>
-  {/if}
+  </div>
 </section>
 {#if !simpleMode && speechSelection && payload.plan_revision_id}
   <SpeechSelectionToolbar
@@ -4262,7 +4451,7 @@
       <div class="mt-5 grid gap-4 sm:grid-cols-2">
         <label class="text-sm font-semibold"
           >Model
-          <select bind:value={rvcModel} class="field mt-1 w-full"
+          <select bind:value={rvcModel} class="input mt-1 w-full"
             ><option value="">Choose a model</option
             >{#each rvcModels as item}<option value={item}>{item}</option
               >{/each}</select
@@ -4275,12 +4464,12 @@
             min="-24"
             max="24"
             bind:value={rvcPitch}
-            class="field mt-1 w-full"
+            class="input mt-1 w-full"
           /></label
         >
         <label class="text-sm font-semibold"
           >Pitch detector
-          <select bind:value={rvcF0} class="field mt-1 w-full"
+          <select bind:value={rvcF0} class="input mt-1 w-full"
             ><option value="rmvpe">RMVPE</option><option value="harvest"
               >Harvest</option
             ><option value="crepe">CREPE</option><option value="pm">PM</option
@@ -4295,12 +4484,12 @@
             max="1"
             step="0.05"
             bind:value={rvcIndexRate}
-            class="field mt-1 w-full"
+            class="input mt-1 w-full"
           /></label
         >
       </div>
       {#if !rvcModels.length}
-        <p class="mt-4 text-sm text-red-500">
+        <p class="mt-4 text-sm text-[var(--danger)]">
           No RVC models are available. Add one in RVC management first.
         </p>
       {/if}
@@ -4348,6 +4537,7 @@
   />
 {/if}
 {#if ttsServicesOpen}<TtsServicesModal
+    workspaceId={sessionContext?.session?.workspace_id}
     onclose={() => {
       ttsServicesOpen = false;
       speechOptions.load({ editing: !simpleMode });
@@ -4417,7 +4607,7 @@
       min-height: max(2.75rem, 44px);
       min-width: max(2.75rem, 44px);
     }
-    .run-picker .mini {
+    .run-picker select {
       max-width: calc(100vw - 8rem);
     }
   }
@@ -4471,7 +4661,7 @@
     border-radius: 999px;
     background: var(--accent-soft);
     padding: 0.28rem 0.55rem;
-    font-size: 0.65rem;
+    font-size: 0.8125rem;
     font-weight: 700;
     color: var(--ink);
   }
@@ -4482,7 +4672,7 @@
     border: 1px solid var(--line);
     border-radius: 0.55rem;
     padding: 0.4rem 0.6rem;
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
     font-weight: 700;
   }
   .action.primary {
@@ -4538,7 +4728,7 @@
     gap: 0.5rem;
     padding: 0.4rem 0.6rem;
     border-radius: 0.45rem;
-    font-size: 0.72rem;
+    font-size: 0.8125rem;
     font-weight: 600;
     color: var(--ink);
     text-align: left;
@@ -4558,11 +4748,9 @@
   }
   .dropdown-section-title {
     padding: 0.25rem 0.5rem 0.15rem;
-    font-size: 0.6rem;
+    font-size: 0.8125rem;
     font-weight: 700;
-    text-transform: uppercase;
     color: var(--muted);
-    letter-spacing: 0.04em;
   }
   .dropdown-divider {
     height: 1px;
@@ -4574,7 +4762,7 @@
     border-radius: 0.45rem;
     background: var(--paper);
     padding: 0.3rem 0.45rem;
-    font-size: 0.68rem;
+    font-size: 0.8125rem;
   }
   @media (prefers-reduced-motion: reduce) {
     .generation-workspace {

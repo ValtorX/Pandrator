@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { changedSettings } from './settings-changes';
   import { onDestroy, onMount, untrack, tick } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
   import { apiJson } from './api';
@@ -11,7 +12,7 @@
   import { invalidationBus, invalidates } from './invalidation';
   import GenerationCastPanel from './GenerationCastPanel.svelte';
   import ParameterLabel from './ParameterLabel.svelte';
-  import type { Character, CastDraftController } from './generation-controls';
+  import type { Character } from './generation-controls';
   import {
     controlFields,
     markupControls,
@@ -148,22 +149,12 @@
     sessionId,
     revisionId,
     initialOpen = false,
-    workspace = false,
-    initialSegmentId = '',
-    initialOrdinal = 0,
-    showCasting = true,
-    externalCastPanel,
     busy = false,
     onchanged
   }: {
     sessionId: string;
     revisionId: string;
     initialOpen?: boolean;
-    workspace?: boolean;
-    initialSegmentId?: string;
-    initialOrdinal?: number;
-    showCasting?: boolean;
-    externalCastPanel?: CastDraftController;
     busy?: boolean;
     onchanged?: () => void;
   } = $props();
@@ -184,9 +175,7 @@
     casting = $state(false),
     vocalizations = $state(false),
     settingsBaseline = $state('');
-  let analysisPurpose = $state<AnalysisPurpose>(
-    untrack(() => (workspace ? 'speakers' : 'delivery'))
-  );
+  let analysisPurpose = $state<AnalysisPurpose>(untrack(() => 'speakers'));
   let analysisPreferences = $state<
     Record<AnalysisPurpose, AnalysisPreferences>
   >({
@@ -194,9 +183,9 @@
     delivery: analysisDefaults(),
     combined: analysisDefaults()
   });
-  let offset = $state(untrack(() => Math.floor(initialOrdinal / 20) * 20)),
+  let offset = $state(0),
     filter = $state('all');
-  let unitId = $state(untrack(() => initialSegmentId)),
+  let unitId = $state(''),
     draft = $state<Annotation>({ decision: 'none' }),
     xml = $state(''),
     xmlMode = $state(false),
@@ -216,7 +205,6 @@
   let textArea = $state<HTMLTextAreaElement>(),
     selectionStart = $state(0),
     selectionEnd = $state(0);
-  let defaultsOpen = $state(untrack(() => !workspace));
   let analysisOpen = $state(false);
   let analysisSection = $state<HTMLDetailsElement>();
   let phraseDirection = $state('');
@@ -225,7 +213,7 @@
   const characterNames = $derived(
     new Map(characters.map((item) => [item.id, item.display_name]))
   );
-  let navigation = $state<(() => void | Promise<void>) | null>(null),
+  let navigation = $state<(() => void | Promise<unknown>) | null>(null),
     acceptMissing = $state(false);
   let routeNavigation = $state(false);
   let allowRouteNavigation = false;
@@ -234,8 +222,7 @@
     saveChanges: () => Promise<boolean>;
     discardChanges: () => void;
   }>();
-  const activeCastPanel = $derived(externalCastPanel ?? castPanel);
-  const castDraft = $derived(activeCastPanel?.draftState());
+  const castDraft = $derived(castPanel?.draftState());
   let alive = true,
     serial = 0,
     previewSerial = 0;
@@ -257,21 +244,35 @@
     return `${count} block${count === 1 ? '' : 's'}`;
   }
 
-  function changedLine(plan: Plan): string {
-    const changed = `${blockCount(plan.changed_segment_count ?? 0)} changed since adoption.`;
-    return (plan.review_segment_count ?? 0) > 0
-      ? `${changed} ${reviewLine(plan)}`
-      : changed;
-  }
-
-  function reviewLine(plan: Plan): string {
-    const count = plan.review_segment_count ?? 0;
-    const listed = (plan.review_segments ?? []).map(
-      (segment) => `#${segment.ordinal + 1}`
-    );
-    const more =
-      count > listed.length ? ` and ${count - listed.length} more` : '';
-    return `${count} ${count === 1 ? 'needs' : 'need'} a new speaker plan review before generation: ${count === 1 ? 'block' : 'blocks'} ${listed.join(', ')}${more}.`;
+  let wantedBlock = $state<number | null>(null);
+  /**
+   * Show a block by its number. Removed blocks have a number and no entry here,
+   * so a block stands at the place of its number or some places before it.
+   */
+  async function goToBlock(number: number) {
+    const ordinal = Math.max(0, Math.trunc(number) - 1);
+    filter = 'all';
+    let low = 0,
+      high = Math.min(ordinal, Math.max(0, (selected?.total ?? 1) - 1)),
+      place = high;
+    while (low <= high) {
+      // Without its page the search would ask for the same one for ever.
+      if (!(await load(selected?.id, Math.floor(place / 20) * 20, false)))
+        return;
+      const first = selected?.items?.[0]?.ordinal;
+      const last = selected?.items?.at(-1)?.ordinal;
+      if (first === undefined || last === undefined) return;
+      if (first > ordinal) high = offset - 1;
+      else if (last < ordinal) low = offset + 20;
+      else break;
+      place = Math.floor((low + high) / 2);
+    }
+    const unit =
+      selected?.items?.find((item) => item.ordinal >= ordinal) ??
+      selected?.items?.at(-1);
+    if (!unit) return;
+    selectUnit(unit.id);
+    wantedBlock = unit.ordinal + 1;
   }
   const blocked = $derived(pending || busy);
   const settingsKey = $derived(
@@ -433,7 +434,7 @@
     phraseDirection = '';
     selectionHistory = [];
   }
-  async function navigate(next: () => void | Promise<void>) {
+  async function navigate(next: () => void | Promise<unknown>) {
     if (blocksOpen && window.matchMedia('(max-width: 900px)').matches) {
       blocksOpen = false;
       await tick();
@@ -442,13 +443,7 @@
     if (editorDirty) navigation = next;
     else void next();
   }
-  export function requestClose(next: () => void) {
-    if (pending) return;
-    if (editorDirty || settingsDirty || castDraft?.dirty) {
-      routeNavigation = true;
-      navigation = next;
-    } else next();
-  }
+  let settingsInForce: Record<string, unknown> = {};
   function applySettings(settings: SettingsPayload) {
     general = String(settings.effective.generation_prompt ?? '');
     contextMode = String(settings.effective.tts_context_mode ?? 'off');
@@ -465,6 +460,18 @@
       delivery: { ...analysisDefaults(), ...saved?.delivery },
       combined: { ...analysisDefaults(), ...saved?.combined }
     };
+    // What is shown for a setting that nobody has set counts as set that way.
+    settingsInForce = {
+      tts_context_mode: contextMode,
+      performance_context_before: before,
+      performance_context_after: after,
+      performance_context_max_chars: maxChars,
+      performance_enabled: enabled,
+      casting_enabled: casting,
+      performance_allow_vocalizations: vocalizations,
+      ...settings.effective,
+      speech_analysis_preferences: $state.snapshot(analysisPreferences)
+    };
     settingsBaseline = JSON.stringify({
       general,
       contextMode,
@@ -477,7 +484,12 @@
       analysisPreferences
     });
   }
-  async function load(planId?: string, newOffset = offset, preserve = true) {
+  /** Whether what was read is on the page now: a newer request may have replaced it. */
+  async function load(
+    planId?: string,
+    newOffset = offset,
+    preserve = true
+  ): Promise<boolean> {
     const request = ++serial;
     pending = true;
     error = '';
@@ -499,7 +511,7 @@
           `/sessions/${encodeURIComponent(sessionId)}/generation-controls`
         )
       ]);
-      if (!alive || request !== serial) return;
+      if (!alive || request !== serial) return false;
       history = listing.items;
       ancestorPlan = listing.ancestor_adopted_plan ?? null;
       capability = listing.capabilities;
@@ -512,7 +524,7 @@
         const result = await apiJson<Plan>(
           `${base}/${encodeURIComponent(id)}?offset=${newOffset}&limit=20&filter=${filter}`
         );
-        if (!alive || request !== serial) return;
+        if (!alive || request !== serial) return false;
         const oldVersion = selected?.version;
         selected = result;
         offset = newOffset;
@@ -534,8 +546,10 @@
               : (result.items?.[0]?.id ?? '')
           );
       } else selected = null;
+      return true;
     } catch (caught) {
       if (alive && request === serial) error = errorMessage(caught);
+      return false;
     } finally {
       if (alive && request === serial) pending = false;
     }
@@ -556,22 +570,24 @@
     pending = true;
     error = '';
     try {
-      const result = await sessionApi.saveSettings(
+      const result = await sessionApi.patchSettings(
         sessionId,
         'tts',
         stored.revision,
-        {
-          ...stored.override,
-          generation_prompt: general,
-          tts_context_mode: contextMode,
-          performance_context_before: before,
-          performance_context_after: after,
-          performance_context_max_chars: maxChars,
-          performance_enabled: enabled,
-          casting_enabled: casting,
-          performance_allow_vocalizations: vocalizations,
-          speech_analysis_preferences: $state.snapshot(analysisPreferences)
-        }
+        changedSettings(
+          {
+            generation_prompt: general,
+            tts_context_mode: contextMode,
+            performance_context_before: before,
+            performance_context_after: after,
+            performance_context_max_chars: maxChars,
+            performance_enabled: enabled,
+            casting_enabled: casting,
+            performance_allow_vocalizations: vocalizations,
+            speech_analysis_preferences: $state.snapshot(analysisPreferences)
+          },
+          settingsInForce
+        )
       );
       stored = result;
       applySettings(result);
@@ -875,8 +891,7 @@
 />
 <details
   open={opened}
-  class:annotation-workspace={workspace}
-  class="speech-controls mt-5 border-t border-[var(--line)] pt-5 sm:rounded-2xl sm:border sm:p-4"
+  class="annotation-workspace speech-controls mt-5 border-t border-[var(--line)] pt-5 sm:rounded-2xl sm:border sm:p-4"
   ontoggle={(event) => {
     opened = event.currentTarget.open;
     if (event.currentTarget.open && !stored && !pending) void load();
@@ -889,42 +904,36 @@
   >
   <div class="panel-body mt-4 space-y-5">
     <p class="muted text-sm">
-      {#if workspace}Select words in a block to label dialogue, choose a speaker
-        or direct a phrase. Save each block, then adopt the reviewed draft for
-        future audio. To change the spoken wording, open <a
-          class="underline"
-          href={`/sessions/${encodeURIComponent(sessionId)}/generation?inspect=speech`}
-          >Generation</a
-        >.
-      {:else}Add speakers and directions here, or open the <a
-          class="underline"
-          href={`/sessions/${encodeURIComponent(sessionId)}/speech`}
-          >annotation workspace</a
-        > for a larger editing view.{/if}
+      Select words in a block to label dialogue, choose a speaker or direct a
+      phrase. Save each block, then adopt the reviewed draft for future audio.
+      To change the spoken wording, open <a
+        class="underline"
+        href={`/sessions/${encodeURIComponent(sessionId)}/generation?inspect=speech`}
+        >Generation</a
+      >.
       {selected?.settings.workflow_kind === 'voiceover'
         ? ' Voiceover parts share their block’s timing window.'
         : ''}
     </p>
-    {#if error}<p class="text-sm text-red-700" role="alert">{error}</p>{/if}
+    {#if error}<p class="text-sm text-[var(--danger)]" role="alert">
+        {error}
+      </p>{/if}
     {#if message}<p class="muted text-sm" role="status">{message}</p>{/if}
     {#snippet options()}
-      {#if showCasting}<GenerationCastPanel
-          bind:this={castPanel}
-          {sessionId}
-          {service}
-          {model}
-          sessionVoice={String(stored?.effective.voice ?? '')}
-          {busy}
-          onchanged={(items) => {
-            characters = items;
-            preview = null;
-            onchanged?.();
-          }}
-        />{/if}
-      <details
-        bind:open={defaultsOpen}
-        class="rounded-xl border border-[var(--line)] p-4"
-      >
+      <GenerationCastPanel
+        bind:this={castPanel}
+        {sessionId}
+        {service}
+        {model}
+        sessionVoice={String(stored?.effective.voice ?? '')}
+        {busy}
+        onchanged={(items) => {
+          characters = items;
+          preview = null;
+          onchanged?.();
+        }}
+      />
+      <details class="rounded-xl border border-[var(--line)] p-4">
         <summary class="cursor-pointer font-semibold"
           >Generation defaults</summary
         >
@@ -1016,7 +1025,7 @@
                 !settingsDirty}
               onclick={() => void saveSettings()}
               >Save generation defaults</button
-            >{#if settingsDirty}<span class="text-xs text-amber-700"
+            >{#if settingsDirty}<span class="text-xs text-[var(--warning)]"
                 >Unsaved settings</span
               ><button
                 class="btn btn-secondary"
@@ -1151,7 +1160,6 @@
         </fieldset>
       </details>
     {/snippet}
-    {#if !workspace}{@render options()}{/if}
     <div
       class="flex flex-wrap items-end gap-2 border-t border-[var(--line)] pt-4"
     >
@@ -1163,15 +1171,15 @@
         onclick={() => navigate(() => create('manual'))}
         >Create manual draft</button
       >
-      {#if workspace}<button
-          class="btn btn-secondary"
-          onclick={() => {
-            if (analysisSection) {
-              analysisSection.open = true;
-              analysisSection.scrollIntoView({ block: 'start' });
-            }
-          }}>AI / MCP analysis</button
-        >{/if}{#if selected && !selected.stale}<button
+      <button
+        class="btn btn-secondary"
+        onclick={() => {
+          if (analysisSection) {
+            analysisSection.open = true;
+            analysisSection.scrollIntoView({ block: 'start' });
+          }
+        }}>AI / MCP analysis</button
+      >{#if selected && !selected.stale}<button
           class="btn btn-secondary"
           disabled={blocked}
           onclick={() => navigate(() => create('manual', selectedSource()))}
@@ -1210,12 +1218,14 @@
         >
       </div>{/if}
     {#if history.length}<label class="block text-sm"
-        >{workspace ? 'Annotation draft' : 'Analysis version'}<select
+        >Annotation draft<select
           class="input mt-1 w-full"
           disabled={blocked}
           value={selected?.id ?? ''}
           onchange={(event) => {
             const id = event.currentTarget.value;
+            // Until the question about unsaved changes is answered.
+            event.currentTarget.value = selected?.id ?? '';
             navigate(() => load(id, 0, false));
           }}
           >{#each history as plan}<option value={plan.id}
@@ -1229,7 +1239,7 @@
     {#if selected}
       <p class="muted text-sm">
         {selected.analysed_count} of {selected.total}
-        {workspace ? 'annotated' : 'analysed'} · {selected.locked_count}
+        annotated · {selected.locked_count}
         protected{selected.job_status
           ? ` · Analysis ${selected.job_status}`
           : ''}.
@@ -1239,15 +1249,34 @@
         >{/if}
       {#if selected.stale}<div
           role="status"
-          class="space-y-2 text-sm text-amber-700"
+          class="space-y-2 text-sm text-[var(--warning)]"
           data-testid="performance-stale-plan"
         >
           {#if selected.status === 'adopted' && (selected.changed_segment_count ?? 0) > 0}<p
             >
-              {changedLine(selected)} Every other block keeps its entry. A neighbour
-              of an edited block may still deserve a look: copy the plan to review
-              it again, since a copy keeps only blocks whose text and neighbours are
-              unchanged.
+              {blockCount(selected.changed_segment_count ?? 0)} changed since adoption.
+              {#if selected.review_segment_count}{@const listed =
+                  selected.review_segments ?? []}
+                {selected.review_segment_count}
+                {selected.review_segment_count === 1 ? 'needs' : 'need'} a new speaker
+                plan review before generation: {selected.review_segment_count ===
+                1
+                  ? 'block'
+                  : 'blocks'}
+                {#each listed as segment, index (segment.ordinal)}{index
+                    ? ', '
+                    : ''}<button
+                    type="button"
+                    class="font-semibold underline"
+                    disabled={blocked}
+                    onclick={() =>
+                      navigate(() => goToBlock(segment.ordinal + 1))}
+                    >#{segment.ordinal + 1}</button
+                  >{/each}{selected.review_segment_count > listed.length
+                  ? ` and ${selected.review_segment_count - listed.length} more`
+                  : ''}.{/if} Every other block keeps its entry. A neighbour of an
+              edited block may still deserve a look: copy the plan to review it again,
+              since a copy keeps only blocks whose text and neighbours are unchanged.
             </p>{:else if selected.status === 'adopted' && selected.changed_segment_count === 0}<p
             >
               Block settings such as voice or pauses changed since adoption.
@@ -1293,6 +1322,7 @@
             value={filter}
             onchange={(event) => {
               const value = event.currentTarget.value;
+              event.currentTarget.value = filter;
               navigate(() => {
                 filter = value;
                 return load(selected?.id, 0, false);
@@ -1311,7 +1341,6 @@
         <nav
           aria-label="Speech blocks"
           tabindex="0"
-          class:workspace-blocks={workspace}
           class="max-h-48 overflow-auto rounded-xl border border-[var(--line)] divide-y divide-[var(--line)]"
         >
           {#each selected?.items ?? [] as unit}<button
@@ -1348,6 +1377,24 @@
               navigate(() => load(selected?.id, offset + 20, false))}
             >Next blocks</button
           >
+          <form
+            class="flex items-center gap-2"
+            onsubmit={(event) => {
+              event.preventDefault();
+              const number = wantedBlock;
+              if (number) void navigate(() => goToBlock(number));
+            }}
+          >
+            <label class="flex items-center gap-2"
+              >Go to block <input
+                type="number"
+                min="1"
+                bind:value={wantedBlock}
+                disabled={blocked}
+                class="input input-sm w-24"
+              /></label
+            >
+          </form>
         </div>
       {/snippet}
       {#snippet blockEditor()}
@@ -1368,7 +1415,7 @@
                 >Select words to mark dialogue or direct a phrase</span
               ><textarea
                 class="input mt-1 w-full whitespace-pre-wrap"
-                rows={workspace ? 8 : 4}
+                rows="8"
                 readonly
                 value={currentUnit.spoken_text}
                 bind:this={textArea}
@@ -1376,14 +1423,13 @@
                   updateSelection();
                 }}></textarea></label
             >
-            {#if workspace && xmlMode && textRuns.length}
+            {#if xmlMode && textRuns.length}
               <section
                 class="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4"
                 aria-label="Annotated text preview"
               >
                 <h5 class="muted mb-3 text-xs font-semibold">
-                  ANNOTATION PREVIEW · select a marked phrase to locate its
-                  words
+                  Annotated text. Select a marked phrase to find its words
                 </h5>
                 <p class="whitespace-pre-wrap text-base leading-loose">
                   {#each textRuns as run}{#if run.dialogue || run.speaker || run.direction}<button
@@ -1546,7 +1592,10 @@
                   : 'This legacy annotation shares its state with the controls above.'}
               </p>
             </details>
-            {#if parseError}<p role="alert" class="text-sm text-red-700">
+            {#if parseError}<p
+                role="alert"
+                class="text-sm text-[var(--danger)]"
+              >
                 {parseError}
               </p>{/if}
             {#if currentUnit.annotation?.locked && editable}<label
@@ -1572,7 +1621,7 @@
                 disabled={blocked || !validWindows || Boolean(parseError)}
                 onclick={() => void compilePreview()}
                 >Preview model request</button
-              >{#if editorDirty}<span class="text-xs text-amber-700"
+              >{#if editorDirty}<span class="text-xs text-[var(--warning)]"
                   >Unsaved block changes</span
                 >{/if}
             </div>
@@ -1637,26 +1686,22 @@
           {/if}
         </div>
       {/snippet}
-      {#if workspace}<div class="flex justify-end">
-          <button
-            class="btn"
-            aria-expanded={blocksOpen}
-            onclick={() => (blocksOpen = !blocksOpen)}
-            >{blocksOpen ? 'Hide' : 'Show'} blocks & filters</button
-          >
-        </div>
-        <div class="annotation-workspace-area">
-          <WorkspacePane
-            bind:open={blocksOpen}
-            title="Blocks & filters"
-            side="left"
-            >{#snippet tools()}{@render blockNavigation()}{/snippet}{@render blockEditor()}</WorkspacePane
-          >
-        </div>
-      {:else}<div>
-          <aside class="space-y-3 min-w-0">{@render blockNavigation()}</aside>
-          {@render blockEditor()}
-        </div>{/if}
+      <div class="flex justify-end">
+        <button
+          class="btn"
+          aria-expanded={blocksOpen}
+          onclick={() => (blocksOpen = !blocksOpen)}
+          >{blocksOpen ? 'Hide' : 'Show'} blocks & filters</button
+        >
+      </div>
+      <div class="annotation-workspace-area">
+        <WorkspacePane
+          bind:open={blocksOpen}
+          title="Blocks & filters"
+          side="left"
+          >{#snippet tools()}{@render blockNavigation()}{/snippet}{@render blockEditor()}</WorkspacePane
+        >
+      </div>
       {#if editable}<div class="border-t border-[var(--line)] pt-4 space-y-3">
           <p class="muted text-sm">
             Adopting applies this draft to future recordings. Existing takes
@@ -1692,13 +1737,13 @@
         Create a manual draft, analyse speakers or delivery, or prepare work for
         a passive MCP client.
       </p>{/if}
-    {#if workspace}<section
-        class="border-t border-[var(--line)] pt-5 space-y-4"
-        aria-label="Workspace options"
-      >
-        <h4 class="font-semibold">Workspace options</h4>
-        {@render options()}
-      </section>{/if}
+    <section
+      class="border-t border-[var(--line)] pt-5 space-y-4"
+      aria-label="Workspace options"
+    >
+      <h4 class="font-semibold">Workspace options</h4>
+      {@render options()}
+    </section>
     {#if capability}<p class="muted text-xs">
         Model: {capability.model || 'not selected'} · Directions: {capability.instructions}
         · Context: {capability.semantic_context}. Encoded controls still need an
@@ -1738,7 +1783,9 @@
         ? 'You have unsaved speech directions, generation defaults, or character assignments. Save them or discard the changes before switching sections.'
         : 'The block has unsaved directions or speaker assignments. Generation-default changes stay in their own draft.'}
     </p>
-    {#if error}<p role="alert" class="text-sm text-red-600">{error}</p>{/if}
+    {#if error}<p role="alert" class="text-sm text-[var(--danger)]">
+        {error}
+      </p>{/if}
     <div class="flex flex-wrap gap-2">
       <button
         class="btn btn-primary"
@@ -1753,7 +1800,7 @@
           if (
             routeNavigation &&
             castDraft?.dirty &&
-            !(await activeCastPanel?.saveChanges())
+            !(await castPanel?.saveChanges())
           )
             return;
           if (editorDirty && !(await saveAnnotation())) return;
@@ -1770,7 +1817,7 @@
           selectUnit(unitId);
           if (routeNavigation) {
             if (stored) applySettings(stored);
-            activeCastPanel?.discardChanges();
+            castPanel?.discardChanges();
           }
           navigation = null;
           void next?.();

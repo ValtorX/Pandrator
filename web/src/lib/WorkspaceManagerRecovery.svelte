@@ -120,10 +120,7 @@
     >
       {message}
     </p>{/if}
-  {#if error}<p
-      class="mt-4 text-sm text-red-700 dark:text-red-300"
-      role="alert"
-    >
+  {#if error}<p class="mt-4 text-sm text-[var(--danger)]" role="alert">
       {error}
     </p>{/if}
   {#if loading && !items.length}<p class="muted mt-5 text-sm" role="status">
@@ -151,7 +148,7 @@
               <label class="min-w-0 flex-1 basis-48 text-sm font-semibold"
                 >New Manager
                 <select
-                  class="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5"
+                  class="input mt-2 w-full"
                   bind:value={selections[workspace.id]}
                   aria-label={`New Manager for ${workspace.name}`}
                   required

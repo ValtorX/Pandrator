@@ -14,9 +14,10 @@ from ..accounts.execution_actor import UserActor
 from ..models import Artifact, UsageEvent
 from .artifact_visibility import resource_visibility_clause
 from .contracts import AccessContext, AccessDenied
+from .not_found import NotFound
 
 
-class ArtifactNotFound(KeyError):
+class ArtifactNotFound(NotFound):
     """An artifact is absent or unavailable to the current actor."""
 
     def __init__(self) -> None:
@@ -45,7 +46,7 @@ def visible_artifact_ids_statement(
     *,
     sound_dependency_ids: Collection[str] = (),
     sound_dependency_project_id: str | None = None,
-) -> Select[tuple[str]]:
+) -> Select[str]:
     """Build fresh, role-and-credential-scoped artifact IDs for this session.
 
     Sound IDs opt into finite copy-file projection only. They never authorize

@@ -23,6 +23,7 @@ export class StageSettingsDraft {
   sttChunkSeconds = $state(0);
   sttChunkOverlap = $state(3);
   sttHotwords = $state('');
+  tellSpeakersApart = $state(false);
   sttTranscribeStyle = $state('readability');
   sttLidBackend = $state('whisper');
   sttBeamSize = $state(1);
@@ -51,7 +52,6 @@ export class StageSettingsDraft {
   subtitleSentenceBoundaryThreshold = $state(0.25);
   correctionStyle = $state<'publishable' | 'faithful'>('publishable');
   instructions = $state('');
-  optimizationPrompt = $state('');
   optimizationConcurrent = $state(1);
   timingContextMode = $state<'full' | 'overlap_only' | 'none'>('full');
   timingContextGap = $state(2000);
@@ -65,10 +65,6 @@ export class StageSettingsDraft {
   speechOptimizationMode = $state<'guarded' | 'flexible'>('guarded');
   speechAnnotationMode = $state<'off' | 'dialogue' | 'speakers'>('off');
   speechAnnotationOnly = $state(false);
-  optimizationMultiStage = $state(false);
-  optimizationFirstPrompt = $state('');
-  optimizationSecondPrompt = $state('');
-  optimizationThirdPrompt = $state('');
   optimizationEnabled = $state(false);
   documentOptimizationEnabled = $state(false);
   optimizationTiming = $state<'document' | 'generation'>('generation');
@@ -76,7 +72,6 @@ export class StageSettingsDraft {
   epubTableMode = $state<'headers' | 'rows' | 'skip'>('headers');
   epubImageMode = $state<'descriptions' | 'captions' | 'skip'>('descriptions');
   maxIterations = $state(53);
-  splitSentences = $state(true);
   appendSentences = $state(true);
   audiobookDialogueFlow = $state<'auto' | 'off'>('auto');
   maxSentenceLength = $state(200);
@@ -101,12 +96,6 @@ export class StageSettingsDraft {
   ttsConcurrentRequests = $state(1);
   ttsMaxAttempts = $state(10);
   ttsRetryTimeoutSeconds = $state(900);
-  subtitleMode = $state('soft');
-  subtitleSelection = $state('dual');
-  audioMode = $state('mixed');
-  exportMode = $state('media');
-  subtitleFormat = $state('srt');
-  translationSourceArtifactId = $state('');
   webResearchEnabled = $state(false);
   webResearchModel = $state('');
   webResearchMode = $state<'global' | 'per_chunk'>('global');

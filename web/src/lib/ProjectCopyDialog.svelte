@@ -71,8 +71,7 @@
       left.requirement_id.localeCompare(right.requirement_id)
     )
   );
-  const fieldClass =
-    'mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5 disabled:opacity-60';
+  const fieldClass = 'input mt-1.5 w-full';
 
   onMount(() => {
     name = `${Array.from(projectName).slice(0, 248).join('')} (copy)`;
@@ -507,10 +506,7 @@
               </ul>
             </div>{/if}
         {/if}
-        {#if error}<p
-            class="text-sm text-red-700 dark:text-red-300"
-            role="alert"
-          >
+        {#if error}<p class="text-sm text-[var(--danger)]" role="alert">
             {error}
           </p>
           <button
@@ -568,13 +564,10 @@
         {:else if status.state === 'canceled'}<p class="text-sm" role="status">
             Copy canceled. The original is unchanged.
           </p>
-        {:else}<p class="text-sm text-red-700 dark:text-red-300" role="alert">
+        {:else}<p class="text-sm text-[var(--danger)]" role="alert">
             {status.error?.message ?? 'The project could not be copied.'}
           </p>{/if}
-        {#if error}<p
-            class="text-sm text-red-700 dark:text-red-300"
-            role="alert"
-          >
+        {#if error}<p class="text-sm text-[var(--danger)]" role="alert">
             {error}
           </p>{/if}
         {#if lookupFailed}<button

@@ -67,7 +67,10 @@ class VideoRenderPolicyTests(unittest.TestCase):
                 self.assertEqual("libx264", command[command.index("-c:v") + 1])
                 self.assertEqual("aac", command[command.index("-c:a") + 1])
                 self.assertEqual("256k", command[command.index("-b:a") + 1])
-                self.assertFalse(any("scale=" in argument for argument in command))
+                self.assertIn(
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    command[command.index("-vf") + 1],
+                )
                 if mode == "soft":
                     self.assertIn("source.srt", command)
                     self.assertIn("mov_text", command)
@@ -121,7 +124,7 @@ class VideoRenderPolicyTests(unittest.TestCase):
 
     def test_burned_subtitles_use_capable_binary_and_preserve_error_detail(self):
         self.run.side_effect = self.failure()
-        with mock.patch("pandrator.logic.dubbing_handler.resolve_ffmpeg_for_burned_subtitles", return_value="ffmpeg-libass"):
+        with mock.patch("pandrator.logic.ffmpeg_subtitles.resolve_ffmpeg_for_burned_subtitles", return_value="ffmpeg-libass"):
             with self.assertRaisesRegex(RuntimeError, "Burned-subtitle transcoding with libx264 failed: codec is incompatible"):
                 render_burned_subtitle_video(
                     Path("source.mp4"), Path("source.srt"), Path("output.mp4"), self.options,
@@ -160,7 +163,9 @@ class VideoProcessCancellationTests(unittest.TestCase):
 
             def start_process(*args, **kwargs):
                 process = original_popen(*args, **kwargs)
-                processes.append(process)
+                # On Windows another program, taskkill, stops the child's whole tree.
+                if args[0] == command:
+                    processes.append(process)
                 return process
 
             command = [
@@ -177,7 +182,7 @@ class VideoProcessCancellationTests(unittest.TestCase):
                     self.assertTrue(ready.exists(), "Child failed to start")
                     cancel_event.set()
                     with self.assertRaises(InterruptedError):
-                        future.result(timeout=5)
+                        future.result(timeout=30)
                     self.assertEqual(1, len(processes))
                     self.assertIsNotNone(processes[0].poll())
                     self.assertFalse(finished.exists())

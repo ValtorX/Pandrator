@@ -115,20 +115,20 @@
     background: var(--paper-strong);
     color: var(--ink);
     box-shadow: var(--shadow);
-    font: 400 0.78rem/1.5 var(--font-body, sans-serif);
+    font: 400 0.78rem/1.5 var(--font-sans, sans-serif);
     white-space: normal;
   }
   .scope-caption {
     margin: 0.25rem 0;
     color: var(--muted);
-    font-size: 0.7rem;
+    font-size: 0.8125rem;
   }
   .edit-annotation {
     display: block;
     margin-top: 0.6rem;
     padding: 0;
     color: var(--accent);
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     text-decoration: underline;
   }
 </style>

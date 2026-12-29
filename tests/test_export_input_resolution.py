@@ -32,10 +32,11 @@ from pandrator.web.models import (
 from pandrator.web.output_settings_snapshot import build_output_settings_snapshot
 from pandrator.web.sessions import SessionService
 from pandrator.web.settings_policy import stable_hash
+from pandrator.web.source_library import SourceLibraryService
 from pandrator.web.source_resolution import resolve_media_source
 from pandrator.web.workflow_generation_finalization import finalize_generation_run
 from pandrator.web.workflow_handlers import WorkflowHandlers
-from pandrator.web.workspace import GenerationService, SourceLibraryService
+from pandrator.web.workspace import GenerationService
 from pandrator.web.workspace_settings import WorkspaceSettingsService
 from tests.web_test_support import prepare_web_test_data_root
 
@@ -314,6 +315,37 @@ class ExportInputResolutionTests(unittest.TestCase):
         self.assertEqual(1, len(result["artifact_ids"]))
         _exported, output = self.artifacts.resolve(result["artifact_ids"][0])
         self.assertEqual(original.read_bytes(), output.read_bytes())
+
+    def test_export_without_a_run_refuses_an_assembly_of_another_format(self):
+        self.prepare_audiobook()
+        with self.database.session() as session:
+            artifact = session.scalar(
+                select(Artifact)
+                .where(
+                    Artifact.session_id == self.session.id,
+                    Artifact.role == "assembled_audio",
+                )
+            )
+            artifact.relative_path = artifact.relative_path.replace(
+                "assembled.wav", "assembled.m4b"
+            )
+        payload = self.queued_payload()
+        payload.pop("export_contract")
+        payload["settings"]["format"] = "mp3"
+        self.assert_rejected_before_output(
+            payload,
+            "This narration was assembled as M4B. Assemble it again to export it as MP3.",
+        )
+        payload["settings"]["format"] = "m4b"
+        from pandrator.web.export_inputs import resolve_export_inputs
+
+        inputs = resolve_export_inputs(self.handlers, payload)
+        self.assertEqual(
+            1, len(inputs.assembled_audio_candidates)
+        )
+        self.assertTrue(
+            inputs.assembled_audio_candidates[0].relative_path.endswith(".m4b")
+        )
 
     def test_unpinned_audiobook_export_rejects_ambiguous_assemblies(self):
         self.prepare_audiobook()

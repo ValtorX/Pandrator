@@ -21,20 +21,18 @@
     multiVoice = false,
     plan,
     busy = false,
-    showCasting = true,
     onprepare,
     onselect,
     onreview,
     onsettings,
     onperformancechange
   }: {
-    inputControls?: Snippet;
+    inputControls: Snippet;
     sessionId: string;
     workflowKind?: string;
     multiVoice?: boolean;
     plan: SpeechPlanState | null;
     busy?: boolean;
-    showCasting?: boolean;
     onprepare: () => Promise<unknown>;
     onselect: (id: string) => Promise<unknown>;
     onreview: () => Promise<unknown>;
@@ -63,7 +61,7 @@
           section="speech"
           name="plan"
           label="Speech plan"
-          description="A version of your text divided into editable narration blocks. Preparing a plan does not record audio. Use the annotation workspace for speakers and delivery, then Generation to record and listen."
+          description="A version of your text divided into editable narration blocks. Preparing a plan does not record audio. Label speakers and add directions under Speakers & delivery, then record and listen under Generation."
         />
       </h2>
       <p class="muted mt-1 text-sm">
@@ -77,17 +75,7 @@
       >{/if}
   </header>
   <div class="mt-4 space-y-3 sm:ml-[3.75rem]">
-    {#if inputControls}{@render inputControls()}{:else if plan?.current_input}<p
-        class="text-sm"
-      >
-        Selected input: <strong
-          >{plan.current_input.label}{plan.current_input.version
-            ? ` v${plan.current_input.version}`
-            : ''}</strong
-        >
-      </p>{:else}<p class="muted text-sm">
-        Complete or select the intended input text before preparing a plan.
-      </p>{/if}
+    {@render inputControls()}
     {#if plan?.items.length}
       <SpeechPlanPicker
         {plan}
@@ -112,12 +100,20 @@
             Plan reviewed. Check the generation step below for any remaining
             requirements.
           {:else}
-            Open Generation to check the spoken wording and delivery, then mark
-            the plan reviewed from Speech plans.
+            <a
+              class="font-semibold underline"
+              href={`/sessions/${encodeURIComponent(sessionId)}/generation`}
+              onclick={(event) => {
+                if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+                // The page would open with the audio version looked at last.
+                event.preventDefault();
+                openSpeechPlanEditor(sessionId);
+              }}>Check the spoken wording and delivery</a
+            >, then choose Mark reviewed.
           {/if}
         </p>
         {#if notCarried}<p
-            class="text-sm text-amber-700"
+            class="text-sm text-[var(--warning)]"
             role="status"
             data-testid="speech-plan-not-carried"
           >
@@ -148,25 +144,18 @@
           />
         </div>
       </details>{/if}
-    {#if plan?.warning}<p class="text-sm text-amber-700" role="status">
+    {#if plan?.warning}<p class="text-sm text-[var(--warning)]" role="status">
         {plan.warning}
       </p>{/if}
     {#if plan?.blocked_reason}<p class="muted text-sm">
         {plan.blocked_reason}
       </p>{/if}
     <div class="flex flex-wrap gap-2">
-      {#if showCasting}<a
-          class="btn btn-secondary"
-          href={`/sessions/${sessionId}/voice#characters-cast`}
-          >Characters &amp; cast</a
-        >{/if}
       {#if workflowKind !== 'audiobook'}<button
           class="btn btn-secondary"
           onclick={onsettings}
           disabled={busy || !plan}
-          ><Settings2 size={16} />{workflowKind === 'audiobook'
-            ? 'Narration settings'
-            : 'Timing & block settings'}</button
+          ><Settings2 size={16} />Timing &amp; block settings</button
         >{/if}
       <button
         class={selected ? 'btn btn-secondary' : 'btn btn-primary'}
@@ -249,7 +238,7 @@
         <a
           class="btn btn-secondary"
           href={`/sessions/${encodeURIComponent(sessionId)}/speech`}
-          >Annotate &amp; review</a
+          >Speakers &amp; delivery</a
         >
       </section>
     {/if}

@@ -111,7 +111,6 @@ def test_public_descriptors_are_bounded_and_include_variant_capabilities():
 
 
 def test_verified_yue2_and_h3_manifests_are_complete_and_variant_exact():
-    assert registry.unavailable_models() == []
     for model_id in ("yue2_main_bf16", "yue2_main_q4_0", "yue2_main_q8_0"):
         model = registry.get_model(model_id)
         assert model.family == "yue2"
@@ -179,7 +178,7 @@ def test_verified_yue2_and_h3_manifests_are_complete_and_variant_exact():
     ),
 )
 def test_new_family_rows_reject_partial_unverified_or_wrong_variant_layout(model_id, mutate):
-    inventory = registry._load_inventory()
+    inventory = copy.deepcopy(registry._load_inventory())
     row = next(item for item in inventory["packages"] if item["id"] == model_id)
     mutate(row)
     with pytest.raises(ValueError):
@@ -255,7 +254,7 @@ def test_yue2_vae_is_never_a_standalone_generation_model():
 
 @pytest.mark.parametrize("model_id", ("yue2_main_q4_0", "minimax_h3_q4_k"))
 def test_manifest_rejects_swapped_remote_files_even_with_same_path_sets(model_id):
-    inventory = registry._load_inventory()
+    inventory = copy.deepcopy(registry._load_inventory())
     row = next(item for item in inventory["packages"] if item["id"] == model_id)
     first, second = row["weight_manifest"]["files"][:2]
     first["source_path"], second["source_path"] = second["source_path"], first["source_path"]

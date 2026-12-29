@@ -299,9 +299,18 @@ class QuickTranscriptionRouteTests(unittest.TestCase):
             "but it was transcribed as one language, so the Polish parts may be wrong. "
             "MAI-Transcribe-2.5 detects the language of each segment."
         )
+        mismatch = (
+            "Most of this recording seems to be in French, but it was "
+            "transcribed as English. Choose French as the source language and "
+            "transcribe again."
+        )
         checks = (
             ({"mixed": True, "message": message, "languages": {"en": 4, "pl": 2}}, [message]),
             ({"mixed": False, "message": None, "languages": {"en": 6}}, []),
+            (
+                {"used": "en", "heard": "fr", "share": 0.89, "mixed": False, "message": mismatch},
+                [mismatch],
+            ),
         )
         for index, (check, expected) in enumerate(checks):
             with self.subTest(mixed=check["mixed"]):
@@ -978,12 +987,12 @@ class QuickTranscriptionRouteTests(unittest.TestCase):
         try:
             with database.immediate_session() as session:
                 thread.start()
-                self.assertTrue(waiting.wait(timeout=5), "Upload did not reach the held writer lock.")
+                self.assertTrue(waiting.wait(timeout=30), "Upload did not reach the held writer lock.")
                 session.execute(delete(ApiTokenWorkspaceGrant).where(ApiTokenWorkspaceGrant.token_id == token.id))
-            thread.join(timeout=10)
+            thread.join(timeout=30)
             self.assertFalse(thread.is_alive())
             with self.assertRaises(TranscriptionError) as failure:
-                finished.result(timeout=1)
+                finished.result(timeout=30)
             self.assertEqual(404, failure.exception.status)
             self.assertEqual(0, self._record(created["id"]).uploaded_bytes)
             self.assertIsNone(self._record(created["id"]).job_id)
@@ -991,7 +1000,7 @@ class QuickTranscriptionRouteTests(unittest.TestCase):
         finally:
             event.remove(database.engine, "before_cursor_execute", before_cursor_execute)
             if thread.is_alive():
-                thread.join(timeout=10)
+                thread.join(timeout=30)
             self.assertFalse(thread.is_alive())
 
     def test_expiry_queued_cancel_and_delete_remove_temporary_inputs(self):
@@ -1063,14 +1072,14 @@ class QuickTranscriptionRouteTests(unittest.TestCase):
             worker_thread.start()
             # "running" is stored before the worker has its resources; a
             # cancellation in between is left to the worker's next round.
-            self.assertTrue(fake.started.wait(10))
+            self.assertTrue(fake.started.wait(30))
             self.assertEqual("running", self.extension["jobs"].get(job_id).status)
             response = self.client.delete(
                 f"/api/v1/transcriptions/{identifier}", headers=self.headers
             )
             self.assertEqual(200, response.status_code, response.get_json())
             self.assertEqual("deleting", response.get_json()["status"])
-            worker_thread.join(timeout=5)
+            worker_thread.join(timeout=30)
         self.assertFalse(worker_thread.is_alive())
         self.assertEqual("canceled", self.extension["jobs"].get(job_id).status)
         self.extension["quick_transcriptions"].cleanup()

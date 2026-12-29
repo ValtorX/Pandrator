@@ -64,7 +64,7 @@
     >
       <label class="min-w-40 flex-1 text-sm"
         >Find a sound<input
-          class="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2"
+          class="input mt-1 w-full"
           bind:value={query}
           maxlength="200"
           type="search"
@@ -108,7 +108,7 @@
         </li>
       {/each}
     </ul>
-    {#if !busy && !items.length}<p class="muted my-5 text-sm">
+    {#if !busy && !error && !items.length}<p class="muted my-5 text-sm">
         No sounds here yet. Generate or import one in the playground, then save
         it.
       </p>{/if}

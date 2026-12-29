@@ -10,7 +10,6 @@ from pandrator.web import voice_routes
 from pandrator.web.access.contracts import ProjectAction
 from pandrator.web.access.workspace_policy import WorkspaceAction
 from pandrator.web.accounts.auth_models import UserCredential
-from pandrator.web.accounts.commands import AccountCommands
 from pandrator.web.accounts.credential_resources import CredentialResources
 from pandrator.web.accounts.models import Workspace
 from tests.test_account_authentication_integration import AuthCase
@@ -19,6 +18,7 @@ from tests.test_collaboration_authentication import PASSWORD, enable, new_accoun
 from tests.test_evidence_access_routes import body, headers, team
 from tests.test_project_sharing_routes import login
 from tests.test_provider_workspace_access import promote, scoped_token
+from tests.web_test_support import AccountCommands
 
 
 @pytest.fixture(autouse=True)
@@ -269,7 +269,7 @@ def test_project_only_token_and_unavailable_or_mixed_roots_are_opaque(
                 (response.get_json()["error"]["code"], response.get_json()["error"]["message"])
             )
     assert validation_errors == [
-        ("validation_error", "Choose a valid voice workspace or session scope.")
+        ("validation_error", "Choose a valid voice workspace or project scope.")
     ] * len(validation_errors)
 
 

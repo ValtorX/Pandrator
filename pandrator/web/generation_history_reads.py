@@ -138,6 +138,9 @@ def _select_narrow_assemblies(query: Select[Any], session: Session) -> list[Outp
 
 #: Regroup statuses that inspected no group at all. Each carries an explicit
 #: reason in the receipt; the fallback keeps older receipts readable.
+# What a run is while somebody waits for it.
+_WORKING = frozenset({"queued", "running", "pausing", "pause_requested", "cancel_requested"})
+
 _REGROUP_SKIP_REASONS = {
     "skipped_no_source_run": "no_source_run",
     "skipped_active_plan_changed": "active_plan_changed",
@@ -261,6 +264,20 @@ def project_generation_run(payload: dict[str, Any], *, view: str = "full") -> di
     if view == "full":
         return payload
     result = {key: value for key, value in payload.items() if key != "settings_snapshot"}
+    # A compact run carries only the three short speech labels the take list
+    # needs, under its own key: the page reads settings_snapshot as a sign that
+    # the run was loaded in full.
+    snapshot = payload.get("settings_snapshot")
+    if isinstance(snapshot, dict):
+        tts = snapshot.get("tts")
+        if isinstance(tts, dict):
+            labels = {
+                key: tts[key]
+                for key in ("service", "model", "voice")
+                if isinstance(tts.get(key), str)
+            }
+            if labels:
+                result["speech_settings"] = labels
     # Assembly settings contain the full pinned take manifest. Removing only
     # the run snapshot leaves that manifest duplicated in every compact run.
     def assembly_summary(value: Any) -> Any:
@@ -310,7 +327,6 @@ class RunHistoryContext(RepairHistoryContext):
 
     runs_by_id: dict[str, GenerationRun]
     histories: dict[str, GenerationRunHistory]
-    revisions_by_id: dict[str, GenerationPlanRevision]
     jobs_by_id: dict[str, Job]
     repair_jobs_by_root: dict[str, list[Job]]
     blocking_jobs: list[Job]
@@ -617,7 +633,6 @@ class GenerationHistoryReader:
             "runs": runs,
             "runs_by_id": run_by_id,
             "histories": histories,
-            "revisions_by_id": revision_by_id,
             "jobs_by_id": job_by_id,
             "repair_jobs_by_root": repair_jobs_by_root,
             "blocking_jobs": blocking_jobs,
@@ -737,8 +752,7 @@ class GenerationHistoryReader:
                     candidate
                     for candidate in index_runs
                     if candidate.output_generation_run_id
-                    and candidate.status
-                    in {"queued", "running", "pausing", "cancel_requested"}
+                    and candidate.status in _WORKING
                 ),
                 None,
             )
@@ -759,8 +773,45 @@ class GenerationHistoryReader:
                     run for run in selected
                     if not histories[run.id].is_repair_child(run.id)
                 ]
-            if limit is not None:
+            if limit is not None and not narrow:
+                # A full run can hold a large snapshot, so the limit is exact:
+                # an assistant's answer has a size it may not exceed.
                 selected = selected[:limit]
+            elif limit is not None:
+                by_id = {run.id: run for run in index_runs}
+
+                def parent_of(run: _RunHistoryIndex) -> str | None:
+                    output = run.output_generation_run_id
+                    if output and output in by_id:
+                        return output
+                    history = histories[run.id]
+                    if history.is_repair_child(run.id):
+                        return history.root.id
+                    return None
+
+                def root_of(run: _RunHistoryIndex) -> str:
+                    seen = {run.id}
+                    while (parent := parent_of(by_id[run.id])) and parent not in seen:
+                        seen.add(parent)
+                        run = by_id[parent]
+                    return run.id
+
+                # A child, also a child's child, is listed with its root. A child whose
+                # root is gone stands on its own.
+                root_ids = {run.id: root_of(run) for run in index_runs}
+                roots = [run.id for run in selected if root_ids[run.id] == run.id]
+                chosen = set(roots[:limit])
+                # Work on an old recording is shown while it goes on.
+                chosen.update(
+                    root_ids[run.id] for run in index_runs
+                    if run.status in _WORKING
+                )
+                selected = [run for run in index_runs if root_ids[run.id] in chosen]
+                if not include_repairs:
+                    selected = [
+                        run for run in selected
+                        if not histories[run.id].is_repair_child(run.id)
+                    ]
         if not selected:
             return None, []
 
@@ -1145,6 +1196,7 @@ class GenerationHistoryReader:
         run: GenerationRun,
         *,
         _context: RunHistoryContext | None = None,
+        _usage_cache: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]: ...
 
     def _run_payload(
@@ -1153,6 +1205,7 @@ class GenerationHistoryReader:
         run: GenerationRun | None,
         *,
         _context: RunHistoryContext | None = None,
+        _usage_cache: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         if run is None:
             return None
@@ -1209,6 +1262,12 @@ class GenerationHistoryReader:
         from .usage import usage_summary
 
         usage = context["usage_by_run_id"].get(output_run_id, [])
+        if _usage_cache is not None and output_run_id in _usage_cache:
+            usage_value = _usage_cache[output_run_id]
+        else:
+            usage_value = usage_summary(usage)
+            if _usage_cache is not None:
+                _usage_cache[output_run_id] = usage_value
         snapshot = dict(run.settings_snapshot_json or {})
         modal_snapshot = {
             key: deepcopy(snapshot[key])
@@ -1248,7 +1307,7 @@ class GenerationHistoryReader:
             if job and run.status == "failed"
             else None,
             "take_count": take_count,
-            "usage": usage_summary(usage),
+            "usage": usage_value,
             "progress_detail": job.progress_detail if job else None,
             "assembly": (
                 self._assembly_payload(
@@ -1510,6 +1569,9 @@ class GenerationHistoryReader:
 
         Compact payloads carry narrowed snapshots and assembly settings, so
         only project them with ``project_generation_run(..., "compact")``.
+        In the compact view the limit counts whole voiceovers, and the runs that
+        recorded a part of one again or repaired it come with it; in the full
+        view it counts runs.
         The narrowing never changes stored rows, in either branch.
         """
         if view not in ("full", "compact"):
@@ -1524,7 +1586,11 @@ class GenerationHistoryReader:
                 )
                 if context is None:
                     return []
-                return [self._run_payload(session, run, _context=context) for run in runs]
+                usage_cache: dict[str, dict[str, Any]] = {}
+                return [
+                    self._run_payload(session, run, _context=context, _usage_cache=usage_cache)
+                    for run in runs
+                ]
         with self.database.session() as session:
             require_current_session_access(session, session_id)
             context = self._run_history_context(session, session_id, narrow=narrow)
@@ -1534,7 +1600,11 @@ class GenerationHistoryReader:
                     run for run in runs
                     if not context["histories"][run.id].is_repair_child(run.id)
                 ]
-            return [self._run_payload(session, run, _context=context) for run in runs]
+            usage_cache = {}
+            return [
+                self._run_payload(session, run, _context=context, _usage_cache=usage_cache)
+                for run in runs
+            ]
 
     def latest_run(self, session_id: str) -> dict[str, Any] | None:
         with self.database.snapshot_session() as session:

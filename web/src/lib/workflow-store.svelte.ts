@@ -3,6 +3,7 @@ import { sessionApi } from './domain-api';
 import type {
   GenerationActivitySummary,
   LoadState,
+  StageSelectionReceipt,
   WorkflowSnapshot,
   WorkflowStage
 } from './api-models';
@@ -12,6 +13,7 @@ import {
   type InvalidationBatch
 } from './invalidation';
 import { ResourceState } from './resource-state.svelte';
+import { withSelection } from './subtitle-review-selection';
 
 function presentSnapshot(snapshot: WorkflowSnapshot) {
   return {
@@ -74,7 +76,6 @@ export class WorkflowStore {
   private readonly resource = new ResourceState<WorkflowSnapshot | null>(null);
   private unsubscribe?: () => void;
   private reloadQueued = false;
-  private historyEpoch = 0;
   historyLoading = $state<Record<string, boolean>>({});
 
   constructor(public sessionId: string) {}
@@ -108,27 +109,9 @@ export class WorkflowStore {
           presentSnapshot(await sessionApi.workflow(sessionId))
         ),
       {
-        force,
-        isCurrent: () => this.sessionId === sessionId
+        force
       }
     );
-  }
-
-  /**
-   * Point this store at a different session (SvelteKit reuses the layout
-   * across [id] navigations). reset() bumps the resource epoch, so an
-   * in-flight load for the old id is discarded instead of overwriting the
-   * new session's state. Returns true when the id actually changed.
-   */
-  retarget(sessionId: string) {
-    if (sessionId === this.sessionId) return false;
-    this.sessionId = sessionId;
-    this.historyEpoch++;
-    this.historyLoading = {};
-    this.resource.reset(null);
-    // Show the loading state until reload lands.
-    this.resource.status = 'loading';
-    return true;
   }
 
   refresh() {
@@ -137,6 +120,19 @@ export class WorkflowStore {
 
   replace(snapshot: WorkflowSnapshot) {
     this.resource.replace(retainHistory(this.snapshot, snapshot));
+  }
+
+  /**
+   * The server has saved this version as the chosen one. It is shown at once, and
+   * stays if reading the project again fails.
+   */
+  chosen(receipt: StageSelectionReceipt) {
+    const snapshot = this.snapshot;
+    if (snapshot)
+      this.replace({
+        ...snapshot,
+        stages: withSelection(snapshot.stages, receipt)
+      });
   }
 
   /** Apply lightweight live totals only to the exact generation job on screen. */
@@ -175,10 +171,8 @@ export class WorkflowStore {
     if (!stage || beforeVersion == null || this.historyLoading[stageKey])
       return;
     const sessionId = this.sessionId;
-    const epoch = this.historyEpoch;
     const identity = historyIdentity(stage);
     const currentStage = () => {
-      if (epoch !== this.historyEpoch || sessionId !== this.sessionId) return;
       const current = this.snapshot?.stages.find(
         (item) => item.key === stageKey
       );
@@ -228,8 +222,7 @@ export class WorkflowStore {
     } catch (caught) {
       if (currentStage()) throw caught;
     } finally {
-      if (epoch === this.historyEpoch && sessionId === this.sessionId)
-        this.historyLoading[stageKey] = false;
+      this.historyLoading[stageKey] = false;
     }
   }
 

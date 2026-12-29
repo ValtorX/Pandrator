@@ -22,10 +22,10 @@ from pandrator.web.models import (
     SourceAsset,
     utcnow,
 )
+from pandrator.web.outcome_plans import OutcomePlanService
 from pandrator.web.sessions import SessionService
 from pandrator.web.workflow_handlers import WorkflowHandlers
 from pandrator.web.workflows import WorkflowService
-from pandrator.web.workspace import OutcomePlanService
 from tests.web_test_support import prepare_web_test_data_root
 
 SRT = "1\n00:00:00,000 --> 00:00:01,000\n{}\n"
@@ -459,9 +459,9 @@ class TranslationSourceResolutionTests(unittest.TestCase):
             "generate_audio",
             continuation=True,
         )
-        self.assertEqual(
-            foreign.id,
-            planned.payload["stage_settings"]["translate"]["source_artifact_id"],
+        # An older version stored another project's subtitles here. The card decides.
+        self.assertNotIn(
+            "source_artifact_id", planned.payload["stage_settings"]["translate"]
         )
         with (
             mock.patch.object(
