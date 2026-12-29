@@ -183,8 +183,9 @@
   );
   let closeRefused = $state(false);
   // Closing would not stop the upload, and the project would change later on.
+  // A replacement only picks the source here: what arrives after closing is dropped.
   function close() {
-    if (busy) closeRefused = true;
+    if (busy && !onpick) closeRefused = true;
     else onclose();
   }
 
