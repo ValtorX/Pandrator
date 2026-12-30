@@ -1077,12 +1077,9 @@
               </label>
             {/if}
           {/if}
-          <SegmentSoundMarkers
-            cues={soundCues[item.id] ?? []}
-            {previewOnly}
-            onedit={onsoundedit}
-          />
-          {#if !previewOnly}<div
+          {#if previewOnly}<SegmentSoundMarkers
+              cues={soundCues[item.id] ?? []}
+            />{:else}<div
               class="segment-actions flex min-w-0 flex-wrap items-center justify-start gap-1"
             >
               <div
@@ -1339,6 +1336,11 @@
                   >
                 </SegmentOptionsMenu>
               </div>
+              <SegmentSoundMarkers
+                beside
+                cues={soundCues[item.id] ?? []}
+                onedit={onsoundedit}
+              />
             </div>{/if}
           {#if item.failure && !item.removed && !pendingGeneration[item.id]}
             <div class="passage-note">

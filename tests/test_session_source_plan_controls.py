@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 from sqlalchemy import func, select
 
-from pandrator.web import models as m
-from pandrator.web import plan_blocks
+from pandrator.web.accounts.auth import BootstrapTokenStore
 from pandrator.web.api import create_app
-from pandrator.web.auth import BootstrapTokenStore
+from pandrator.web.cast import plan_blocks
+from pandrator.web.db import models as m
 
 SRT = "1\n00:00:01,000 --> 00:00:03,000\nHello, world.\n\n2\n00:00:04,000 --> 00:00:06,000\nA second complete thought.\n"
 
@@ -23,16 +23,14 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         bootstrap = BootstrapTokenStore()
-        self.app = create_app(
-            data_root=self.temp.name, testing=True, bootstrap_tokens=bootstrap
-        )
+        self.app = create_app(data_root=self.temp.name, testing=True, bootstrap_tokens=bootstrap)
         self.addCleanup(self.app.extensions["pandrator"]["database"].dispose)
         self.client = self.app.test_client()
         # Start token lifetime after potentially slow app setup.
         token = bootstrap.issue()
-        csrf = self.client.post(
-            "/api/v1/auth/bootstrap", json={"token": token}
-        ).get_json()["csrf_token"]
+        csrf = self.client.post("/api/v1/auth/bootstrap", json={"token": token}).get_json()[
+            "csrf_token"
+        ]
         self.headers = {"X-CSRF-Token": csrf}
         self.services = self.app.extensions["pandrator"]["services"]
         self.sid = self.client.post(
@@ -56,9 +54,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         fields = {"file": (io.BytesIO(data), filename)}
         if sid:
             fields["session_id"] = sid
-        response = self.client.post(
-            "/api/v1/uploads", data=fields, headers=self.headers
-        )
+        response = self.client.post("/api/v1/uploads", data=fields, headers=self.headers)
         self.assertEqual(response.status_code, 201, response.get_json())
         return response.get_json()
 
@@ -114,12 +110,18 @@ class SessionSourcePlanControlTests(unittest.TestCase):
     def test_open_text_dispatch_does_not_block_new_audio_from_frozen_plan(self):
         plan = self.prepare()
         with self.services.database.session() as session:
-            revision = session.scalar(select(m.DocumentRevision).join(m.Document).where(m.Document.session_id == self.sid))
+            revision = session.scalar(
+                select(m.DocumentRevision).join(m.Document).where(m.Document.session_id == self.sid)
+            )
             dispatch = m.DispatchRun(
-                session_id=self.sid, kind="correction", output_role="correction",
+                session_id=self.sid,
+                kind="correction",
+                output_role="correction",
                 source_artifact_id=self.uploaded["artifact_id"],
-                source_revision_id=revision.id, source_content_hash="fixture",
-                input_hash="fixture", status="running",
+                source_revision_id=revision.id,
+                source_content_hash="fixture",
+                input_hash="fixture",
+                status="running",
             )
             session.add(dispatch)
             session.flush()
@@ -128,7 +130,9 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         self.assertTrue(state["can_generate"], state)
         self.assertIsNone(state["generation_blocked_reason"])
         self.assertIn("editing dispatch", state["blocked_reason"])
-        run = self.services.generation.start(self.sid, speech_plan_revision_id=plan["selected_revision_id"])
+        run = self.services.generation.start(
+            self.sid, speech_plan_revision_id=plan["selected_revision_id"]
+        )
         self.assertEqual(run["plan_revision_id"], plan["selected_revision_id"])
         with self.services.database.session() as session:
             self.assertEqual(session.get(m.DispatchRun, dispatch_id).status, "running")
@@ -144,16 +148,12 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         artifact = self.services.artifacts.register(
             p, kind="audio", role="assembled_audio", session_id=self.sid
         )
-        replacement = self.upload(
-            SRT.replace("Hello", "Goodbye").encode(), "replacement.srt"
-        )
+        replacement = self.upload(SRT.replace("Hello", "Goodbye").encode(), "replacement.srt")
         response = self.change(replacement["source_asset_id"])
         self.assertEqual(response.status_code, 200, response.get_json())
         self.assertFalse(p.exists())
         with self.services.database.session() as session:
-            self.assertIsNone(
-                session.get(m.GenerationPlanRevision, plan["selected_revision_id"])
-            )
+            self.assertIsNone(session.get(m.GenerationPlanRevision, plan["selected_revision_id"]))
             old = session.get(m.Artifact, self.uploaded["artifact_id"])
             self.assertIsNone(old.session_id)
             self.assertNotEqual(old.state, "deleted")
@@ -167,9 +167,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
                 1,
             )
         state = self.client.get(self.base + "/sources/status").get_json()
-        self.assertEqual(
-            state["primary"]["source_asset_id"], replacement["source_asset_id"]
-        )
+        self.assertEqual(state["primary"]["source_asset_id"], replacement["source_asset_id"])
         self.assertFalse(state["subtitle"]["adoption_required"])
 
     def test_invalid_replacement_leaves_original_plan_and_source_untouched(self):
@@ -180,9 +178,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         state = self.client.get(self.base + "/generation-plan/status").get_json()
         self.assertEqual(state["selected_revision_id"], plan["selected_revision_id"])
         self.assertEqual(
-            self.client.get(self.base + "/sources/status").get_json()["primary"][
-                "artifact_id"
-            ],
+            self.client.get(self.base + "/sources/status").get_json()["primary"]["artifact_id"],
             self.uploaded["artifact_id"],
         )
 
@@ -193,9 +189,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         with self.services.database.session() as session:
             self.services.jobs.enqueue_in_session(session, "noop", {}, session_id=self.sid)
         self.assertEqual(self.change(None).status_code, 409)
-        self.assertIsNotNone(
-            self.client.get(self.base + "/sources/status").get_json()["primary"]
-        )
+        self.assertIsNotNone(self.client.get(self.base + "/sources/status").get_json()["primary"])
 
     def test_reset_does_not_remove_artifact_used_by_another_session(self):
         other = self.client.post(
@@ -228,9 +222,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
     def test_recording_replacement_keeps_text_and_plan_but_invalidates_assembly(self):
         plan = self.prepare()
         media = self.upload(self.wav_data(100), "recording.wav")
-        self.assertEqual(
-            self.change(media["source_asset_id"], "media").status_code, 200
-        )
+        self.assertEqual(self.change(media["source_asset_id"], "media").status_code, 200)
         p = self.services.paths.uploads / "assembly.wav"
         p.write_bytes(b"assembly")
         assembly = self.services.artifacts.register(
@@ -245,9 +237,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
             )
             self.assertEqual(session.get(m.Artifact, assembly.id).state, "stale")
         self.assertEqual(
-            self.client.get(self.base + "/sources/status").get_json()["primary"][
-                "artifact_id"
-            ],
+            self.client.get(self.base + "/sources/status").get_json()["primary"]["artifact_id"],
             self.uploaded["artifact_id"],
         )
 
@@ -255,9 +245,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         first = self.prepare()
         second = self.prepare()
         with self.services.database.session() as session:
-            self.assertEqual(
-                session.scalar(select(func.count()).select_from(m.GenerationRun)), 0
-            )
+            self.assertEqual(session.scalar(select(func.count()).select_from(m.GenerationRun)), 0)
             self.assertEqual(session.scalar(select(func.count()).select_from(m.Job)), 0)
         selected = self.post(
             "/generation-plan/select",
@@ -284,9 +272,9 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.get_json())
         self.assertTrue(
-            self.client.get(self.base + "/generation-plan/status").get_json()["items"][
-                0
-            ]["reviewed"]
+            self.client.get(self.base + "/generation-plan/status").get_json()["items"][0][
+                "reviewed"
+            ]
         )
         with self.services.database.session() as session:
             segment = session.scalar(
@@ -296,9 +284,9 @@ class SessionSourcePlanControlTests(unittest.TestCase):
             )
             segment.optimized_text = "Changed wording."
         self.assertFalse(
-            self.client.get(self.base + "/generation-plan/status").get_json()["items"][
-                0
-            ]["reviewed"]
+            self.client.get(self.base + "/generation-plan/status").get_json()["items"][0][
+                "reviewed"
+            ]
         )
         response = self.post(
             "/generation-plan/review",
@@ -317,9 +305,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         with self.services.database.session() as session:
             stored = session.get(m.GenerationRun, run["id"])
             self.assertTrue(stored.settings_snapshot_json["speech_plan_frozen"])
-            self.assertFalse(
-                stored.settings_snapshot_json["text"]["llm_tts_optimization"]
-            )
+            self.assertFalse(stored.settings_snapshot_json["text"]["llm_tts_optimization"])
             segment = session.scalar(
                 select(m.GenerationSegment).where(
                     m.GenerationSegment.plan_revision_id == plan["selected_revision_id"]
@@ -327,12 +313,10 @@ class SessionSourcePlanControlTests(unittest.TestCase):
             )
             segment.text = "Changed after queueing."
         with patch(
-            "pandrator.web.workflow_handlers.hydrate_tts_settings",
+            "pandrator.web.workflow.workflow_handlers.hydrate_tts_settings",
             side_effect=AssertionError("must stop before inference"),
         ):
-            with self.assertRaisesRegex(
-                ValueError, "changed after generation was queued"
-            ):
+            with self.assertRaisesRegex(ValueError, "changed after generation was queued"):
                 self.services.workflow_handlers.run_generation(
                     {"generation_run_id": run["id"]}, lambda *_: None, threading.Event()
                 )
@@ -352,16 +336,10 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         )
         self.assertNotEqual(result["id"], segment["id"])
         with self.services.database.session() as session:
-            self.assertEqual(
-                plan_blocks.block_by_id(session, segment["id"]).text, segment["text"]
-            )
-            self.assertIsNotNone(
-                session.get(m.SpeechPlanReview, first["selected_revision_id"])
-            )
+            self.assertEqual(plan_blocks.block_by_id(session, segment["id"]).text, segment["text"])
+            self.assertIsNotNone(session.get(m.SpeechPlanReview, first["selected_revision_id"]))
         state = self.client.get(self.base + "/generation-plan/status").get_json()
-        self.assertNotEqual(
-            state["selected_revision_id"], first["selected_revision_id"]
-        )
+        self.assertNotEqual(state["selected_revision_id"], first["selected_revision_id"])
         self.assertFalse(state["items"][0]["reviewed"])
 
     def test_batch_edits_copy_reviewed_plan_only_once(self):
@@ -393,13 +371,11 @@ class SessionSourcePlanControlTests(unittest.TestCase):
             )
 
     def test_replacement_timing_requires_explicit_confirmation(self):
-        from pandrator.web.source_management import require_recording_timing_review
+        from pandrator.web.sources.source_management import require_recording_timing_review
 
         first = self.upload(self.wav_data(100), "first.wav")
         second = self.upload(self.wav_data(200), "second.wav")
-        self.assertEqual(
-            self.change(first["source_asset_id"], "media").status_code, 200
-        )
+        self.assertEqual(self.change(first["source_asset_id"], "media").status_code, 200)
         response = self.change(second["source_asset_id"], "media")
         self.assertEqual(response.status_code, 200, response.get_json())
         state = response.get_json()
@@ -445,9 +421,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         )
         self.assertEqual(mode_update.status_code, 200, mode_update.get_json())
         first = self.prepare()
-        replacement = self.upload(
-            SRT.replace("Hello", "Goodbye").encode(), "new-session.srt"
-        )
+        replacement = self.upload(SRT.replace("Hello", "Goodbye").encode(), "new-session.srt")
         preview = self.post(
             "/sources/change-preview",
             {"role": "primary", "new_source_asset_id": replacement["source_asset_id"]},
@@ -465,9 +439,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         created_id = response.get_json()["session_id"]
         self.assertNotEqual(created_id, self.sid)
         self.assertEqual(
-            self.client.get(f"/api/v1/sessions/{created_id}").get_json()[
-                "interface_mode"
-            ],
+            self.client.get(f"/api/v1/sessions/{created_id}").get_json()["interface_mode"],
             "advanced",
         )
         self.assertEqual(
@@ -477,17 +449,11 @@ class SessionSourcePlanControlTests(unittest.TestCase):
             first["selected_revision_id"],
         )
         self.assertEqual(
-            self.client.get(self.base + "/sources/status").get_json()["primary"][
-                "artifact_id"
-            ],
+            self.client.get(self.base + "/sources/status").get_json()["primary"]["artifact_id"],
             self.uploaded["artifact_id"],
         )
-        new_state = self.client.get(
-            f"/api/v1/sessions/{created_id}/sources/status"
-        ).get_json()
-        self.assertEqual(
-            new_state["primary"]["artifact_id"], replacement["artifact_id"]
-        )
+        new_state = self.client.get(f"/api/v1/sessions/{created_id}/sources/status").get_json()
+        self.assertEqual(new_state["primary"]["artifact_id"], replacement["artifact_id"])
         self.assertFalse(new_state["subtitle"]["adoption_required"])
         with self.services.database.session() as session:
             self.assertEqual(
@@ -502,11 +468,9 @@ class SessionSourcePlanControlTests(unittest.TestCase):
         import zipfile
         from pathlib import Path
 
-        from pandrator.web.bundles import SessionBundleService
+        from pandrator.web.sessions.bundles import SessionBundleService
 
-        replacement = self.upload(
-            SRT.replace("Hello", "Goodbye").encode(), "replacement.srt"
-        )
+        replacement = self.upload(SRT.replace("Hello", "Goodbye").encode(), "replacement.srt")
         self.assertEqual(self.change(replacement["source_asset_id"]).status_code, 200)
         destination = Path(self.temp.name) / "after-reset.pandrator-session"
         SessionBundleService(self.services.database, self.services.paths).export_bundle(
@@ -518,9 +482,7 @@ class SessionSourcePlanControlTests(unittest.TestCase):
             replacement["artifact_id"],
             [row["source_id"] for row in manifest["artifacts"]],
         )
-        self.assertFalse(
-            any(row["state"] == "deleted" for row in manifest["artifacts"])
-        )
+        self.assertFalse(any(row["state"] == "deleted" for row in manifest["artifacts"]))
 
     def test_source_reset_retries_are_idempotent(self):
         preview = self.post("/sources/change-preview", {"role": "primary"}).get_json()
@@ -537,15 +499,13 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         bootstrap = BootstrapTokenStore()
-        self.app = create_app(
-            data_root=self.temp.name, testing=True, bootstrap_tokens=bootstrap
-        )
+        self.app = create_app(data_root=self.temp.name, testing=True, bootstrap_tokens=bootstrap)
         self.addCleanup(self.app.extensions["pandrator"]["database"].dispose)
         self.client = self.app.test_client()
         token = bootstrap.issue()
-        csrf = self.client.post(
-            "/api/v1/auth/bootstrap", json={"token": token}
-        ).get_json()["csrf_token"]
+        csrf = self.client.post("/api/v1/auth/bootstrap", json={"token": token}).get_json()[
+            "csrf_token"
+        ]
         self.headers = {"X-CSRF-Token": csrf}
         self.services = self.app.extensions["pandrator"]["services"]
 
@@ -553,16 +513,12 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         fields = {"file": (io.BytesIO(data), filename)}
         if sid:
             fields["session_id"] = sid
-        response = self.client.post(
-            "/api/v1/uploads", data=fields, headers=self.headers
-        )
+        response = self.client.post("/api/v1/uploads", data=fields, headers=self.headers)
         self.assertEqual(response.status_code, 201, response.get_json())
         return response.get_json()
 
     @staticmethod
-    def _build_epub_bytes(
-        chapters: list[tuple[str, list[str]]], *, shift_days: int = 0
-    ) -> bytes:
+    def _build_epub_bytes(chapters: list[tuple[str, list[str]]], *, shift_days: int = 0) -> bytes:
         import zipfile
         from datetime import datetime, timedelta
         from pathlib import Path
@@ -576,9 +532,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         spine: list = ["nav"]
         toc = []
         for idx, (title, paragraphs) in enumerate(chapters, start=1):
-            chapter = epub.EpubHtml(
-                title=title, file_name=f"chapter_{idx}.xhtml", lang="en"
-            )
+            chapter = epub.EpubHtml(title=title, file_name=f"chapter_{idx}.xhtml", lang="en")
             body = "".join(f"<p>{paragraph}</p>" for paragraph in paragraphs)
             chapter.content = f"<html><body><h1>{title}</h1>{body}</body></html>"
             book.add_item(chapter)
@@ -637,8 +591,8 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             return document.tobytes()
 
     def _create_voiced_audiobook(self, data: bytes, filename: str) -> dict:
-        from pandrator.web.generation_audio_identity import IDENTITY_KEY
-        from pandrator.web.workspace_settings import WorkspaceSettingsService
+        from pandrator.web.plans.generation_audio_identity import IDENTITY_KEY
+        from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
         created = self.client.post(
             "/api/v1/sessions",
@@ -658,9 +612,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
 
         def _segment(text: str, _options: dict, progress_callback=None):
             return [
-                {"original_sentence": line.strip()}
-                for line in text.splitlines()
-                if line.strip()
+                {"original_sentence": line.strip()} for line in text.splitlines() if line.strip()
             ]
 
         with patch("pandrator.logic.text_preprocessor.preprocess_text", side_effect=_segment):
@@ -787,9 +739,9 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertEqual(status["source_compatibility"], "exact")
         self.assertIsNone(status["warning"])
         self.assertTrue(status["can_generate"])
-        active_item = next(
-            item for item in status["items"] if item["id"] == book["revision_id"]
-        )
+        active_item = self.client.get(
+            f"{book['base']}/generation-plan/revisions/{book['revision_id']}"
+        ).get_json()["revision"]
         self.assertEqual(active_item["reusable_segment_count"], len(book["block_ids"]))
         self.assertEqual(active_item["stale_segment_count"], 0)
         segments = self.services.generation.list_segments(book["sid"])["items"]
@@ -797,7 +749,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertTrue(all(item["audio_reuse_reason"] == "reusable" for item in segments))
 
     def test_repacked_identical_text_epub_keeps_plan_takes_and_workflow_reuse(self):
-        from pandrator.web.source_management import preview_source_change
+        from pandrator.web.sources.source_management import preview_source_change
 
         chapters = [
             ("Chapter One", ["The lantern burned beside the window.", "Rain tapped on the glass."]),
@@ -856,9 +808,9 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertEqual(status["source_compatibility"], "exact")
         self.assertIsNone(status["warning"])
         self.assertTrue(status["can_generate"])
-        active_item = next(
-            item for item in status["items"] if item["id"] == book["revision_id"]
-        )
+        active_item = self.client.get(
+            f"{book['base']}/generation-plan/revisions/{book['revision_id']}"
+        ).get_json()["revision"]
         self.assertEqual(active_item["reusable_segment_count"], len(book["block_ids"]))
         self.assertEqual(active_item["stale_segment_count"], 0)
         segments = self.services.generation.list_segments(book["sid"])["items"]
@@ -867,9 +819,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
 
         # Lineage edge carried to clean_text/extracted_text so workflow plan reuses both stages.
         with self.services.database.session() as db:
-            edge = db.get(
-                m.ArtifactEdge, (replacement["artifact_id"], book["clean_artifact_id"])
-            )
+            edge = db.get(m.ArtifactEdge, (replacement["artifact_id"], book["clean_artifact_id"]))
             self.assertIsNotNone(edge)
         plan_response = self.client.post(
             book["base"] + "/workflow-plans",
@@ -900,9 +850,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertTrue(changed.get_json()["text_unchanged"])
         with self.services.database.session() as db:
             self.assertIsNone(
-                db.get(
-                    m.ArtifactEdge, (replacement["artifact_id"], book["clean_artifact_id"])
-                )
+                db.get(m.ArtifactEdge, (replacement["artifact_id"], book["clean_artifact_id"]))
             )
         status = self.client.get(book["base"] + "/generation-plan/status").get_json()
         self.assertEqual(status["selected_revision_id"], book["revision_id"])
@@ -919,13 +867,19 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         original = self._build_epub_bytes(chapters)
         changed_word = self._build_epub_bytes(
             [
-                ("Chapter One", ["The lantern flickered beside the window.", "Rain tapped on the glass."]),
+                (
+                    "Chapter One",
+                    ["The lantern flickered beside the window.", "Rain tapped on the glass."],
+                ),
                 ("Chapter Two", ["Nobody came up the stairs."]),
             ]
         )
         changed_heading = self._build_epub_bytes(
             [
-                ("Chapter First", ["The lantern burned beside the window.", "Rain tapped on the glass."]),
+                (
+                    "Chapter First",
+                    ["The lantern burned beside the window.", "Rain tapped on the glass."],
+                ),
                 ("Chapter Two", ["Nobody came up the stairs."]),
             ]
         )
@@ -946,9 +900,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
                 self.assertFalse(body["text_unchanged"])
                 self.assertGreater(body["removed"]["generation_plans"], 0)
                 with self.services.database.session() as db:
-                    self.assertIsNone(
-                        db.get(m.GenerationPlanRevision, book["revision_id"])
-                    )
+                    self.assertIsNone(db.get(m.GenerationPlanRevision, book["revision_id"]))
 
     def test_txt_bom_and_crlf_preserved_while_changed_heading_or_break_resets(self):
         base_text = "[[Chapter 1]]\n\nFirst paragraph.\n\nSecond paragraph.\n"
@@ -973,14 +925,14 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertFalse(break_preview["text_unchanged"])
 
         # Changing chapter heading resets.
-        diff_heading_bytes = "[[Chapter One]]\n\nFirst paragraph.\n\nSecond paragraph.\n".encode("utf-8")
+        diff_heading_bytes = "[[Chapter One]]\n\nFirst paragraph.\n\nSecond paragraph.\n".encode(
+            "utf-8"
+        )
         diff_heading = self.upload(diff_heading_bytes, "story-heading.txt")
         heading_preview = self._preview(book["base"], diff_heading["source_asset_id"])
         self.assertTrue(heading_preview["destructive"])
         self.assertFalse(heading_preview["text_unchanged"])
-        reset = self._change(
-            book["base"], diff_heading["source_asset_id"], preview=heading_preview
-        )
+        reset = self._change(book["base"], diff_heading["source_asset_id"], preview=heading_preview)
         self.assertEqual(reset.status_code, 200, reset.get_json())
         self.assertGreater(reset.get_json()["removed"]["generation_plans"], 0)
 
@@ -1003,9 +955,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             preview = self._preview(book["base"], replacement["source_asset_id"])
             self.assertFalse(preview["destructive"])
             self.assertTrue(preview["text_unchanged"])
-            changed = self._change(
-                book["base"], replacement["source_asset_id"], preview=preview
-            )
+            changed = self._change(book["base"], replacement["source_asset_id"], preview=preview)
         self.assertEqual(changed.status_code, 200, changed.get_json())
         self.assertTrue(changed.get_json()["text_unchanged"])
         self.assertEqual(changed.get_json()["removed"], {})
@@ -1070,7 +1020,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertEqual(status["selected_revision_id"], book["revision_id"])
 
     def test_source_cleaning_settings_change_invalidates_impact_token(self):
-        from pandrator.web.workspace_settings import WorkspaceSettingsService
+        from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
         chapters = [("Chapter One", ["The lantern burned beside the window."])]
         original = self._build_epub_bytes(chapters, shift_days=0)
@@ -1086,17 +1036,13 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             book["sid"], "source_cleaning", 0, {"remove_footnotes": True}
         )
 
-        refused = self._change(
-            book["base"], replacement["source_asset_id"], preview=stale_preview
-        )
+        refused = self._change(book["base"], replacement["source_asset_id"], preview=stale_preview)
         self.assertEqual(refused.status_code, 409, refused.get_json())
         self.assertIn("The affected work changed", str(refused.get_json()))
 
         fresh_preview = self._preview(book["base"], replacement["source_asset_id"])
         self.assertNotEqual(fresh_preview["impact_token"], stale_preview["impact_token"])
-        ok = self._change(
-            book["base"], replacement["source_asset_id"], preview=fresh_preview
-        )
+        ok = self._change(book["base"], replacement["source_asset_id"], preview=fresh_preview)
         self.assertEqual(ok.status_code, 200, ok.get_json())
         self.assertTrue(ok.get_json()["text_unchanged"])
 
@@ -1112,9 +1058,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             book_obj.set_identifier("epub-modes-test")
             book_obj.set_title("EPUB Modes Fixture")
             book_obj.set_language("en")
-            chapter = epub.EpubHtml(
-                title="Chapter One", file_name="chapter_1.xhtml", lang="en"
-            )
+            chapter = epub.EpubHtml(title="Chapter One", file_name="chapter_1.xhtml", lang="en")
             chapter.content = f"<html><body><h1>Chapter One</h1>{markup}</body></html>"
             book_obj.add_item(chapter)
             book_obj.toc = [epub.Link("chapter_1.xhtml", "Chapter One", "chap-1")]
@@ -1160,16 +1104,12 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
                 )
             )
 
-        stale = self._change(
-            book["base"], replacement["source_asset_id"], preview=default_preview
-        )
+        stale = self._change(book["base"], replacement["source_asset_id"], preview=default_preview)
         self.assertEqual(stale.status_code, 409, stale.get_json())
         self.assertIn("The affected work changed", str(stale.get_json()))
 
         workspace_preview = self._preview(book["base"], replacement["source_asset_id"])
-        self.assertNotEqual(
-            workspace_preview["impact_token"], default_preview["impact_token"]
-        )
+        self.assertNotEqual(workspace_preview["impact_token"], default_preview["impact_token"])
         self.assertFalse(workspace_preview["destructive"])
         self.assertTrue(workspace_preview["text_unchanged"])
         preserved = self._change(
@@ -1182,7 +1122,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
     def test_hybrid_native_and_scanned_pdf_and_forced_ocr_stay_destructive(self):
         import pymupdf as fitz
 
-        from pandrator.web.workspace_settings import WorkspaceSettingsService
+        from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
         def _hybrid_pdf(title: str) -> bytes:
             with fitz.open() as document:
@@ -1248,7 +1188,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             self.assertFalse(force_preview["text_unchanged"])
 
     def test_pdf_ocr_mode_never_preserves_native_text(self):
-        from pandrator.web.workspace_settings import WorkspaceSettingsService
+        from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
         lines = [
             "Chapter One",
@@ -1275,7 +1215,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertEqual(changed.get_json()["removed"], {})
 
     def test_text_unchanged_preview_refuses_409_instead_of_resetting_if_file_or_asset_changes(self):
-        from pandrator.web.source_management import (
+        from pandrator.web.sources.source_management import (
             change_source_in_session,
             preview_source_change,
         )
@@ -1296,14 +1236,10 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         backup = old_path.read_bytes()
         try:
             old_path.unlink()
-            refused = self._change(
-                book["base"], replacement["source_asset_id"], preview=preview
-            )
+            refused = self._change(book["base"], replacement["source_asset_id"], preview=preview)
             self.assertEqual(refused.status_code, 409, refused.get_json())
             with self.services.database.session() as db:
-                self.assertIsNotNone(
-                    db.get(m.GenerationPlanRevision, book["revision_id"])
-                )
+                self.assertIsNotNone(db.get(m.GenerationPlanRevision, book["revision_id"]))
         finally:
             old_path.write_bytes(backup)
 
@@ -1312,9 +1248,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         with self.services.database.immediate_session() as db:
             asset = db.get(m.SourceAsset, replacement["source_asset_id"])
             asset.display_name = "renamed-after-preview.epub"
-        refused_b = self._change(
-            book["base"], replacement["source_asset_id"], preview=preview_b
-        )
+        refused_b = self._change(book["base"], replacement["source_asset_id"], preview=preview_b)
         self.assertEqual(refused_b.status_code, 409, refused_b.get_json())
         with self.services.database.session() as db:
             self.assertIsNotNone(db.get(m.GenerationPlanRevision, book["revision_id"]))
@@ -1342,25 +1276,21 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
 
         from ebooklib import epub
 
-        from pandrator.web.workspace_settings import WorkspaceSettingsService
+        from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
         def _epub_with_footnote(note_text: str) -> bytes:
             book_obj = epub.EpubBook()
             book_obj.set_identifier("footnote-test")
             book_obj.set_title("Footnote Fixture")
             book_obj.set_language("en")
-            chapter = epub.EpubHtml(
-                title="Chapter One", file_name="chapter_1.xhtml", lang="en"
-            )
+            chapter = epub.EpubHtml(title="Chapter One", file_name="chapter_1.xhtml", lang="en")
             chapter.content = (
                 "<html><body><h1>Chapter One</h1>"
-                '<p>The lantern burned beside the window'
+                "<p>The lantern burned beside the window"
                 '<a epub:type="noteref" href="footnotes.xhtml#note1">1</a>.</p>'
                 "</body></html>"
             )
-            notes = epub.EpubHtml(
-                title="Footnotes", file_name="footnotes.xhtml", lang="en"
-            )
+            notes = epub.EpubHtml(title="Footnotes", file_name="footnotes.xhtml", lang="en")
             notes.content = (
                 '<html><body><section epub:type="endnotes">'
                 f'<aside id="note1" epub:type="footnote">1. {note_text}</aside>'
@@ -1419,7 +1349,9 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
 
         # Misleading display_name suffix (".txt") on managed .epub paths still compares via path suffix.
         with self.services.database.immediate_session() as db:
-            db.get(m.SourceAsset, book["uploaded"]["source_asset_id"]).display_name = "disguised.txt"
+            db.get(
+                m.SourceAsset, book["uploaded"]["source_asset_id"]
+            ).display_name = "disguised.txt"
             db.get(m.SourceAsset, rep_epub["source_asset_id"]).display_name = "disguised-2.txt"
         renamed_preview = self._preview(book["base"], rep_epub["source_asset_id"])
         self.assertFalse(renamed_preview["destructive"])
@@ -1428,9 +1360,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         # Cross-format .epub -> .txt with identical extracted text stays destructive.
         with self.services.database.session() as db:
             clean_art = db.get(m.Artifact, book["clean_artifact_id"])
-            extracted_bytes = self.services.paths.managed_path(
-                clean_art.relative_path
-            ).read_bytes()
+            extracted_bytes = self.services.paths.managed_path(clean_art.relative_path).read_bytes()
         rep_txt = self.upload(extracted_bytes, "extracted.txt")
         cross_preview = self._preview(book["base"], rep_txt["source_asset_id"])
         self.assertTrue(cross_preview["destructive"])
@@ -1446,7 +1376,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
 
     def test_source_change_extracts_once_outside_write_lock_and_falls_back_on_key_mismatch(self):
         from pandrator.logic import file_handler
-        from pandrator.web.source_management import change_source_in_session
+        from pandrator.web.sources.source_management import change_source_in_session
 
         chapters = [("Chapter One", ["The lantern burned beside the window."])]
         original = self._build_epub_bytes(chapters, shift_days=0)
@@ -1460,9 +1390,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             "extract_text_from_epub_with_left_out",
             wraps=file_handler.extract_text_from_epub_with_left_out,
         ) as spy:
-            changed = self._change(
-                book["base"], replacement["source_asset_id"], preview=preview
-            )
+            changed = self._change(book["base"], replacement["source_asset_id"], preview=preview)
             self.assertEqual(changed.status_code, 200, changed.get_json())
             self.assertTrue(changed.get_json()["text_unchanged"])
             # Exactly 2 extractions (current + replacement) in precompute outside the write lock, 0 inside.
@@ -1487,11 +1415,11 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.assertEqual(applied["removed"], {})
 
     def test_deleted_current_primary_artifact_is_not_treated_as_unchanged(self):
-        from pandrator.web.source_management import (
+        from pandrator.web.artifacts.source_resolution import resolve_primary_source
+        from pandrator.web.sources.source_management import (
             _effective_source_cleaning_settings,
             _same_extracted_text,
         )
-        from pandrator.web.source_resolution import resolve_primary_source
 
         chapters = [("Chapter One", ["The lantern burned beside the window."])]
         original = self._build_epub_bytes(chapters, shift_days=0)
@@ -1506,9 +1434,7 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
             asset = db.get(m.SourceAsset, replacement["source_asset_id"])
             cleaning, _ = _effective_source_cleaning_settings(db, book["sid"])
             self.assertFalse(
-                _same_extracted_text(
-                    db, self.services.paths, current_primary, asset, cleaning
-                )
+                _same_extracted_text(db, self.services.paths, current_primary, asset, cleaning)
             )
         preview = self._preview(book["base"], replacement["source_asset_id"])
         self.assertFalse(preview["text_unchanged"])
@@ -1532,7 +1458,9 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
                 db.get(m.Artifact, book["prepared_artifact_id"]).relative_path
             ).read_bytes()
         chained_path = session_dir / "chained-clean.txt"
-        chained_path.write_text("Chapter One\n\nThe lantern burned beside the window.\n", encoding="utf-8")
+        chained_path.write_text(
+            "Chapter One\n\nThe lantern burned beside the window.\n", encoding="utf-8"
+        )
         chained_clean = self.services.artifacts.register(
             chained_path,
             kind="text",

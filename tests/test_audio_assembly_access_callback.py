@@ -7,8 +7,8 @@ from unittest import mock
 
 import pytest
 
-from pandrator.web import audio_assembly
-from pandrator.web.audio_assembly import (
+from pandrator.logic.media import audio_assembly
+from pandrator.logic.media.audio_assembly import (
     AudioAssemblyPart,
     assemble_audio_plan,
     build_audio_assembly_plan,
@@ -169,7 +169,7 @@ def test_streaming_setup_denials_stop_before_directory_or_timeline_open(
         if calls == denial_call:
             assert destination.parent.exists()  # The outer entry already created it.
             assert work_dir.exists() is (denial_call != 2)
-            temporary_dirs = list(work_dir.glob(".assembly-stream-*")) if work_dir.exists() else []
+            temporary_dirs = list(work_dir.glob(".work-encoding-*")) if work_dir.exists() else []
             assert bool(temporary_dirs) is temporary_directory_exists_before_denial
             raise denial
 

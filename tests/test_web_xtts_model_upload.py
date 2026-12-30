@@ -5,9 +5,9 @@ from unittest import mock
 
 import requests
 
+from pandrator.web.accounts.auth import BootstrapTokenStore
 from pandrator.web.api import create_app
-from pandrator.web.auth import BootstrapTokenStore
-from pandrator.web.tts_providers import XttsAdapter
+from pandrator.web.providers.tts_providers import XttsAdapter
 from tests.web_test_support import prepare_web_test_data_root
 
 XTTS_MODEL_ENDPOINT = "/api/v1/services/tts/xtts/models"
@@ -25,9 +25,9 @@ class XttsModelUploadApiTests(unittest.TestCase):
             bootstrap_tokens=bootstrap,
         )
         self.client = self.app.test_client()
-        csrf = self.client.post(
-            "/api/v1/auth/bootstrap", json={"token": token}
-        ).get_json()["csrf_token"]
+        csrf = self.client.post("/api/v1/auth/bootstrap", json={"token": token}).get_json()[
+            "csrf_token"
+        ]
         self.headers = {"X-CSRF-Token": csrf}
         self.catalogue = self.app.extensions["pandrator"]["tts_catalogue"]
 
@@ -104,6 +104,63 @@ class XttsModelUploadApiTests(unittest.TestCase):
         self.assertEqual(422, response.status_code)
         self.assertIn("model_id", response.get_json()["error"]["message"])
         post.assert_not_called()
+
+    def test_all_xtts_lifecycle_routes_read_only_xtts_without_profiles(self):
+        wrapper_response = mock.Mock(status_code=200)
+        wrapper_response.json.return_value = {"data": []}
+        deleted_response = mock.Mock(status_code=200)
+        deleted_response.json.return_value = {"id": "narrator-v1", "deleted": True}
+        created_response = mock.Mock(status_code=201)
+        created_response.json.return_value = {
+            "id": "narrator-v1",
+            "object": "model",
+            "owned_by": "user",
+            "bytes": 1234,
+        }
+        with (
+            mock.patch.object(
+                self.catalogue,
+                "snapshot",
+                return_value=self._catalogue(),
+            ) as snapshot,
+            mock.patch(
+                "requests.Session.post",
+                return_value=created_response,
+            ),
+            mock.patch(
+                "requests.Session.get",
+                side_effect=[
+                    wrapper_response,
+                    mock.Mock(status_code=200, json=lambda: {"status": "ok"}),
+                ],
+            ),
+            mock.patch(
+                "requests.Session.delete",
+                return_value=deleted_response,
+            ),
+        ):
+            self.assertEqual(
+                200, self.client.get(XTTS_MODEL_ENDPOINT, headers=self.headers).status_code
+            )
+            self.assertEqual(
+                201,
+                self.client.post(
+                    XTTS_MODEL_ENDPOINT,
+                    data=self._bundle(),
+                    content_type="multipart/form-data",
+                    headers=self.headers,
+                ).status_code,
+            )
+            self.assertEqual(
+                200,
+                self.client.delete(
+                    XTTS_MODEL_ENDPOINT + "/narrator-v1", headers=self.headers
+                ).status_code,
+            )
+        self.assertEqual(3, snapshot.call_count)
+        for call in snapshot.call_args_list:
+            self.assertEqual(["xtts"], call.kwargs["service_ids"])
+            self.assertIs(False, call.kwargs["include_profiles"])
 
     def test_streams_exact_bundle_to_effective_managed_endpoint(self):
         managed_catalogue = self._catalogue("http://stale.invalid:8020")[0]
@@ -212,9 +269,7 @@ class XttsModelUploadApiTests(unittest.TestCase):
             "xtts_model_upload_unsupported",
             response.get_json()["error"]["code"],
         )
-        self.assertIn(
-            "Update the XTTS component", response.get_json()["error"]["message"]
-        )
+        self.assertIn("Update the XTTS component", response.get_json()["error"]["message"])
 
     def test_preserves_safe_wrapper_validation_message_and_status(self):
         wrapper_response = mock.Mock(status_code=409)
@@ -245,9 +300,7 @@ class XttsModelUploadApiTests(unittest.TestCase):
             )
 
         self.assertEqual(409, response.status_code)
-        self.assertEqual(
-            "xtts_model_upload_rejected", response.get_json()["error"]["code"]
-        )
+        self.assertEqual("xtts_model_upload_rejected", response.get_json()["error"]["code"])
         self.assertEqual(
             "A model with this ID is already installed.",
             response.get_json()["error"]["message"],
@@ -273,9 +326,7 @@ class XttsModelUploadApiTests(unittest.TestCase):
             )
 
         self.assertEqual(503, response.status_code)
-        self.assertEqual(
-            "xtts_service_unavailable", response.get_json()["error"]["code"]
-        )
+        self.assertEqual("xtts_service_unavailable", response.get_json()["error"]["code"])
 
     def test_list_preserves_lifecycle_metadata_and_normalizes_old_wrapper(self):
         lifecycle_response = mock.Mock(status_code=200)

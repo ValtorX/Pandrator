@@ -305,6 +305,7 @@ export type ProjectExportBundle = {
   status: string;
   job_id: string;
   manifest_digest: string;
+  artifact_id?: string;
   content_url?: string;
   manifest_content_url?: string;
 };
@@ -606,6 +607,8 @@ export type SourceAsset = {
   revision: number;
   reference_count: number;
   current_reference_count: number;
+  /** When a source in the trash is deleted by itself. */
+  purge_after?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -653,6 +656,12 @@ export type ArtifactCandidate = {
   segment_ordinal?: number;
   segment_text?: string;
   speaker?: string | null;
+};
+
+/** With a project asked for, how many files it has beside its single recordings. */
+export type ArtifactPage = ItemPage<ArtifactRecord> & {
+  total?: number;
+  single_recordings?: number;
 };
 
 export type ArtifactCandidatesPage = {
@@ -1754,7 +1763,6 @@ export type OutputAssembly = {
   progress_detail?: string | null;
   settings_hash?: string | null;
   error_message?: string | null;
-  settings?: Record<string, unknown>;
   created_at?: string;
   updated_at?: string;
 };
@@ -1879,6 +1887,8 @@ export type GenerationRun = {
       reason?: string | null;
       member_count?: number | null;
       source_block_ordinal?: number | null;
+      /** The recordings of an attempt that was not accepted go after a while. */
+      audio_cleared?: boolean;
       created_at?: string;
     }[];
   };

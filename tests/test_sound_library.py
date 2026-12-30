@@ -12,16 +12,17 @@ from sqlalchemy import MetaData, Table, create_engine, event, inspect, select
 from pandrator.logic.audio_cpp_generation_models import get_model as get_audio_cpp_generation_model
 from pandrator.runtime import DataPaths
 from pandrator.web.accounts.identity import initial_personal_workspace
-from pandrator.web.artifacts import ArtifactService
-from pandrator.web.database import Database, sqlite_url
-from pandrator.web.job_identity import job_creation_ownership
-from pandrator.web.jobs import JobQueue
-from pandrator.web.models import Artifact, Job, SessionRecord, SoundItem, SoundVariant, utcnow
+from pandrator.web.artifacts.artifacts import ArtifactService
+from pandrator.web.db.database import Database, sqlite_url
+from pandrator.web.db.models import Artifact, Job, SessionRecord, SoundItem, SoundVariant, utcnow
+from pandrator.web.jobs.jobs import JobQueue
+from pandrator.web.ownership.job_identity import job_creation_ownership
 from pandrator.web.projects.identity import create_session_project
-from pandrator.web.settings_policy import RevisionConflict
-from pandrator.web.sound_library_queries import MAX_PAGE_SIZE, _provenance
-from pandrator.web.sound_project_models import ProjectSoundCue, ProjectSoundPlan
-from pandrator.web.sound_service import SoundService
+from pandrator.web.settings.settings_policy import RevisionConflict
+from pandrator.web.sounds.discarded_sounds import remove_discarded_sounds
+from pandrator.web.sounds.sound_library_queries import MAX_PAGE_SIZE, _provenance
+from pandrator.web.sounds.sound_project_models import ProjectSoundCue, ProjectSoundPlan
+from pandrator.web.sounds.sound_service import SoundService
 
 
 @pytest.fixture
@@ -121,23 +122,42 @@ def test_migration_adds_global_records_without_touching_existing_rows(tmp_path: 
             variants = Table("sound_variants", metadata, autoload_with=session.connection())
             item_id, candidate_id = "historical-item", "historical-candidate"
             timestamp = utcnow()
-            session.execute(items.insert().values(
-                id=item_id, name="global item", tags_json=["weather"], revision=1,
-                archived=False, created_at=timestamp, updated_at=timestamp,
-            ))
-            session.execute(variants.insert().values(
-                id=candidate_id, item_id=item_id, state="discarded",
-                provenance_json={}, created_at=timestamp,
-            ))
-            session.execute(items.update().where(items.c.id == item_id).values(
-                preferred_variant_id=candidate_id,
-            ))
+            session.execute(
+                items.insert().values(
+                    id=item_id,
+                    name="global item",
+                    tags_json=["weather"],
+                    revision=1,
+                    archived=False,
+                    created_at=timestamp,
+                    updated_at=timestamp,
+                )
+            )
+            session.execute(
+                variants.insert().values(
+                    id=candidate_id,
+                    item_id=item_id,
+                    state="discarded",
+                    provenance_json={},
+                    created_at=timestamp,
+                )
+            )
+            session.execute(
+                items.update()
+                .where(items.c.id == item_id)
+                .values(
+                    preferred_variant_id=candidate_id,
+                )
+            )
 
         with engine.session() as session:
             session.delete(session.get(SessionRecord, existing_id))
         with engine.session() as session:
             assert session.scalar(select(items.c.id).where(items.c.id == item_id)) == item_id
-            assert session.scalar(select(variants.c.id).where(variants.c.id == candidate_id)) == candidate_id
+            assert (
+                session.scalar(select(variants.c.id).where(variants.c.id == candidate_id))
+                == candidate_id
+            )
     finally:
         engine.dispose()
 
@@ -153,9 +173,7 @@ def test_migration_adds_global_records_without_touching_existing_rows(tmp_path: 
 
 def test_save_attach_update_revision_and_soft_discard(domain):
     database, paths, artifacts, sounds = domain
-    first, _first_artifact, first_path = _ready_candidate(
-        database, paths, artifacts, name="first"
-    )
+    first, _first_artifact, first_path = _ready_candidate(database, paths, artifacts, name="first")
     with database.immediate_session() as session:
         created = sounds.save_in_session(
             session,
@@ -176,9 +194,7 @@ def test_save_attach_update_revision_and_soft_discard(domain):
     assert attached["item"]["revision"] == 2
     assert attached["item"]["preferred_variant"]["id"] == first
 
-    third, _third_artifact, _third_path = _ready_candidate(
-        database, paths, artifacts, name="third"
-    )
+    third, _third_artifact, _third_path = _ready_candidate(database, paths, artifacts, name="third")
     with database.immediate_session() as session:
         with pytest.raises(ValueError, match="update_sound"):
             sounds.save_in_session(
@@ -289,7 +305,12 @@ def test_candidate_pinned_by_project_cue_cannot_be_discarded(domain):
 
 def test_queued_candidate_status_comes_from_its_durable_job(domain):
     database, _paths, _artifacts, sounds = domain
-    expected = {"queued": "queued", "running": "running", "failed": "failed", "canceled": "canceled"}
+    expected = {
+        "queued": "queued",
+        "running": "running",
+        "failed": "failed",
+        "canceled": "canceled",
+    }
     candidate_ids = {}
     with database.immediate_session() as session:
         ownership = job_creation_ownership(session)
@@ -315,7 +336,9 @@ def test_queued_candidate_status_comes_from_its_durable_job(domain):
             candidate_ids[status] = candidate.id
 
     statuses = {item["id"]: item["status"] for item in sounds.list_candidates(limit=20)["items"]}
-    assert {status: statuses[candidate_id] for status, candidate_id in candidate_ids.items()} == expected
+    assert {
+        status: statuses[candidate_id] for status, candidate_id in candidate_ids.items()
+    } == expected
 
 
 def test_paged_queries_are_bounded_exact_tagged_and_compact(domain):
@@ -336,7 +359,7 @@ def test_paged_queries_are_bounded_exact_tagged_and_compact(domain):
                     SoundVariant(
                         workspace_id=item.workspace_id,
                         item_id=item.id,
-                        state="discarded",
+                        state="ready",
                         provenance_json={"provider": "local", "secret": "omit"},
                     )
                 )
@@ -368,11 +391,11 @@ def test_paged_queries_are_bounded_exact_tagged_and_compact(domain):
 
     with database.snapshot_session() as session:
         with pytest.raises(ValueError, match="cursor"):
-            from pandrator.web.sound_library_queries import list_candidates
+            from pandrator.web.sounds.sound_library_queries import list_candidates
 
             list_candidates(session, cursor="not a cursor")
         with pytest.raises(ValueError, match="at most 200"):
-            from pandrator.web.sound_library_queries import list_sounds
+            from pandrator.web.sounds.sound_library_queries import list_sounds
 
             list_sounds(session, query="x" * 201)
 
@@ -383,21 +406,28 @@ def test_detail_provenance_is_allowlisted_while_lists_stay_compact(domain, monke
         database, paths, artifacts, name="provenance"
     )
     detailed = {
-        "provider": "audio_cpp", "model_id": "sfx", "prompt": "bell",
-        "seed": 7, "backend": "cpu", "duration_seconds": 4.0,
-        "threads": 4, "num_inference_steps": 100, "guidance_scale": 7.0,
+        "provider": "audio_cpp",
+        "model_id": "sfx",
+        "prompt": "bell",
+        "seed": 7,
+        "backend": "cpu",
+        "duration_seconds": 4.0,
+        "threads": 4,
+        "num_inference_steps": 100,
+        "guidance_scale": 7.0,
         "runtime_identity": {
-            "model_sha256": "model-hash", "model_revision": "revision-1",
-            "runtime_version": "1.2", "runtime_sha256": "runtime-hash",
-            "minimum_runtime_version": "1.0", "path": "/private/runtime",
+            "model_sha256": "model-hash",
+            "model_revision": "revision-1",
+            "runtime_version": "1.2",
+            "runtime_sha256": "runtime-hash",
+            "minimum_runtime_version": "1.0",
+            "path": "/private/runtime",
         },
         "secret": "private",
     }
     with database.immediate_session() as session:
         session.get(SoundVariant, candidate_id).provenance_json = detailed
-        saved = sounds.save_in_session(
-            session, {"candidate_id": candidate_id, "name": "Bell"}
-        )
+        saved = sounds.save_in_session(session, {"candidate_id": candidate_id, "name": "Bell"})
     item_id = saved["item_id"]
     queries = []
 
@@ -431,10 +461,15 @@ def test_detail_provenance_is_allowlisted_while_lists_stay_compact(domain, monke
     # Fixed owner/link validation reads are added to direct detail lookups;
     # list pages still do no per-row queries or audio probes.
     assert len(queries) == 14
-    invalid = _provenance({
-        "threads": True, "num_inference_steps": -2, "guidance_scale": float("nan"),
-        "runtime_identity": {"path": "/private", "model_sha256": 12},
-    }, include_detail=True)
+    invalid = _provenance(
+        {
+            "threads": True,
+            "num_inference_steps": -2,
+            "guidance_scale": float("nan"),
+            "runtime_identity": {"path": "/private", "model_sha256": 12},
+        },
+        include_detail=True,
+    )
     assert invalid == {}
 
 
@@ -517,3 +552,41 @@ def test_music_provenance_keeps_bounded_controls_and_safe_model_assets_detail_on
     assert malformed == {}
     for malformed_kind in ([], {"kind": "music"}, None, 12):
         assert _provenance({"kind": malformed_kind}, include_detail=True) == {}
+
+
+def test_a_discarded_sound_goes_with_its_file_and_one_in_use_stays(domain):
+    database, paths, artifacts, sounds = domain
+    gone, gone_file, gone_path = _ready_candidate(database, paths, artifacts, name="gone")
+    used, used_file, used_path = _ready_candidate(database, paths, artifacts, name="used")
+    kept, _kept_file, kept_path = _ready_candidate(database, paths, artifacts, name="kept")
+    with database.immediate_session() as session:
+        sounds.discard_in_session(session, gone)
+        sounds.discard_in_session(session, used)
+        # An earlier version of a project's sounds still plays this one.
+        owner = SessionRecord(name="Sound cue owner")
+        create_session_project(session, owner)
+        plan = ProjectSoundPlan(session_id=owner.id, revision=1)
+        session.add(plan)
+        session.flush()
+        session.add(
+            ProjectSoundCue(
+                logical_id="cue-1",
+                plan_id=plan.id,
+                variant_id=used,
+                anchor_json={"kind": "segment", "id": "segment-1"},
+                playback_json={"gain": 1.0},
+                included=False,
+                placement_status="needs_placement",
+            )
+        )
+    assert [item["id"] for item in sounds.list_candidates()["items"]] == [kept]
+
+    assert remove_discarded_sounds(database, paths) == 1
+    assert not gone_path.exists()
+    assert used_path.is_file() and kept_path.is_file()
+    with database.session() as session:
+        assert session.get(SoundVariant, gone) is None
+        assert session.get(Artifact, gone_file) is None
+        assert session.get(SoundVariant, used) is not None
+        assert session.get(Artifact, used_file) is not None
+    assert remove_discarded_sounds(database, paths) == 0

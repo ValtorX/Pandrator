@@ -2284,7 +2284,7 @@ function renderReleaseStatus() {
     .join(" · ");
   setText(
     byId("release-status"),
-    labels || "No signed release has been accepted in this workspace.",
+    labels || "No signed Manager release has been accepted in this workspace.",
   );
 }
 
@@ -2991,11 +2991,63 @@ async function applicationPrimary() {
   }
 }
 
+/** Says what is running and asks; null when the person would rather wait. */
+async function mayInterrupt(action) {
+  const { items, wait_seconds } = await requestJson("/v1/application/work");
+  if (!items.length) return 0;
+  const later =
+    action === "restart"
+      ? "pauses after the present passage and goes on after the restart"
+      : "pauses after the present passage, and you can go on with it later";
+  const lines = items.map((item) => {
+    const project = item.project ? ` of “${item.project}”` : "";
+    const note = item.note ? `; ${item.note}` : "";
+    const end = item.pauses
+      ? later
+      : "is broken off and has to be started again";
+    return `• ${item.label}${project}, ${Math.round(100 * item.progress)} %: ${end}${note}`;
+  });
+  const agreed = window.confirm(
+    `Pandrator is working:\n\n${lines.join("\n")}\n\n${
+      action === "restart" ? "Restart" : "Stop"
+    } it now?`,
+  );
+  if (!agreed) return null;
+  return items.some((item) => item.pauses) ? wait_seconds : 0;
+}
+
+/** Tells every few seconds how long the wait for the passage can still last. */
+function sayHowLong(seconds) {
+  if (!seconds) return () => {};
+  const until = Date.now() + 1000 * seconds;
+  const say = () => {
+    const left = Math.round((until - Date.now()) / 1000);
+    showMessage(
+      left > 0
+        ? `Waiting for the end of the passage, at most ${left} seconds more.`
+        : "Ending Pandrator…",
+    );
+    byId("end-waiting").classList.toggle("hidden", left <= 0);
+  };
+  say();
+  const timer = setInterval(say, 10_000);
+  return () => {
+    clearInterval(timer);
+    byId("end-waiting").classList.add("hidden");
+  };
+}
+
 async function applicationAction(action) {
   if (applicationBusy) return;
   applicationBusy = true;
   renderApplication();
+  let quiet = () => {};
   try {
+    if (action === "stop" || action === "restart") {
+      const waits = await mayInterrupt(action);
+      if (waits === null) return;
+      quiet = sayHowLong(waits);
+    }
     const result =
       action === "launch"
         ? await launchApplication()
@@ -3009,6 +3061,7 @@ async function applicationAction(action) {
       window.location.assign(result.launch_url);
       return;
     }
+    quiet();
     await refresh();
     showMessage(
       action === "stop"
@@ -3023,6 +3076,7 @@ async function applicationAction(action) {
     showMessage(`${error.message}${repairHint}`, true);
     await refresh();
   } finally {
+    quiet();
     applicationBusy = false;
     renderApplication();
   }
@@ -3334,10 +3388,9 @@ async function reviewRelease() {
         manifest,
         expected_revision: snapshot.status.configuration_revision,
         offline: byId("release-offline").checked,
-        start_after_activation: !byId("release-keep-stopped").checked,
       }),
     });
-    showPlan(operationPlan, "Activate signed update");
+    showPlan(operationPlan, "Activate signed Manager update");
   } catch (error) {
     showProblem(problem, error.message);
   }
@@ -3363,7 +3416,6 @@ async function checkManagerUpdate() {
         manifest: update.manifest,
         expected_revision: snapshot.status.configuration_revision,
         offline: false,
-        start_after_activation: true,
       }),
     });
     showPlan(operationPlan, `Update Manager to ${update.version}`);
@@ -3447,6 +3499,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   onPress(byId("application-primary"), applicationPrimary);
   onPress(byId("application-restart"), () => applicationAction("restart"));
   onPress(byId("application-stop"), () => applicationAction("stop"));
+  onPress(byId("end-waiting"), () =>
+    requestJson("/v1/application/work/end-wait", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }).catch((error) => showMessage(error.message, true)),
+  );
   onPress(byId("mcp-action"), () => {
     const { action } = byId("mcp-action").dataset;
     if (action) void runtime("pandrator.mcp", action);

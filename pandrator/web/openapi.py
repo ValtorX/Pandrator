@@ -4,70 +4,86 @@ from __future__ import annotations
 
 import re
 
-from .account_openapi import ACCOUNT_SCHEMAS, account_paths
-from .audiobook_openapi import AUDIOBOOK_SCHEMAS, VOICE_SETUP_SCHEMAS, audiobook_paths
-from .comparison_export_openapi import COMPARISON_EXPORT_SCHEMAS, comparison_export_paths
-from .export_audio_openapi import export_audio_paths
-from .generation_control_openapi import (
+from .accounts.account_openapi import ACCOUNT_SCHEMAS, account_paths
+from .accounts.workspace_openapi import WORKSPACE_SCHEMAS, workspace_paths
+from .artifacts.project_space_routes import PROJECT_SPACE_SCHEMAS, project_space_paths
+from .cast.generation_control_openapi import (
     GENERATION_CONTROL_SCHEMAS,
     generation_control_paths,
 )
-from .generation_recast_openapi import GENERATION_RECAST_SCHEMAS, generation_recast_paths
-from .generation_review import PROJECTABLE_SEGMENT_FIELDS
-from .generation_summary import GenerationSummary
-from .google_voice_design_schemas import GoogleVoiceDesignCreate
+from .dispatch.dispatch_schemas import DISPATCH_SCHEMA_MODELS
+from .exports.comparison_export_openapi import COMPARISON_EXPORT_SCHEMAS, comparison_export_paths
+from .exports.export_audio_openapi import export_audio_paths
+from .generation.audiobook_openapi import AUDIOBOOK_SCHEMAS, VOICE_SETUP_SCHEMAS, audiobook_paths
+from .generation.generation_recast_openapi import GENERATION_RECAST_SCHEMAS, generation_recast_paths
+from .generation.generation_review import PROJECTABLE_SEGMENT_FIELDS
+from .generation.generation_summary import GenerationSummary
+from .http.schemas import SCHEMA_MODELS
 from .identity import ApplicationIdentityDocument
-from .knowledge_openapi import KNOWLEDGE_SCHEMAS, knowledge_paths
-from .performance_openapi import PERFORMANCE_SCHEMAS, performance_paths
-from .project_copy_openapi import PROJECT_COPY_SCHEMAS, project_copy_paths
-from .project_export_bundle_routes import PROJECT_EXPORT_BUNDLE_SCHEMAS, project_export_bundle_paths
-from .project_folder_routes import PROJECT_FOLDER_SCHEMAS, project_folder_paths
-from .project_operation_routes import PROJECT_OPERATION_SCHEMAS, project_operation_paths
-from .project_sharing_openapi import PROJECT_SHARING_SCHEMAS, project_sharing_paths
-from .public_link_openapi import PUBLIC_LINK_SCHEMAS, public_link_paths
-from .quick_transcription_openapi import transcription_paths
-from .quick_transcription_schemas import (
+from .jobs.work import EventBounds, WorkError, WorkEvent, WorkEventPage, WorkView
+from .languages.project_export_bundle_routes import (
+    PROJECT_EXPORT_BUNDLE_SCHEMAS,
+    project_export_bundle_paths,
+)
+from .languages.project_operation_routes import PROJECT_OPERATION_SCHEMAS, project_operation_paths
+from .languages.translation_project_routes import PROJECT_SCHEMAS, translation_project_paths
+from .library.library_routes import LIBRARY_SCHEMAS, library_paths
+from .openapi_parameters import state_parameters
+from .openapi_scopes import state_scopes
+from .plans.performance_openapi import PERFORMANCE_SCHEMAS, performance_paths
+from .plans.scene_break_openapi import SCENE_BREAK_SCHEMAS, scene_break_paths
+from .plans.speech_selection_openapi import SPEECH_SELECTION_SCHEMAS, speech_selection_paths
+from .project_copy.project_copy_openapi import PROJECT_COPY_SCHEMAS, project_copy_paths
+from .projects.project_folder_routes import PROJECT_FOLDER_SCHEMAS, project_folder_paths
+from .projects.project_sharing_openapi import PROJECT_SHARING_SCHEMAS, project_sharing_paths
+from .providers.readiness_schemas import READINESS_SCHEMAS, extend_readiness_paths
+from .providers.speech_catalogue_openapi import extend_speech_catalogue_paths
+from .public_links.public_link_openapi import PUBLIC_LINK_SCHEMAS, public_link_paths
+from .repair.repair_batch_openapi import repair_batch_paths
+from .repair.repair_batch_schemas import RepairBatchUndoRequest
+from .sessions.session_purge_job_openapi import SESSION_PURGE_JOB_SCHEMAS, session_purge_job_paths
+from .sessions.session_purge_openapi import SESSION_PURGE_SCHEMAS, session_purge_paths
+from .settings.library_file_routes import LIBRARY_FILE_SCHEMAS, library_file_paths
+from .sounds.sound_openapi import SOUND_SCHEMAS, sound_paths
+from .transcription.quick_transcription_openapi import transcription_paths
+from .transcription.quick_transcription_schemas import (
     TranscriptionCreate,
     TranscriptionResultPage,
     TranscriptionSnapshot,
     TranscriptionWait,
 )
-from .readiness_schemas import READINESS_SCHEMAS, extend_readiness_paths
-from .repair_batch_openapi import repair_batch_paths
-from .repair_batch_schemas import RepairBatchUndoRequest
-from .scene_break_openapi import SCENE_BREAK_SCHEMAS, scene_break_paths
-from .schemas import SCHEMA_MODELS
-from .session_flow_routes import FLOW_SCHEMAS, session_flow_paths
-from .session_purge_job_openapi import SESSION_PURGE_JOB_SCHEMAS, session_purge_job_paths
-from .session_purge_openapi import SESSION_PURGE_SCHEMAS, session_purge_paths
-from .sound_openapi import SOUND_SCHEMAS, sound_paths
-from .speech_catalogue_openapi import extend_speech_catalogue_paths
-from .speech_selection_openapi import SPEECH_SELECTION_SCHEMAS, speech_selection_paths
-from .translation_project_routes import PROJECT_SCHEMAS, translation_project_paths
-from .voice_catalog_openapi import (
+from .voices.google_voice_design_schemas import GoogleVoiceDesignCreate
+from .voices.voice_catalog_openapi import (
     VOICE_CATALOG_SCHEMAS,
     extend_voice_lifecycle_paths,
     voice_catalog_paths,
 )
-from .work import EventBounds, WorkError, WorkEvent, WorkEventPage, WorkView
-from .workflow_improvements_openapi import WORKFLOW_IMPROVEMENT_SCHEMAS, workflow_improvements_paths
-from .workspace_openapi import WORKSPACE_SCHEMAS, workspace_paths
+from .workflow.running_work_routes import RUNNING_WORK_SCHEMAS, running_work_paths
+from .workflow.session_flow_routes import FLOW_SCHEMAS, session_flow_paths
+from .workflow.workflow_improvements_openapi import (
+    WORKFLOW_IMPROVEMENT_SCHEMAS,
+    workflow_improvements_paths,
+)
 
 
 def build_openapi_document() -> dict:
     schemas: dict[str, dict] = dict(SESSION_PURGE_SCHEMAS)
     contract_models = {
         **PUBLIC_LINK_SCHEMAS,
+        **LIBRARY_FILE_SCHEMAS,
+        **LIBRARY_SCHEMAS,
+        **RUNNING_WORK_SCHEMAS,
+        **PROJECT_SPACE_SCHEMAS,
         **ACCOUNT_SCHEMAS,
         **WORKSPACE_SCHEMAS,
         **SCHEMA_MODELS,
+        **DISPATCH_SCHEMA_MODELS,
         **WORKFLOW_IMPROVEMENT_SCHEMAS,
         **FLOW_SCHEMAS,
         **PROJECT_SCHEMAS,
         **PROJECT_FOLDER_SCHEMAS,
         **PROJECT_SHARING_SCHEMAS,
         **PROJECT_COPY_SCHEMAS,
-        **KNOWLEDGE_SCHEMAS,
         **PROJECT_OPERATION_SCHEMAS,
         **PROJECT_EXPORT_BUNDLE_SCHEMAS,
         **COMPARISON_EXPORT_SCHEMAS,
@@ -102,9 +118,7 @@ def build_openapi_document() -> dict:
         for definition_name, definition in definitions.items():
             existing = schemas.get(definition_name)
             if existing is not None and existing != definition:
-                raise ValueError(
-                    f"Conflicting OpenAPI schema definition: {definition_name}"
-                )
+                raise ValueError(f"Conflicting OpenAPI schema definition: {definition_name}")
             schemas[definition_name] = definition
         schemas[name] = schema
     schemas["XttsModel"] = {
@@ -196,9 +210,22 @@ def build_openapi_document() -> dict:
     }
     schemas["GenerationAdmissionReceipt"] = {
         "type": "object",
-        "required": ["id", "job_id", "session_id", "status", "stage", "speech_plan_revision_id", "request_id", "cancellable", "poll_after_ms"],
+        "required": [
+            "id",
+            "job_id",
+            "session_id",
+            "status",
+            "stage",
+            "speech_plan_revision_id",
+            "request_id",
+            "cancellable",
+            "poll_after_ms",
+        ],
         "properties": {
-            **{key: {"type": "string"} for key in ("id", "job_id", "session_id", "speech_plan_revision_id", "request_id")},
+            **{
+                key: {"type": "string"}
+                for key in ("id", "job_id", "session_id", "speech_plan_revision_id", "request_id")
+            },
             "status": {"type": "string", "const": "queued"},
             "stage": {"type": "string", "const": "preparing"},
             "cancellable": {"type": "boolean"},
@@ -473,9 +500,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/MediaEditUpdateRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/MediaEditUpdateRequest"}
                             }
                         },
                     },
@@ -501,9 +526,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/MediaEditPrepareRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/MediaEditPrepareRequest"}
                             }
                         },
                     },
@@ -565,9 +588,7 @@ def build_openapi_document() -> dict:
                         },
                     ],
                     "responses": {
-                        "200": {
-                            "description": "Bounded media-edit cuts or boundary evidence"
-                        },
+                        "200": {"description": "Bounded media-edit cuts or boundary evidence"},
                         "422": {"description": "Invalid cut or boundary query"},
                     },
                 }
@@ -593,9 +614,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/MediaEditBoundaryRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/MediaEditBoundaryRequest"}
                             }
                         },
                     },
@@ -622,9 +641,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/MediaEditProposeRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/MediaEditProposeRequest"}
                             }
                         },
                     },
@@ -646,9 +663,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/MediaEditRenderRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/MediaEditRenderRequest"}
                             }
                         },
                     },
@@ -662,9 +677,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/SessionForkRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/SessionForkRequest"}
                             }
                         },
                     },
@@ -680,14 +693,31 @@ def build_openapi_document() -> dict:
                     "parameters": [
                         {"name": "session_id", "in": "query", "schema": {"type": "string"}},
                         {"name": "kind", "in": "query", "schema": {"type": "string"}},
-                        {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}},
                         {
-                            "name": "view", "in": "query",
-                            "schema": {"type": "string", "enum": ["full", "compact"], "default": "full"},
+                            "name": "limit",
+                            "in": "query",
+                            "schema": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 500,
+                                "default": 100,
+                            },
+                        },
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "compact"],
+                                "default": "full",
+                            },
                             "description": "Compact keeps job status and errors; full includes job inputs and results.",
                         },
                     ],
-                    "responses": {"200": {"description": "Jobs"}, "422": {"description": "Unknown view"}},
+                    "responses": {
+                        "200": {"description": "Jobs"},
+                        "422": {"description": "Unknown view"},
+                    },
                 },
                 "post": {
                     "operationId": "createJob",
@@ -706,7 +736,14 @@ def build_openapi_document() -> dict:
                                 "schema": {
                                     "allOf": [
                                         {"$ref": "#/components/schemas/JobCreate"},
-                                        {"properties": {"kind": {"type": "string", "enum": ["noop", "session.bundle.export"]}}},
+                                        {
+                                            "properties": {
+                                                "kind": {
+                                                    "type": "string",
+                                                    "enum": ["noop", "session.bundle.export"],
+                                                }
+                                            }
+                                        },
                                     ]
                                 }
                             }
@@ -714,19 +751,21 @@ def build_openapi_document() -> dict:
                     },
                     "responses": {
                         "202": {"description": "Approved command queued"},
-                        "403": {"description": "Current role, scope or resource authority required"},
+                        "403": {
+                            "description": "Current role, scope or resource authority required"
+                        },
                         "404": {"description": "Session or receipt job unavailable"},
                         "409": {"description": "Command state or idempotency conflict"},
-                        "422": {"description": "Invalid command fields or job_operation_required; use the domain endpoint"},
+                        "422": {
+                            "description": "Invalid command fields or job_operation_required; use the domain endpoint"
+                        },
                     },
                 },
             },
             "/api/v1/work": {
                 "get": {
                     "operationId": "listWork",
-                    "responses": {
-                        "200": {"description": "Payload-free durable work projections"}
-                    },
+                    "responses": {"200": {"description": "Payload-free durable work projections"}},
                 }
             },
             "/api/v1/requests/{idempotencyKey}": {
@@ -757,9 +796,18 @@ def build_openapi_document() -> dict:
                                         "required": ["key", "state", "created_at", "expires_at"],
                                         "properties": {
                                             "key": {"type": "string"},
-                                            "state": {"type": "string", "enum": ["running", "completed", "unknown"]},
-                                            "created_at": {"type": ["string", "null"], "format": "date-time"},
-                                            "expires_at": {"type": ["string", "null"], "format": "date-time"},
+                                            "state": {
+                                                "type": "string",
+                                                "enum": ["running", "completed", "unknown"],
+                                            },
+                                            "created_at": {
+                                                "type": ["string", "null"],
+                                                "format": "date-time",
+                                            },
+                                            "expires_at": {
+                                                "type": ["string", "null"],
+                                                "format": "date-time",
+                                            },
                                         },
                                     }
                                 }
@@ -791,9 +839,7 @@ def build_openapi_document() -> dict:
                             "description": "Bounded redacted work events",
                             "content": {
                                 "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/WorkEventPage"
-                                    }
+                                    "schema": {"$ref": "#/components/schemas/WorkEventPage"}
                                 }
                             },
                         }
@@ -836,27 +882,37 @@ def build_openapi_document() -> dict:
             "/api/v1/events/snapshot": {
                 "get": {
                     "operationId": "getEventSnapshot",
-                    "parameters": [{
-                        "name": "view", "in": "query", "required": False,
-                        "schema": {"type": "string", "enum": ["full", "compact"], "default": "full"},
-                        "description": "Compact keeps job status and errors; full includes job inputs and results.",
-                    }],
-                    "responses": {
-                        "200": {
-                            "description": "Initial event-stream resource snapshot and cursor"
+                    "parameters": [
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "required": False,
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "compact"],
+                                "default": "full",
+                            },
+                            "description": "Compact keeps job status and errors; full includes job inputs and results.",
                         }
+                    ],
+                    "responses": {
+                        "200": {"description": "Initial event-stream resource snapshot and cursor"}
                     },
                 }
             },
             "/api/v1/auth/status": {
                 "get": {
                     "operationId": "getAuthStatus",
-                    "responses": {"200": {
-                        "description": "Authentication status and current account role",
-                        "content": {"application/json": {"schema": {
-                            "$ref": "#/components/schemas/AuthStatusResponse"
-                        }}},
-                    }},
+                    "responses": {
+                        "200": {
+                            "description": "Authentication status and current account role",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/AuthStatusResponse"}
+                                }
+                            },
+                        }
+                    },
                 }
             },
             "/api/v1/auth/bootstrap": {
@@ -866,9 +922,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/BootstrapRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/BootstrapRequest"}
                             }
                         },
                     },
@@ -879,9 +933,7 @@ def build_openapi_document() -> dict:
                 "post": {
                     "operationId": "createManagerBrowserBootstrapGrant",
                     "responses": {
-                        "200": {
-                            "description": "Full-authority one-use browser bootstrap grant"
-                        }
+                        "200": {"description": "Full-authority one-use browser bootstrap grant"}
                     },
                 }
             },
@@ -892,16 +944,12 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/ManagerBootstrapRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/ManagerBootstrapRequest"}
                             }
                         },
                     },
                     "responses": {
-                        "200": {
-                            "description": "Scoped one-use automation bootstrap grant"
-                        }
+                        "200": {"description": "Scoped one-use automation bootstrap grant"}
                     },
                 }
             },
@@ -936,9 +984,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/TokenCreateRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/TokenCreateRequest"}
                             }
                         },
                     },
@@ -946,7 +992,14 @@ def build_openapi_document() -> dict:
                 },
             },
             "/api/v1/auth/tokens/{tokenId}": {
-                "delete": {"operationId": "revokeApiToken", "description": "Revoke a token owned by the current account.", "responses": {"204": {"description": "Revoked"}, "404": {"description": "Token not found"}}}
+                "delete": {
+                    "operationId": "revokeApiToken",
+                    "description": "Revoke a token owned by the current account.",
+                    "responses": {
+                        "204": {"description": "Revoked"},
+                        "404": {"description": "Token not found"},
+                    },
+                }
             },
             "/api/v1/auth/automation/authorize": {
                 "get": {
@@ -961,9 +1014,7 @@ def build_openapi_document() -> dict:
             "/api/v1/auth/automation/token": {
                 "post": {
                     "operationId": "exchangeAutomationCode",
-                    "responses": {
-                        "200": {"description": "Bound automation credential"}
-                    },
+                    "responses": {"200": {"description": "Bound automation credential"}},
                 }
             },
             "/api/v1/auth/automation-clients": {
@@ -973,6 +1024,7 @@ def build_openapi_document() -> dict:
                 },
                 "post": {
                     "operationId": "registerAutomationClient",
+                    "x-required-scopes": ["app.admin", "app.credentials.write"],
                     "requestBody": {
                         "required": True,
                         "content": {
@@ -994,9 +1046,7 @@ def build_openapi_document() -> dict:
                 "put": {
                     "operationId": "replaceAutomationLocalPaths",
                     "description": "An interactive Administrator can replace approved local MCP source and output roots.",
-                    "responses": {
-                        "200": {"description": "Updated approved local MCP paths"}
-                    },
+                    "responses": {"200": {"description": "Updated approved local MCP paths"}},
                 },
             },
             "/api/v1/auth/automation-clients/{clientId}": {
@@ -1008,9 +1058,7 @@ def build_openapi_document() -> dict:
             "/api/v1/audit/events": {
                 "get": {
                     "operationId": "listAuditEvents",
-                    "responses": {
-                        "200": {"description": "Bounded content-free audit events"}
-                    },
+                    "responses": {"200": {"description": "Bounded content-free audit events"}},
                 }
             },
             "/api/v1/settings/{settingKey}": {
@@ -1040,21 +1088,39 @@ def build_openapi_document() -> dict:
                     "description": "Upload a source. A session-bound source candidate can set attach_to_session=false to retain project ownership without selecting it; the normal source-change impact and confirmation flow applies afterwards.",
                     "requestBody": {
                         "required": True,
-                        "content": {"multipart/form-data": {"schema": {
-                            "type": "object", "required": ["file"],
-                            "properties": {
-                                "file": {"type": "string", "format": "binary"},
-                                "session_id": {"type": "string"},
-                                "workspace_id": {"type": "string"},
-                                "purpose": {"type": "string", "default": "source"},
-                                "attach_to_session": {"type": "boolean", "default": True,
-                                    "description": "Literal multipart true/false. False requires purpose=source and an explicit project session; it does not attach or select the candidate."},
-                            },
-                        }}},
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file"],
+                                    "properties": {
+                                        "file": {"type": "string", "format": "binary"},
+                                        "session_id": {"type": "string"},
+                                        "workspace_id": {"type": "string"},
+                                        "purpose": {"type": "string", "default": "source"},
+                                        "attach_to_session": {
+                                            "type": "boolean",
+                                            "default": True,
+                                            "description": "Literal multipart true/false. False requires purpose=source and an explicit project session; it does not attach or select the candidate.",
+                                        },
+                                    },
+                                }
+                            }
+                        },
                     },
                     "parameters": [
-                        {"name": "workspace_id", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 80}, "description": "Destination workspace; defaults to the caller's personal workspace for an unbound source."},
-                        {"name": "session_id", "in": "query", "schema": {"type": "string"}, "description": "Destination project session. Query and multipart selectors must agree."},
+                        {
+                            "name": "workspace_id",
+                            "in": "query",
+                            "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+                            "description": "Destination workspace; defaults to the caller's personal workspace for an unbound source.",
+                        },
+                        {
+                            "name": "session_id",
+                            "in": "query",
+                            "schema": {"type": "string"},
+                            "description": "Destination project session. Query and multipart selectors must agree.",
+                        },
                     ],
                     "responses": {"201": {"description": "Uploaded"}},
                 }
@@ -1071,9 +1137,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/SourceUrlRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/SourceUrlRequest"}
                             }
                         },
                     },
@@ -1092,9 +1156,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/SourceReuseRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/SourceReuseRequest"}
                             }
                         },
                     },
@@ -1105,16 +1167,51 @@ def build_openapi_document() -> dict:
                 "get": {
                     "operationId": "listArtifacts",
                     "parameters": [
-                        {"name": "view", "in": "query", "schema": {"type": "string", "enum": ["full", "compact", "summary"], "default": "full"}, "description": "Compact pages add project and passage labels. Summary preserves hashes and subtitle diagnostics while omitting artifact bodies and paths."},
-                        {"name": "role", "in": "query", "schema": {"type": "string"}, "description": "Exact role filter applied before limit and offset."},
-                        {"name": "kind", "in": "query", "schema": {"type": "string"}, "description": "Exact kind filter applied before limit and offset."},
-                        {"name": "media_type", "in": "query", "schema": {"type": "string", "enum": ["audio", "text"]}},
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "compact", "summary"],
+                                "default": "full",
+                            },
+                            "description": "Compact pages add project and passage labels. Summary preserves hashes and subtitle diagnostics while omitting artifact bodies and paths.",
+                        },
+                        {
+                            "name": "role",
+                            "in": "query",
+                            "schema": {"type": "string"},
+                            "description": "Exact role filter applied before limit and offset. Without it, the full and summary views leave out the single recordings of passages (role generation_take).",
+                        },
+                        {
+                            "name": "kind",
+                            "in": "query",
+                            "schema": {"type": "string"},
+                            "description": "Exact kind filter applied before limit and offset.",
+                        },
+                        {
+                            "name": "media_type",
+                            "in": "query",
+                            "schema": {"type": "string", "enum": ["audio", "text"]},
+                        },
                         {"name": "session_id", "in": "query", "schema": {"type": "string"}},
                         {"name": "output_only", "in": "query", "schema": {"type": "boolean"}},
-                        {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 500}},
-                        {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}},
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "schema": {"type": "integer", "minimum": 1, "maximum": 500},
+                        },
+                        {
+                            "name": "offset",
+                            "in": "query",
+                            "schema": {"type": "integer", "minimum": 0, "default": 0},
+                        },
                     ],
-                    "responses": {"200": {"description": "Artifacts"}},
+                    "responses": {
+                        "200": {
+                            "description": "Artifacts. With session_id, total counts the listed files and single_recordings those left out."
+                        }
+                    },
                 }
             },
             "/api/v1/sessions/{sessionId}/outputs/{artifactId}": {
@@ -1129,9 +1226,7 @@ def build_openapi_document() -> dict:
             "/api/v1/artifacts/{artifactId}/content": {
                 "get": {
                     "operationId": "getArtifactContent",
-                    "responses": {
-                        "200": {"description": "Range-capable artifact content"}
-                    },
+                    "responses": {"200": {"description": "Range-capable artifact content"}},
                 }
             },
             "/api/v1/artifacts/{artifactId}/pdf": {
@@ -1155,11 +1250,18 @@ def build_openapi_document() -> dict:
             "/api/v1/sessions/{sessionId}/workflow": {
                 "get": {
                     "operationId": "getWorkflow",
-                    "parameters": [{
-                        "name": "view", "in": "query",
-                        "schema": {"type": "string", "enum": ["full", "summary"], "default": "full"},
-                        "description": "Summary omits artifact bodies and local paths while retaining workflow status and selections.",
-                    }],
+                    "parameters": [
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "summary"],
+                                "default": "full",
+                            },
+                            "description": "Summary omits artifact bodies and local paths while retaining workflow status and selections.",
+                        }
+                    ],
                     "responses": {"200": {"description": "Workflow snapshot"}},
                 }
             },
@@ -1170,23 +1272,17 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/WorkflowPlanCreateRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/WorkflowPlanCreateRequest"}
                             }
                         },
                     },
-                    "responses": {
-                        "201": {"description": "Immutable workflow execution preview"}
-                    },
+                    "responses": {"201": {"description": "Immutable workflow execution preview"}},
                 }
             },
             "/api/v1/workflow-plans/{planId}": {
                 "get": {
                     "operationId": "getWorkflowPlan",
-                    "responses": {
-                        "200": {"description": "Immutable workflow execution preview"}
-                    },
+                    "responses": {"200": {"description": "Immutable workflow execution preview"}},
                 }
             },
             "/api/v1/workflow-plans/{planId}/execute": {
@@ -1277,14 +1373,11 @@ def build_openapi_document() -> dict:
                             "required": False,
                             "schema": {"type": "integer", "minimum": 1},
                             "description": (
-                                "Return versions older than this exclusive "
-                                "version cursor."
+                                "Return versions older than this exclusive version cursor."
                             ),
                         },
                     ],
-                    "responses": {
-                        "200": {"description": "Stage artifact history page"}
-                    },
+                    "responses": {"200": {"description": "Stage artifact history page"}},
                 }
             },
             "/api/v1/sessions/{sessionId}/stages/{stageKey}/artifacts/{artifactId}": {
@@ -1311,12 +1404,8 @@ def build_openapi_document() -> dict:
                         },
                     ],
                     "responses": {
-                        "200": {
-                            "description": "Historical stage result moved to trash"
-                        },
-                        "409": {
-                            "description": "Artifact is selected or still has derived results"
-                        },
+                        "200": {"description": "Historical stage result moved to trash"},
+                        "409": {"description": "Artifact is selected or still has derived results"},
                     },
                 }
             },
@@ -1366,16 +1455,16 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/StageSelectionUpdate"
-                                }
+                                "schema": {"$ref": "#/components/schemas/StageSelectionUpdate"}
                             }
                         },
                     },
                     "responses": {
                         "200": {"description": "Stage selection updated"},
                         "409": {"description": "Revision conflict"},
-                        "428": {"description": "If-Match must contain a parseable current selection revision."},
+                        "428": {
+                            "description": "If-Match must contain a parseable current selection revision."
+                        },
                     },
                 }
             },
@@ -1416,9 +1505,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/SubtitleReviewRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/SubtitleReviewRequest"}
                             }
                         },
                     },
@@ -1431,21 +1518,34 @@ def build_openapi_document() -> dict:
             "/api/v1/sessions/{sessionId}/subtitles/{stage}/passage-review": {
                 "post": {
                     "operationId": "saveSubtitlePassageReview",
-                    "requestBody": {"required": True, "content": {"application/json": {
-                        "schema": {"$ref": "#/components/schemas/SubtitlePassageReviewRequest"}
-                    }}},
-                    "responses": {"201": {"description": "Canonical spoken passages saved and display cues recomposed"},
-                                  "409": {"description": "Source, composition settings or revision conflict"},
-                                  "422": {"description": "Invalid passage edit"}},
-                    "security": [{"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": ["app.write"]}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/SubtitlePassageReviewRequest"
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Canonical spoken passages saved and display cues recomposed"
+                        },
+                        "409": {"description": "Source, composition settings or revision conflict"},
+                        "422": {"description": "Invalid passage edit"},
+                    },
+                    "security": [
+                        {"cookieAuth": []},
+                        {"bearerToken": []},
+                        {"nativeOAuth": ["app.write"]},
+                    ],
                 }
             },
             "/api/v1/sessions/{sessionId}/subtitles/catalog": {
                 "get": {
                     "operationId": "listSubtitleReviewArtifacts",
-                    "responses": {
-                        "200": {"description": "Reviewable subtitle artifact catalog"}
-                    },
+                    "responses": {"200": {"description": "Reviewable subtitle artifact catalog"}},
                 }
             },
             "/api/v1/sessions/{sessionId}/subtitles/review": {
@@ -1485,14 +1585,14 @@ def build_openapi_document() -> dict:
                             "schema": {"type": "string"},
                         },
                         {
-                            "name": "include_referenced", "in": "query", "required": False,
+                            "name": "include_referenced",
+                            "in": "query",
+                            "required": False,
                             "description": "Also include evidence referenced by this exact subtitle artifact's saved revision. Requires source_artifact_id.",
                             "schema": {"type": "boolean", "default": False},
                         },
                     ],
-                    "responses": {
-                        "200": {"description": "Bounded subtitle evidence requests"}
-                    },
+                    "responses": {"200": {"description": "Bounded subtitle evidence requests"}},
                 },
                 "post": {
                     "operationId": "requestSubtitleEvidence",
@@ -1516,9 +1616,7 @@ def build_openapi_document() -> dict:
                 "get": {
                     "operationId": "getSubtitleEvidence",
                     "responses": {
-                        "200": {
-                            "description": "Subtitle evidence candidates and provenance"
-                        },
+                        "200": {"description": "Subtitle evidence candidates and provenance"},
                         "404": {"description": "Evidence request not found"},
                     },
                 }
@@ -1551,9 +1649,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/PdfEditRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/PdfEditRequest"}
                             }
                         },
                     },
@@ -1569,18 +1665,20 @@ def build_openapi_document() -> dict:
                     "operationId": "exportSessionBundle",
                     "description": "Queue a session bundle with current project RUN authority. A retry key replays only an authorized matching bundle job.",
                     "x-required-scopes": ["app.read", "app.run"],
-                    "parameters": [{
-                        "name": "Idempotency-Key", "in": "header", "required": False,
-                        "description": "Required for automation-client writes; optional for browser/API-token writes.",
-                        "schema": {"type": "string", "minLength": 8, "maxLength": 200},
-                    }],
+                    "parameters": [
+                        {
+                            "name": "Idempotency-Key",
+                            "in": "header",
+                            "required": False,
+                            "description": "Required for automation-client writes; optional for browser/API-token writes.",
+                            "schema": {"type": "string", "minLength": 8, "maxLength": 200},
+                        }
+                    ],
                     "requestBody": {
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/BundleExportRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/BundleExportRequest"}
                             }
                         },
                     },
@@ -1601,16 +1699,16 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/BundleImportRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/BundleImportRequest"}
                             }
                         },
                     },
                     "responses": {
                         "202": {"description": "Queued"},
                         "403": {"description": "Current READ, WRITE and RUN scopes required"},
-                        "404": {"description": "Source artifact or destination workspace unavailable"},
+                        "404": {
+                            "description": "Source artifact or destination workspace unavailable"
+                        },
                         "422": {"description": "Invalid bundle import fields"},
                     },
                 }
@@ -1626,9 +1724,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/ProviderCreate"
-                                }
+                                "schema": {"$ref": "#/components/schemas/ProviderCreate"}
                             }
                         },
                     },
@@ -1648,9 +1744,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/ProviderUpdate"
-                                }
+                                "schema": {"$ref": "#/components/schemas/ProviderUpdate"}
                             }
                         },
                     },
@@ -1698,9 +1792,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/ProviderTestRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/ProviderTestRequest"}
                             }
                         },
                     },
@@ -1807,20 +1899,30 @@ def build_openapi_document() -> dict:
                     ),
                     "requestBody": {
                         "required": True,
-                        "content": {"multipart/form-data": {"schema": {
-                            "type": "object", "required": ["file"],
-                            "properties": {
-                                "file": {"type": "string", "format": "binary"},
-                                "expected_revision": {
-                                    "type": "integer",
-                                    "description": (
-                                        "Current voice revision. A parseable value "
-                                        "takes precedence over If-Match; if absent or unparseable, the header is used."
-                                    ),
-                                },
-                                "noise_reduction": {"type": "string", "enum": ["none", "deepfilternet2"], "default": "none", "description": "Optional local microphone cleanup before normalization. The selected model downloads on first use; the original recording is retained."},
-                            },
-                        }}},
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file"],
+                                    "properties": {
+                                        "file": {"type": "string", "format": "binary"},
+                                        "expected_revision": {
+                                            "type": "integer",
+                                            "description": (
+                                                "Current voice revision. A parseable value "
+                                                "takes precedence over If-Match; if absent or unparseable, the header is used."
+                                            ),
+                                        },
+                                        "noise_reduction": {
+                                            "type": "string",
+                                            "enum": ["none", "deepfilternet2"],
+                                            "default": "none",
+                                            "description": "Optional local microphone cleanup before normalization. The selected model downloads on first use; the original recording is retained.",
+                                        },
+                                    },
+                                }
+                            }
+                        },
                     },
                     "parameters": [
                         {
@@ -1837,7 +1939,9 @@ def build_openapi_document() -> dict:
                     "responses": {
                         "202": {"description": "Queued"},
                         "409": {"description": "Revision conflict"},
-                        "428": {"description": "A parseable current voice revision is required in expected_revision or If-Match."},
+                        "428": {
+                            "description": "A parseable current voice revision is required in expected_revision or If-Match."
+                        },
                     },
                 },
             },
@@ -1848,16 +1952,12 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/VoiceDesignedSampleCreate"
-                                }
+                                "schema": {"$ref": "#/components/schemas/VoiceDesignedSampleCreate"}
                             }
                         },
                     },
                     "responses": {
-                        "202": {
-                            "description": "Managed Breeze preview promotion queued"
-                        }
+                        "202": {"description": "Managed Breeze preview promotion queued"}
                     },
                 }
             },
@@ -1888,13 +1988,23 @@ def build_openapi_document() -> dict:
                     ),
                     "requestBody": {
                         "required": True,
-                        "content": {"multipart/form-data": {"schema": {
-                            "type": "object", "required": ["file"],
-                            "properties": {
-                                "file": {"type": "string", "format": "binary"},
-                                "noise_reduction": {"type": "string", "enum": ["none", "deepfilternet2"], "default": "none", "description": "Optional local cleanup of the replacement recording before normalization; preserves the raw upload."},
-                            },
-                        }}},
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file"],
+                                    "properties": {
+                                        "file": {"type": "string", "format": "binary"},
+                                        "noise_reduction": {
+                                            "type": "string",
+                                            "enum": ["none", "deepfilternet2"],
+                                            "default": "none",
+                                            "description": "Optional local cleanup of the replacement recording before normalization; preserves the raw upload.",
+                                        },
+                                    },
+                                }
+                            }
+                        },
                     },
                     "parameters": [
                         {
@@ -1907,7 +2017,9 @@ def build_openapi_document() -> dict:
                     "responses": {
                         "202": {"description": "Replacement queued"},
                         "409": {"description": "Revision conflict or bundled voice"},
-                        "428": {"description": "If-Match must contain a parseable current voice revision."},
+                        "428": {
+                            "description": "If-Match must contain a parseable current voice revision."
+                        },
                     },
                 }
             },
@@ -1924,9 +2036,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/VoiceTranscriptReview"
-                                }
+                                "schema": {"$ref": "#/components/schemas/VoiceTranscriptReview"}
                             }
                         },
                     },
@@ -1958,9 +2068,7 @@ def build_openapi_document() -> dict:
                     ],
                     "responses": {
                         "202": {"description": "Provider deletion queued"},
-                        "409": {
-                            "description": "Revision conflict or unowned legacy registration"
-                        },
+                        "409": {"description": "Revision conflict or unowned legacy registration"},
                         "422": {"description": "Provider deletion unsupported"},
                     },
                 },
@@ -1976,9 +2084,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/RvcModelUploadRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/RvcModelUploadRequest"}
                             }
                         },
                     },
@@ -1992,9 +2098,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/RvcConvertRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/RvcConvertRequest"}
                             }
                         },
                     },
@@ -2010,9 +2114,7 @@ def build_openapi_document() -> dict:
             "/api/v1/jobs/{jobId}/logs": {
                 "get": {
                     "operationId": "getJobLogs",
-                    "responses": {
-                        "200": {"description": "Durable job event and log timeline"}
-                    },
+                    "responses": {"200": {"description": "Durable job event and log timeline"}},
                 }
             },
             "/api/v1/jobs/{jobId}/video-tail-decision": {
@@ -2020,16 +2122,24 @@ def build_openapi_document() -> dict:
                     "operationId": "decideExportVideoTail",
                     "requestBody": {
                         "required": True,
-                        "content": {"application/json": {"schema": {
-                            "type": "object",
-                            "required": ["action"],
-                            "properties": {"action": {"type": "string", "enum": ["stop", "extend"]}},
-                        }}},
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["action"],
+                                    "properties": {
+                                        "action": {"type": "string", "enum": ["stop", "extend"]}
+                                    },
+                                }
+                            }
+                        },
                     },
                     "responses": {
                         "200": {"description": "Export stopped"},
                         "202": {"description": "Export continuing with an extended video"},
-                        "409": {"description": "Warning already handled or export not awaiting a decision"},
+                        "409": {
+                            "description": "Warning already handled or export not awaiting a decision"
+                        },
                     },
                 }
             },
@@ -2044,7 +2154,9 @@ def build_openapi_document() -> dict:
             "schemas": schemas,
             "securitySchemes": {
                 "projectLinkSession": {
-                    "type": "apiKey", "in": "header", "name": "X-Pandrator-Project-Link",
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Pandrator-Project-Link",
                     "description": "Requires the matching HttpOnly pandrator_link_<linkId without hyphens> cookie issued by redeemProjectLink. The header is a nonsecret selector, never authentication by itself. Account cookies and bearer credentials cannot substitute for visitor authentication.",
                 },
                 "bearerToken": {"type": "http", "scheme": "bearer"},
@@ -2090,9 +2202,7 @@ def build_openapi_document() -> dict:
             value["requestBody"] = {
                 "required": True,
                 "content": {
-                    "application/json": {
-                        "schema": {"$ref": f"#/components/schemas/{schema}"}
-                    }
+                    "application/json": {"schema": {"$ref": f"#/components/schemas/{schema}"}}
                 },
             }
         return value
@@ -2110,7 +2220,10 @@ def build_openapi_document() -> dict:
         }
 
     def artifact_preview_operation(
-        operation_id: str, *, prepare: bool, waveform: bool = False,
+        operation_id: str,
+        *,
+        prepare: bool,
+        waveform: bool = False,
     ) -> dict:
         scopes = ["app.read", "app.run"] if prepare else ["app.read"]
         value = {
@@ -2118,36 +2231,53 @@ def build_openapi_document() -> dict:
             "description": (
                 "Prepare a media derivative with current resource RUN permission. "
                 "Browser requests require X-CSRF-Token. Query parameters match the read operation."
-                if prepare else
-                "Read an existing media derivative or authorized active job without creating work. "
+                if prepare
+                else "Read an existing media derivative or authorized active job without creating work. "
                 "A cache miss returns preview_preparation_required with a current can_prepare hint."
             ),
             "x-required-scopes": scopes,
             "security": [
-                {"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": scopes},
+                {"cookieAuth": []},
+                {"bearerToken": []},
+                {"nativeOAuth": scopes},
             ],
             "responses": {
                 "200": {"description": "Existing preview or waveform peaks"},
                 "202": {"description": "Authorized preview job queued or running"},
                 "403": {"description": "Required scope, project role or browser CSRF check denied"},
                 "404": {"description": "Unknown, deleted or inaccessible source"},
-                "409": {"description": (
-                    "Source changed or preparation conflicted" if prepare else
-                    "Preview is not prepared; details.can_prepare is a hint for an explicit POST"
-                )},
+                "409": {
+                    "description": (
+                        "Source changed or preparation conflicted"
+                        if prepare
+                        else "Preview is not prepared; details.can_prepare is a hint for an explicit POST"
+                    )
+                },
                 "410": {"description": "The managed source file is missing"},
                 "422": {"description": "Invalid waveform bounds or unsupported media"},
             },
         }
         if waveform:
             value["parameters"] = [
-                {"name": "points", "in": "query", "required": False,
-                 "schema": {"type": "integer", "minimum": 128, "maximum": 5000, "default": 1600}},
-                {"name": "start_ms", "in": "query", "required": False,
-                 "schema": {"type": "integer", "minimum": 0}},
-                {"name": "end_ms", "in": "query", "required": False,
-                 "description": "End of a positive window of at most ten minutes.",
-                 "schema": {"type": "integer", "minimum": 1}},
+                {
+                    "name": "points",
+                    "in": "query",
+                    "required": False,
+                    "schema": {"type": "integer", "minimum": 128, "maximum": 5000, "default": 1600},
+                },
+                {
+                    "name": "start_ms",
+                    "in": "query",
+                    "required": False,
+                    "schema": {"type": "integer", "minimum": 0},
+                },
+                {
+                    "name": "end_ms",
+                    "in": "query",
+                    "required": False,
+                    "description": "End of a positive window of at most ten minutes.",
+                    "schema": {"type": "integer", "minimum": 1},
+                },
             ]
         return value
 
@@ -2163,9 +2293,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchRunCreateRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchRunCreateRequest"}
                             }
                         },
                     },
@@ -2190,9 +2318,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchClaimRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchClaimRequest"}
                             }
                         },
                     },
@@ -2213,8 +2339,21 @@ def build_openapi_document() -> dict:
             "/api/v1/dispatch-batches/{batchId}/split-boundaries": {
                 "post": {
                     "operationId": "inspectDispatchSplitBoundaries",
-                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DispatchSplitBoundariesRequest"}}}},
-                    "responses": {"200": {"description": "Bounded verified source-word split anchors; requires an active matching lease."}},
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/DispatchSplitBoundariesRequest"
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Bounded verified source-word split anchors; requires an active matching lease."
+                        }
+                    },
                 }
             },
             "/api/v1/dispatch-batches/{batchId}/renew": {
@@ -2225,9 +2364,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchRenewRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchRenewRequest"}
                             }
                         },
                     },
@@ -2304,24 +2441,18 @@ def build_openapi_document() -> dict:
                         },
                     },
                     "responses": {
-                        "202": {
-                            "description": "Deterministic PDF/EPUB preparation queued"
-                        }
+                        "202": {"description": "Deterministic PDF/EPUB preparation queued"}
                     },
                 },
                 "get": {
                     "operationId": "listSourceCleaningDispatchRuns",
-                    "responses": {
-                        "200": {"description": "Source-cleaning dispatch run metadata"}
-                    },
+                    "responses": {"200": {"description": "Source-cleaning dispatch run metadata"}},
                 },
             },
             "/api/v1/source-cleaning-dispatch-runs/{runId}": {
                 "get": {
                     "operationId": "getSourceCleaningDispatchRun",
-                    "responses": {
-                        "200": {"description": "Source-cleaning dispatch run metadata"}
-                    },
+                    "responses": {"200": {"description": "Source-cleaning dispatch run metadata"}},
                 }
             },
             "/api/v1/source-cleaning-dispatch-runs/{runId}/claim": {
@@ -2332,9 +2463,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchClaimRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchClaimRequest"}
                             }
                         },
                     },
@@ -2360,9 +2489,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchRenewRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchRenewRequest"}
                             }
                         },
                     },
@@ -2467,17 +2594,13 @@ def build_openapi_document() -> dict:
                         },
                     },
                     "responses": {
-                        "201": {
-                            "description": "Passive speech-optimization run created"
-                        }
+                        "201": {"description": "Passive speech-optimization run created"}
                     },
                 },
                 "get": {
                     "operationId": "listSpeechOptimizationDispatchRuns",
                     "responses": {
-                        "200": {
-                            "description": "Speech-optimization dispatch run metadata"
-                        }
+                        "200": {"description": "Speech-optimization dispatch run metadata"}
                     },
                 },
             },
@@ -2485,9 +2608,7 @@ def build_openapi_document() -> dict:
                 "get": {
                     "operationId": "getSpeechOptimizationDispatchRun",
                     "responses": {
-                        "200": {
-                            "description": "Speech-optimization dispatch run metadata"
-                        }
+                        "200": {"description": "Speech-optimization dispatch run metadata"}
                     },
                 }
             },
@@ -2499,9 +2620,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchClaimRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchClaimRequest"}
                             }
                         },
                     },
@@ -2527,9 +2646,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchRenewRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchRenewRequest"}
                             }
                         },
                     },
@@ -2605,23 +2722,17 @@ def build_openapi_document() -> dict:
                             }
                         },
                     },
-                    "responses": {
-                        "201": {"description": "Passive media-edit run created"}
-                    },
+                    "responses": {"201": {"description": "Passive media-edit run created"}},
                 },
                 "get": {
                     "operationId": "listMediaEditDispatchRuns",
-                    "responses": {
-                        "200": {"description": "Media-edit dispatch run metadata"}
-                    },
+                    "responses": {"200": {"description": "Media-edit dispatch run metadata"}},
                 },
             },
             "/api/v1/media-edit-dispatch-runs/{runId}": {
                 "get": {
                     "operationId": "getMediaEditDispatchRun",
-                    "responses": {
-                        "200": {"description": "Media-edit dispatch run metadata"}
-                    },
+                    "responses": {"200": {"description": "Media-edit dispatch run metadata"}},
                 }
             },
             "/api/v1/media-edit-dispatch-runs/{runId}/claim": {
@@ -2632,9 +2743,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchClaimRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchClaimRequest"}
                             }
                         },
                     },
@@ -2660,9 +2769,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/DispatchBatchRenewRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/DispatchBatchRenewRequest"}
                             }
                         },
                     },
@@ -2725,9 +2832,7 @@ def build_openapi_document() -> dict:
                 }
             },
             "/api/v1/defaults/{section}": {
-                "get": operation(
-                    "getGlobalDefaults", "Built-in and configured global defaults"
-                )
+                "get": operation("getGlobalDefaults", "Built-in and configured global defaults")
             },
             "/api/v1/services/tts": {
                 "get": {
@@ -2911,11 +3016,7 @@ def build_openapi_document() -> dict:
                     "responses": {
                         "200": {
                             "description": "Versioned audio.cpp family and package catalogue",
-                            "content": {
-                                "application/json": {
-                                    "schema": {"type": "object"}
-                                }
-                            },
+                            "content": {"application/json": {"schema": {"type": "object"}}},
                         },
                         "422": {"description": "Invalid catalogue filters"},
                     },
@@ -2996,20 +3097,14 @@ def build_openapi_document() -> dict:
                     "responses": {
                         "200": {
                             "description": "Versioned provider-neutral model catalogue",
-                            "content": {
-                                "application/json": {
-                                    "schema": {"type": "object"}
-                                }
-                            },
+                            "content": {"application/json": {"schema": {"type": "object"}}},
                         },
                         "422": {"description": "Invalid catalogue filters"},
                     },
                 }
             },
             "/api/v1/services/stt": {
-                "get": operation(
-                    "listSttServices", "Cloud STT profiles and configured connections"
-                )
+                "get": operation("listSttServices", "Cloud STT profiles and configured connections")
             },
             "/api/v1/services/tts/xtts/models": {
                 "get": {
@@ -3030,19 +3125,13 @@ def build_openapi_document() -> dict:
                                             "object": {"type": "string"},
                                             "data": {
                                                 "type": "array",
-                                                "items": {
-                                                    "$ref": "#/components/schemas/XttsModel"
-                                                },
+                                                "items": {"$ref": "#/components/schemas/XttsModel"},
                                             },
                                             "lifecycle_supported": {"type": "boolean"},
-                                            "compatibility": {
-                                                "type": ["string", "null"]
-                                            },
+                                            "compatibility": {"type": ["string", "null"]},
                                             "wrapper": {
                                                 "type": ["object", "null"],
-                                                "additionalProperties": {
-                                                    "type": "string"
-                                                },
+                                                "additionalProperties": {"type": "string"},
                                             },
                                         },
                                     }
@@ -3085,7 +3174,7 @@ def build_openapi_document() -> dict:
                                         },
                                     },
                                 }
-                            }
+                            },
                         },
                     },
                     "responses": {
@@ -3173,9 +3262,7 @@ def build_openapi_document() -> dict:
                         "required": True,
                         "content": {
                             "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/TtsDiscoverSampleRequest"
-                                }
+                                "schema": {"$ref": "#/components/schemas/TtsDiscoverSampleRequest"}
                             }
                         },
                     },
@@ -3183,9 +3270,7 @@ def build_openapi_document() -> dict:
                         "200": {
                             "description": "Speech sample audio",
                             "content": {
-                                media_type: {
-                                    "schema": {"type": "string", "format": "binary"}
-                                }
+                                media_type: {"schema": {"type": "string", "format": "binary"}}
                                 for media_type in (
                                     "audio/wav",
                                     "audio/mpeg",
@@ -3196,8 +3281,7 @@ def build_openapi_document() -> dict:
                         },
                         "403": {
                             "description": (
-                                "Current Administrator, workspace authority and all "
-                                "scopes required"
+                                "Current Administrator, workspace authority and all scopes required"
                             )
                         },
                         "422": {"description": "Invalid sample request"},
@@ -3219,17 +3303,13 @@ def build_openapi_document() -> dict:
                 )
             },
             "/api/v1/manager/status": {
-                "get": operation(
-                    "getManagerStatus", "Local manager availability and status"
-                )
+                "get": operation("getManagerStatus", "Local manager availability and status")
             },
             "/api/v1/manager/components": {
                 "get": operation("listManagerComponents", "Manager component inventory")
             },
             "/api/v1/manager/doctor": {
-                "get": operation(
-                    "getManagerDoctorReport", "Non-mutating host diagnostics"
-                )
+                "get": operation("getManagerDoctorReport", "Non-mutating host diagnostics")
             },
             "/api/v1/manager/services": {
                 "get": operation("listManagerServices", "Manager service inventory")
@@ -3272,14 +3352,10 @@ def build_openapi_document() -> dict:
                 "get": operation("getManagerOperation", "Durable manager operation")
             },
             "/api/v1/manager/operations/{operationId}/tasks": {
-                "get": operation(
-                    "listManagerOperationTasks", "Durable manager operation tasks"
-                )
+                "get": operation("listManagerOperationTasks", "Durable manager operation tasks")
             },
             "/api/v1/manager/operations/{operationId}/cancel": {
-                "post": operation(
-                    "cancelManagerOperation", "Safe cancellation requested"
-                )
+                "post": operation("cancelManagerOperation", "Safe cancellation requested")
             },
             "/api/v1/manager/runtime/{action}": {
                 "post": operation(
@@ -3298,25 +3374,25 @@ def build_openapi_document() -> dict:
                 )
             },
             "/api/v1/credentials": {
-                "get": operation(
-                    "listCredentials", "Write-only auxiliary credential status"
-                )
+                "get": operation("listCredentials", "Write-only auxiliary credential status")
             },
             "/api/v1/credentials/{credentialId}": {
-                "put": operation(
-                    "putCredential", "Auxiliary credential saved", "CredentialUpdate"
-                )
+                "put": operation("putCredential", "Auxiliary credential saved", "CredentialUpdate")
             },
             "/api/v1/generation-operations/{operationId}": {
-                "get": operation("getGenerationOperation", "Stable preparation/synthesis state with optional terminal audio coverage"),
+                "get": operation(
+                    "getGenerationOperation",
+                    "Stable preparation/synthesis state with optional terminal audio coverage",
+                ),
             },
             "/api/v1/generation-runs/{runId}/coverage": {
-                "get": operation("getGenerationRunCoverage", "Available selected audio and whole-plan readiness counts"),
+                "get": operation(
+                    "getGenerationRunCoverage",
+                    "Available selected audio and whole-plan readiness counts",
+                ),
             },
             "/api/v1/pronunciations": {
-                "get": operation(
-                    "listPronunciations", "Reviewable pronunciation library"
-                ),
+                "get": operation("listPronunciations", "Reviewable pronunciation library"),
                 "post": operation(
                     "createPronunciation",
                     "Pronunciation created",
@@ -3330,9 +3406,7 @@ def build_openapi_document() -> dict:
                     "Pronunciation updated",
                     "PronunciationUpdate",
                 ),
-                "delete": operation(
-                    "deletePronunciation", "Pronunciation deleted", status="204"
-                ),
+                "delete": operation("deletePronunciation", "Pronunciation deleted", status="204"),
             },
             "/api/v1/sessions/{sessionId}/settings/{section}": {
                 "get": operation(
@@ -3410,13 +3484,26 @@ def build_openapi_document() -> dict:
                                                 "stt_language": {"type": "string", "maxLength": 80},
                                                 "stt_lid_backend": {
                                                     "type": "string",
-                                                    "enum": ["auto", "whisper", "ecapa", "off", "none", "disabled"],
+                                                    "enum": [
+                                                        "auto",
+                                                        "whisper",
+                                                        "ecapa",
+                                                        "off",
+                                                        "none",
+                                                        "disabled",
+                                                    ],
                                                 },
                                                 "crispasr_vad_enabled": {"type": "boolean"},
-                                                "crispasr_vad_model": {"type": "string", "maxLength": 4096},
+                                                "crispasr_vad_model": {
+                                                    "type": "string",
+                                                    "maxLength": 4096,
+                                                },
                                                 "moss_vad_enabled": {"type": "boolean"},
                                                 "moss_ctc_alignment_enabled": {"type": "boolean"},
-                                                "moss_ctc_aligner_model": {"type": "string", "maxLength": 4096},
+                                                "moss_ctc_aligner_model": {
+                                                    "type": "string",
+                                                    "maxLength": 4096,
+                                                },
                                                 "qwen_asr_model": {
                                                     "type": "string",
                                                     "enum": ["qwen3_asr_0_6b", "qwen3_asr_1_7b"],
@@ -3450,7 +3537,10 @@ def build_openapi_document() -> dict:
                                         ],
                                         "properties": {
                                             "schema_version": {"type": "string", "const": "1"},
-                                            "scope": {"type": "string", "const": "local_model_files"},
+                                            "scope": {
+                                                "type": "string",
+                                                "const": "local_model_files",
+                                            },
                                             "status": {
                                                 "type": "string",
                                                 "enum": [
@@ -3467,7 +3557,12 @@ def build_openapi_document() -> dict:
                                                 "type": "array",
                                                 "items": {
                                                     "type": "object",
-                                                    "required": ["kind", "id", "status", "verification"],
+                                                    "required": [
+                                                        "kind",
+                                                        "id",
+                                                        "status",
+                                                        "verification",
+                                                    ],
                                                     "properties": {
                                                         "kind": {"type": "string"},
                                                         "id": {"type": "string"},
@@ -3481,7 +3576,10 @@ def build_openapi_document() -> dict:
                                                     },
                                                 },
                                             },
-                                            "runtime_check_required": {"type": "boolean", "const": True},
+                                            "runtime_check_required": {
+                                                "type": "boolean",
+                                                "const": True,
+                                            },
                                         },
                                     }
                                 }
@@ -3496,23 +3594,37 @@ def build_openapi_document() -> dict:
                 }
             },
             "/api/v1/sessions/{sessionId}/settings/resolve": {
-                "post": operation(
-                    "resolveSessionSettings", "Immutable effective settings snapshot"
-                )
+                "post": operation("resolveSessionSettings", "Immutable effective settings snapshot")
             },
             "/api/v1/sessions/{sessionId}/outcome-plan": {
                 "get": operation("getOutcomePlan", "Revisioned outcome plan"),
-                "put": operation(
-                    "putOutcomePlan", "Outcome plan saved", "OutcomePlanUpdate"
-                ),
+                "put": operation("putOutcomePlan", "Outcome plan saved", "OutcomePlanUpdate"),
             },
             "/api/v1/sources": {
                 "get": {
                     **operation("listSourceAssets", "Reusable source library"),
                     "parameters": [
-                        {"name": "workspace_id", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 80}, "description": "Workspace library to read; defaults to the caller's personal workspace."},
-                        {"name": "view", "in": "query", "schema": {"type": "string", "enum": ["full", "compact"], "default": "full"}, "description": "Compact library cards omit stored metadata and filesystem paths."},
-                        {"name": "include_trashed", "in": "query", "schema": {"type": "boolean", "default": False}},
+                        {
+                            "name": "workspace_id",
+                            "in": "query",
+                            "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+                            "description": "Workspace library to read; defaults to the caller's personal workspace.",
+                        },
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "compact"],
+                                "default": "full",
+                            },
+                            "description": "Compact library cards omit stored metadata and filesystem paths.",
+                        },
+                        {
+                            "name": "include_trashed",
+                            "in": "query",
+                            "schema": {"type": "boolean", "default": False},
+                        },
                     ],
                 }
             },
@@ -3527,10 +3639,26 @@ def build_openapi_document() -> dict:
             },
             "/api/v1/sources/{sourceAssetId}/references": {
                 "get": {
-                    **operation("listSourceReferences", "Paged project attachments, including historical and trashed references"),
+                    **operation(
+                        "listSourceReferences",
+                        "Paged project attachments, including historical and trashed references",
+                    ),
                     "parameters": [
-                        {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
-                        {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}},
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "schema": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 100,
+                                "default": 50,
+                            },
+                        },
+                        {
+                            "name": "offset",
+                            "in": "query",
+                            "schema": {"type": "integer", "minimum": 0, "default": 0},
+                        },
                     ],
                 }
             },
@@ -3544,18 +3672,18 @@ def build_openapi_document() -> dict:
                 ),
             },
             "/api/v1/sessions/{sessionId}/sources/{attachmentId}": {
-                "delete": operation(
-                    "detachSessionSource", "Source detached", status="204"
-                )
+                "delete": operation("detachSessionSource", "Source detached", status="204")
             },
             "/api/v1/sessions/{sessionId}/documents": {
-                "get": operation(
-                    "listSessionDocuments", "Document and subtitle revisions"
-                )
+                "get": operation("listSessionDocuments", "Document and subtitle revisions")
             },
             "/api/v1/artifacts/{artifactId}/waveform": {
-                "get": artifact_preview_operation("getArtifactWaveform", prepare=False, waveform=True),
-                "post": artifact_preview_operation("prepareArtifactWaveform", prepare=True, waveform=True),
+                "get": artifact_preview_operation(
+                    "getArtifactWaveform", prepare=False, waveform=True
+                ),
+                "post": artifact_preview_operation(
+                    "prepareArtifactWaveform", prepare=True, waveform=True
+                ),
             },
             "/api/v1/artifacts/{artifactId}/audio-preview": {
                 "get": artifact_preview_operation("getArtifactAudioPreview", prepare=False),
@@ -3633,14 +3761,18 @@ def build_openapi_document() -> dict:
                     "operationId": "getGenerationSummary",
                     "summary": "Compact active-plan counts and generation activity",
                     "security": [
-                        {"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": ["app.read"]},
+                        {"cookieAuth": []},
+                        {"bearerToken": []},
+                        {"nativeOAuth": ["app.read"]},
                     ],
                     "responses": {
                         "200": {
                             "description": "Snapshot of generation header status without histories",
-                            "content": {"application/json": {
-                                "schema": {"$ref": "#/components/schemas/GenerationSummary"},
-                            }},
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/GenerationSummary"},
+                                }
+                            },
                         },
                         "401": {"description": "Authentication required"},
                         "403": {"description": "Insufficient scope"},
@@ -3650,12 +3782,23 @@ def build_openapi_document() -> dict:
             },
             "/api/v1/sessions/{sessionId}/generation-admissions": {
                 "post": {
-                    **operation("admitGenerationRun", "Durable generation preparation queued", "GenerationStartRequest", "202"),
+                    **operation(
+                        "admitGenerationRun",
+                        "Durable generation preparation queued",
+                        "GenerationStartRequest",
+                        "202",
+                    ),
                     "parameters": [idempotency_header(required=True)],
                     "responses": {
                         "202": {
                             "description": "Stable preparation work handle; poll work and follow its child generation job.",
-                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GenerationAdmissionReceipt"}}},
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/GenerationAdmissionReceipt"
+                                    }
+                                }
+                            },
                         },
                         "409": {"description": "Inputs changed or retry identity conflicts."},
                     },
@@ -3664,20 +3807,37 @@ def build_openapi_document() -> dict:
             "/api/v1/sessions/{sessionId}/generation-runs": {
                 "get": {
                     **operation("listGenerationRuns", "Named generation runs"),
-                    "parameters": [{
-                        "name": "view", "in": "query",
-                        "schema": {"type": "string", "enum": ["full", "compact"], "default": "full"},
-                    }],
+                    "parameters": [
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "compact"],
+                                "default": "full",
+                            },
+                        }
+                    ],
                 },
-                "post": {**operation(
-                    "startGenerationRun",
-                    "Generation queued",
-                    "GenerationStartRequest",
-                    "202",
-                ), "parameters": [{
-                    "name": "view", "in": "query",
-                    "schema": {"type": "string", "enum": ["full", "compact"], "default": "full"},
-                }]},
+                "post": {
+                    **operation(
+                        "startGenerationRun",
+                        "Generation queued",
+                        "GenerationStartRequest",
+                        "202",
+                    ),
+                    "parameters": [
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "compact"],
+                                "default": "full",
+                            },
+                        }
+                    ],
+                },
             },
             "/api/v1/sessions/{sessionId}/generation-runs/preview": {
                 "post": operation(
@@ -3690,23 +3850,29 @@ def build_openapi_document() -> dict:
             "/api/v1/generation-runs/{runId}": {
                 "get": {
                     **operation("getGenerationRun", "Generation run by stable ID"),
-                    "parameters": [{"name": "view", "in": "query", "schema": {"type": "string", "enum": ["full", "compact"], "default": "full"}}],
+                    "parameters": [
+                        {
+                            "name": "view",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["full", "compact"],
+                                "default": "full",
+                            },
+                        }
+                    ],
                 },
-                "delete": operation(
-                    "deleteGenerationRun", "Generation run deleted", status="204"
-                )
+                "delete": operation("deleteGenerationRun", "Generation run deleted", status="204"),
             },
             "/api/v1/generation-runs/{runId}/pause": {
-                "post": operation(
-                    "pauseGenerationRun", "Safe pause requested", status="202"
-                )
+                "post": operation("pauseGenerationRun", "Safe pause requested", status="202")
             },
             "/api/v1/generation-runs/{runId}/repair-timing": {
                 "post": {
                     "operationId": "repairGenerationTiming",
                     "summary": "Queue a timing preview or a timing repair for a completed voiceover",
                     "description": (
-                        "With {\"preview\": true} queue one CPU-only "
+                        'With {"preview": true} queue one CPU-only '
                         "generation.repair-preview job whose result lists the "
                         "candidate blocks, the thresholds in force and the "
                         "estimated synthesis calls without staging or "
@@ -3735,7 +3901,9 @@ def build_openapi_document() -> dict:
                         "required": False,
                         "content": {
                             "application/json": {
-                                "schema": {"$ref": "#/components/schemas/GenerationTimingRepairRequest"}
+                                "schema": {
+                                    "$ref": "#/components/schemas/GenerationTimingRepairRequest"
+                                }
                             }
                         },
                     },
@@ -3777,9 +3945,7 @@ def build_openapi_document() -> dict:
                                 }
                             },
                         },
-                        "400": {
-                            "description": "An automation principal omitted Idempotency-Key"
-                        },
+                        "400": {"description": "An automation principal omitted Idempotency-Key"},
                         "401": {"description": "Authentication required"},
                         "403": {
                             "description": "Insufficient scope or current project RUN permission"
@@ -3791,21 +3957,15 @@ def build_openapi_document() -> dict:
                                 "stopping, or the retry identity conflicts"
                             )
                         },
-                        "422": {
-                            "description": "A body parameter is invalid or unknown"
-                        },
+                        "422": {"description": "A body parameter is invalid or unknown"},
                     },
                 }
             },
             "/api/v1/generation-runs/{runId}/resume": {
-                "post": operation(
-                    "resumeGenerationRun", "Generation resumed", status="202"
-                )
+                "post": operation("resumeGenerationRun", "Generation resumed", status="202")
             },
             "/api/v1/generation-runs/{runId}/cancel": {
-                "post": operation(
-                    "cancelGenerationRun", "Cancellation requested", status="202"
-                )
+                "post": operation("cancelGenerationRun", "Cancellation requested", status="202")
             },
             "/api/v1/sessions/{sessionId}/output-assemblies/latest": {
                 "get": operation("getLatestOutputAssembly", "Latest output assembly")
@@ -3858,17 +4018,13 @@ def build_openapi_document() -> dict:
             },
             "/api/v1/uploads/{uploadId}": {
                 "get": operation("getChunkUpload", "Chunk upload status"),
-                "delete": operation(
-                    "cancelChunkUpload", "Chunk upload canceled", status="204"
-                ),
+                "delete": operation("cancelChunkUpload", "Chunk upload canceled", status="204"),
             },
             "/api/v1/uploads/{uploadId}/chunks/{index}": {
                 "put": operation("putUploadChunk", "Chunk accepted")
             },
             "/api/v1/uploads/{uploadId}/complete": {
-                "post": operation(
-                    "completeChunkUpload", "Upload promoted", status="201"
-                )
+                "post": operation("completeChunkUpload", "Upload promoted", status="201")
             },
             "/api/v1/sessions/{sessionId}/restore": {
                 "post": operation("restoreSession", "Session restored")
@@ -3944,11 +4100,20 @@ def build_openapi_document() -> dict:
         parameters = paths[path][method].setdefault("parameters", [])
         if not any(item.get("name") == "Idempotency-Key" for item in parameters):
             parameters.append(idempotency_header(required=False))
-    topology_parameters = paths[
-        "/api/v1/sessions/{sessionId}/generation-plan/topology"
-    ]["post"].setdefault("parameters", [])
+    topology_parameters = paths["/api/v1/sessions/{sessionId}/generation-plan/topology"][
+        "post"
+    ].setdefault("parameters", [])
     if not any(item.get("name") == "Idempotency-Key" for item in topology_parameters):
         topology_parameters.append(dict(idempotency_parameter))
+    if not any(item.get("name") == "view" for item in topology_parameters):
+        topology_parameters.append(
+            {
+                "name": "view",
+                "in": "query",
+                "description": "When full, return the whole lineage and segment ID maps; default returns changed entries only.",
+                "schema": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
+            }
+        )
     for path, method in (
         (
             "/api/v1/sessions/{sessionId}/settings/{section}",
@@ -4259,47 +4424,76 @@ def build_openapi_document() -> dict:
     ):
         paths[path][method]["x-required-scopes"] = scopes
         paths[path][method]["security"] = [
-            {"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": scopes},
+            {"cookieAuth": []},
+            {"bearerToken": []},
+            {"nativeOAuth": scopes},
         ]
 
     mix_preview = paths["/api/v1/sessions/{sessionId}/output-mix-preview"]["post"]
-    mix_preview["description"] = "Queue a separate soundtrack mix preview with current project RUN authority and readable media inputs."
-    mix_preview["responses"].update({
-        "403": {"description": "Processing is not permitted"},
-        "404": {"description": "Session or media input not found"},
-        "409": {"description": "Mix preview is unavailable"},
-    })
+    mix_preview["description"] = (
+        "Queue a separate soundtrack mix preview with current project RUN authority and readable media inputs."
+    )
+    mix_preview["responses"].update(
+        {
+            "403": {"description": "Processing is not permitted"},
+            "404": {"description": "Session or media input not found"},
+            "409": {"description": "Mix preview is unavailable"},
+        }
+    )
 
     for path, scopes in (
         ("/api/v1/sessions/{sessionId}/subtitle-evidence", ["app.read", "app.run"]),
-        ("/api/v1/sessions/{sessionId}/subtitle-evidence/{evidenceId}/resolve", ["app.read", "app.write"]),
+        (
+            "/api/v1/sessions/{sessionId}/subtitle-evidence/{evidenceId}/resolve",
+            ["app.read", "app.write"],
+        ),
     ):
         paths[path]["post"]["x-required-scopes"] = scopes
-        paths[path]["post"]["security"] = [{"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": scopes}]
+        paths[path]["post"]["security"] = [
+            {"cookieAuth": []},
+            {"bearerToken": []},
+            {"nativeOAuth": scopes},
+        ]
     decision = paths["/api/v1/sessions/{sessionId}/subtitle-evidence/{evidenceId}/resolve"]["post"]
-    decision["responses"]["428"] = {"description": "Latest evidence revision required in collaboration mode"}
-    decision["description"] = "Record an editorial decision with current project editing authority. New collaboration decisions require the latest record.revision token. Exact authorized retries replay their accepted result."
-    paths["/api/v1/subtitle-evidence/{evidenceId}"]["get"]["responses"]["200"]["description"] = "Current authorized evidence and record.revision token for a later editorial decision."
+    decision["responses"]["428"] = {
+        "description": "Latest evidence revision required in collaboration mode"
+    }
+    decision["description"] = (
+        "Record an editorial decision with current project editing authority. New collaboration decisions require the latest record.revision token. Exact authorized retries replay their accepted result."
+    )
+    paths["/api/v1/subtitle-evidence/{evidenceId}"]["get"]["responses"]["200"]["description"] = (
+        "Current authorized evidence and record.revision token for a later editorial decision."
+    )
 
     for settings_path in ("/api/v1/defaults/{section}", "/api/v1/settings/{settingKey}"):
         for method, settings_operation in paths[settings_path].items():
             if method not in {"get", "put"}:
                 continue
-            settings_operation.setdefault("parameters", []).append({
-                "name": "workspace_id", "in": "query", "required": False,
-                "description": "Authorized workspace for workspace settings; omission uses the caller's personal home. Installation keys reject this query.",
-                "schema": {"type": "string", "minLength": 1, "maxLength": 80},
-            })
-            if settings_path == "/api/v1/defaults/{section}":
-                settings_operation["parameters"].append({
-                    "name": "session_id", "in": "query", "required": False,
-                    "description": "Resolve this project's workspace with independent session and workspace reading authority.",
+            settings_operation.setdefault("parameters", []).append(
+                {
+                    "name": "workspace_id",
+                    "in": "query",
+                    "required": False,
+                    "description": "Authorized workspace for workspace settings; omission uses the caller's personal home. Installation keys reject this query.",
                     "schema": {"type": "string", "minLength": 1, "maxLength": 80},
-                })
+                }
+            )
+            if settings_path == "/api/v1/defaults/{section}":
+                settings_operation["parameters"].append(
+                    {
+                        "name": "session_id",
+                        "in": "query",
+                        "required": False,
+                        "description": "Resolve this project's workspace with independent session and workspace reading authority.",
+                        "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+                    }
+                )
             scopes = ["app.read"] if method == "get" else ["app.read", "app.write"]
             settings_operation["x-required-scopes"] = scopes
             settings_operation["security"] = [
-                {"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": scopes}
+                {"cookieAuth": []},
+                {"bearerToken": []},
+                {"nativeOAuth": scopes},
             ]
             settings_operation["description"] = (
                 "Workspace defaults are readable by Members and writable by Managers. "
@@ -4323,45 +4517,76 @@ def build_openapi_document() -> dict:
         for method, provider_operation in paths[provider_path].items():
             if method not in {"get", "post", "patch", "put", "delete"}:
                 continue
-            provider_operation.setdefault("parameters", []).append({
-                "name": "workspace_id", "in": "query", "required": False,
-                "description": "Authorized active workspace; omitted scope uses the caller's personal workspace.",
-                "schema": {"type": "string", "minLength": 1, "maxLength": 80},
-            })
-            if method == "get" and provider_path in {
-                "/api/v1/providers", "/api/v1/providers/{providerId}/models"
-            }:
-                provider_operation["parameters"].append({
-                    "name": "session_id", "in": "query", "required": False,
-                    "description": "Select the session's workspace catalogue with independent current session and workspace reading authority.",
+            provider_operation.setdefault("parameters", []).append(
+                {
+                    "name": "workspace_id",
+                    "in": "query",
+                    "required": False,
+                    "description": "Authorized active workspace; omitted scope uses the caller's personal workspace.",
                     "schema": {"type": "string", "minLength": 1, "maxLength": 80},
-                })
-            scopes = ["app.read"] if method == "get" else ["app.read", "app.write", "app.credentials.write"]
+                }
+            )
+            if method == "get" and provider_path in {
+                "/api/v1/providers",
+                "/api/v1/providers/{providerId}/models",
+            }:
+                provider_operation["parameters"].append(
+                    {
+                        "name": "session_id",
+                        "in": "query",
+                        "required": False,
+                        "description": "Select the session's workspace catalogue with independent current session and workspace reading authority.",
+                        "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+                    }
+                )
+            scopes = (
+                ["app.read"]
+                if method == "get"
+                else ["app.read", "app.write", "app.credentials.write"]
+            )
             if provider_path.endswith(("/test", "/models/refresh")):
                 scopes.append("app.run")
             provider_operation["x-required-scopes"] = scopes
             provider_operation["security"] = [
-                {"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": scopes}
+                {"cookieAuth": []},
+                {"bearerToken": []},
+                {"nativeOAuth": scopes},
             ]
 
     paths.update(account_paths())
     paths.update(workspace_paths())
     paths.update(project_copy_paths())
-    paths.update(knowledge_paths())
     for plan_path, method in (
         ("/api/v1/sessions/{sessionId}/workflow-plans", "post"),
         ("/api/v1/workflow-plans/{planId}/execute", "post"),
     ):
         paths[plan_path][method]["x-required-scopes"] = ["app.read", "app.run"]
-    paths["/api/v1/sessions"]["get"].setdefault("parameters", []).append({"name": "workspace_id", "in": "query", "required": False, "description": "Filter sessions visible to this credential by workspace.", "schema": {"type": "string", "minLength": 1, "maxLength": 80}})
-    for credential_path in ("/api/v1/auth/tokens", "/api/v1/auth/tokens/{tokenId}", "/api/v1/auth/automation-clients", "/api/v1/auth/automation-clients/{clientId}"):
+    paths["/api/v1/sessions"]["get"].setdefault("parameters", []).append(
+        {
+            "name": "workspace_id",
+            "in": "query",
+            "required": False,
+            "description": "Filter sessions visible to this credential by workspace.",
+            "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+        }
+    )
+    for credential_path in (
+        "/api/v1/auth/tokens",
+        "/api/v1/auth/tokens/{tokenId}",
+        "/api/v1/auth/automation-clients",
+        "/api/v1/auth/automation-clients/{clientId}",
+    ):
         for method, credential_operation in paths.get(credential_path, {}).items():
             if method not in {"get", "post", "delete"}:
                 continue
             scope = "app.credentials.read" if method == "get" else "app.credentials.write"
             if credential_path == "/api/v1/auth/automation-clients" and method == "post":
                 scope = "app.admin"
-            credential_operation["security"] = [{"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": [scope]}]
+            credential_operation["security"] = [
+                {"cookieAuth": []},
+                {"bearerToken": []},
+                {"nativeOAuth": [scope]},
+            ]
 
     paths.update(transcription_paths())
     paths.update(repair_batch_paths())
@@ -4374,6 +4599,10 @@ def build_openapi_document() -> dict:
     paths.update(project_export_bundle_paths())
     paths.update(performance_paths())
     paths.update(session_purge_paths())
+    paths.update(library_file_paths())
+    paths.update(library_paths())
+    paths.update(running_work_paths())
+    paths.update(project_space_paths())
     paths.update(session_purge_job_paths())
     paths.update(comparison_export_paths())
     paths.update(generation_control_paths())
@@ -4395,12 +4624,14 @@ def build_openapi_document() -> dict:
                 {"bearerToken": []},
                 {"nativeOAuth": ["app.read"]},
             ],
-            "parameters": [{
-                "name": "sessionId",
-                "in": "path",
-                "required": True,
-                "schema": {"type": "string", "format": "uuid"},
-            }],
+            "parameters": [
+                {
+                    "name": "sessionId",
+                    "in": "path",
+                    "required": True,
+                    "schema": {"type": "string", "format": "uuid"},
+                }
+            ],
         },
     }
     paths.update(voice_catalog_paths())
@@ -4416,13 +4647,20 @@ def build_openapi_document() -> dict:
         "Required for every caller. Reuse the same key and identical body to "
         "receive the original job and voice."
     )
-    google_voice_design["parameters"].append({
-        "name": "workspace_id", "in": "query", "required": False,
-        "description": "Targets the caller's personal workspace when omitted; current workspace content and run rights are required.",
-        "schema": {"type": "string", "minLength": 1, "maxLength": 80},
-    })
-    google_voice_design["security"] = [{"cookieAuth": []}, {"bearerToken": []},
-        {"nativeOAuth": ["app.read", "app.write", "app.run"]}]
+    google_voice_design["parameters"].append(
+        {
+            "name": "workspace_id",
+            "in": "query",
+            "required": False,
+            "description": "Targets the caller's personal workspace when omitted; current workspace content and run rights are required.",
+            "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+        }
+    )
+    google_voice_design["security"] = [
+        {"cookieAuth": []},
+        {"bearerToken": []},
+        {"nativeOAuth": ["app.read", "app.write", "app.run"]},
+    ]
     google_voice_design["x-required-scopes"] = ["app.read", "app.write", "app.run"]
     google_voice_design["responses"]["409"] = {
         "description": "Idempotency conflict or duplicate local voice name"
@@ -4431,16 +4669,24 @@ def build_openapi_document() -> dict:
         "description": "Invalid request or unavailable Google voice configuration"
     }
     paths["/api/v1/voices/design/google"] = {"post": google_voice_design}
-    paths["/api/v1/services/tts/{serviceId}/preview"]["post"].setdefault("parameters", []).append({
-        "name": "workspace_id", "in": "query", "required": False,
-        "description": "Workspace for this audition. Omit to use the caller's own workspace. Members can audition approved workspace services.",
-        "schema": {"type": "string", "minLength": 1, "maxLength": 80},
-    })
+    paths["/api/v1/services/tts/{serviceId}/preview"]["post"].setdefault("parameters", []).append(
+        {
+            "name": "workspace_id",
+            "in": "query",
+            "required": False,
+            "description": "Workspace for this audition. Omit to use the caller's own workspace. Members can audition approved workspace services.",
+            "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+        }
+    )
     paths["/api/v1/services/tts/{serviceId}/preview"]["post"]["security"] = [
-        {"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": ["app.read", "app.write", "app.run"]},
+        {"cookieAuth": []},
+        {"bearerToken": []},
+        {"nativeOAuth": ["app.read", "app.write", "app.run"]},
     ]
     paths["/api/v1/services/tts/{serviceId}/preview"]["post"]["x-required-scopes"] = [
-        "app.read", "app.write", "app.run",
+        "app.read",
+        "app.write",
+        "app.run",
     ]
     paths["/api/v1/services/tts/{serviceId}/preview"]["post"]["description"] = (
         "Queue an audition in the caller's workspace. A managed voice_id selects "
@@ -4449,15 +4695,49 @@ def build_openapi_document() -> dict:
     )
     # Subtitle-first media and immutable speech-plan review operations.
     extra_operations = [
-        ("/api/v1/sessions/{sessionId}/sources/adopt-subtitles", "post", "adoptSubtitleSource", "SourceAttachRequest", "201"),
-        ("/api/v1/sessions/{sessionId}/sources/align-subtitles", "post", "alignSubtitleSource", "SubtitleAlignRequest", "202"),
-        ("/api/v1/sessions/{sessionId}/generation-plan/revisions", "get", "listSpeechPlanRevisions", None, "200"),
-        ("/api/v1/sessions/{sessionId}/generation-plan/revisions/{revisionId}", "get", "getSpeechPlanRevision", None, "200"),
-        ("/api/v1/sessions/{sessionId}/generation-plan/topology/batch", "post", "reviseGenerationPlanTopologyBatch", "GenerationPlanBatchRequest", "201"),
+        (
+            "/api/v1/sessions/{sessionId}/sources/adopt-subtitles",
+            "post",
+            "adoptSubtitleSource",
+            "SourceAttachRequest",
+            "201",
+        ),
+        (
+            "/api/v1/sessions/{sessionId}/sources/align-subtitles",
+            "post",
+            "alignSubtitleSource",
+            "SubtitleAlignRequest",
+            "202",
+        ),
+        (
+            "/api/v1/sessions/{sessionId}/generation-plan/revisions",
+            "get",
+            "listSpeechPlanRevisions",
+            None,
+            "200",
+        ),
+        (
+            "/api/v1/sessions/{sessionId}/generation-plan/revisions/{revisionId}",
+            "get",
+            "getSpeechPlanRevision",
+            None,
+            "200",
+        ),
+        (
+            "/api/v1/sessions/{sessionId}/generation-plan/topology/batch",
+            "post",
+            "reviseGenerationPlanTopologyBatch",
+            "GenerationPlanBatchRequest",
+            "201",
+        ),
     ]
     for path, method, name, schema, status in extra_operations:
         definition = operation(name, name, schema, status)
-        definition["security"] = [{"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": ["app.read" if method == "get" else "app.write"]}]
+        definition["security"] = [
+            {"cookieAuth": []},
+            {"bearerToken": []},
+            {"nativeOAuth": ["app.read" if method == "get" else "app.write"]},
+        ]
         if name == "alignSubtitleSource":
             definition["security"][-1]["nativeOAuth"] = ["app.read", "app.write", "app.run"]
         paths.setdefault(path, {})[method] = definition
@@ -4492,9 +4772,33 @@ def build_openapi_document() -> dict:
             }
         }
     passage_operations = [
-        ("/api/v1/sessions/{sessionId}/sources/{artifactId}/passages", "get", "getSourcePassages", None, "200", "app.read", False),
-        ("/api/v1/sessions/{sessionId}/sources/{artifactId}/passages/preview", "post", "previewSourcePassages", "SourcePassagePreviewRequest", "200", "app.read", False),
-        ("/api/v1/sessions/{sessionId}/sources/{artifactId}/passages/rebuild", "post", "rebuildSourcePassages", "SourcePassageRebuildRequest", "201", "app.run", True),
+        (
+            "/api/v1/sessions/{sessionId}/sources/{artifactId}/passages",
+            "get",
+            "getSourcePassages",
+            None,
+            "200",
+            "app.read",
+            False,
+        ),
+        (
+            "/api/v1/sessions/{sessionId}/sources/{artifactId}/passages/preview",
+            "post",
+            "previewSourcePassages",
+            "SourcePassagePreviewRequest",
+            "200",
+            "app.read",
+            False,
+        ),
+        (
+            "/api/v1/sessions/{sessionId}/sources/{artifactId}/passages/rebuild",
+            "post",
+            "rebuildSourcePassages",
+            "SourcePassageRebuildRequest",
+            "201",
+            "app.run",
+            True,
+        ),
     ]
     for path, method, name, schema, status, scope, idempotent in passage_operations:
         definition = operation(name, name, schema, status)
@@ -4507,53 +4811,160 @@ def build_openapi_document() -> dict:
         {"name": name, "in": "header", "required": True, "schema": {"type": "string"}}
         for name in ("If-Match", "Idempotency-Key")
     ]
+    batch["parameters"].append(
+        {
+            "name": "view",
+            "in": "query",
+            "description": "When full, return the whole lineage and segment ID maps; default returns changed entries only.",
+            "schema": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
+        }
+    )
     history = paths["/api/v1/sessions/{sessionId}/generation-plan/revisions"]["get"]
     history["parameters"] = [
-        {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
-        {"name": "before_revision_number", "in": "query", "schema": {"type": "integer", "minimum": 1}},
-        {"name": "summary", "in": "query", "description": "When true, skip audio-reuse inspection: reuse counts are null with audio_reuse_checked=false. Default full preserves the legacy payload.", "schema": {"type": "boolean", "default": False}},
-        {"name": "generation_run_id", "in": "query", "description": "Count reuse against this run's frozen settings snapshot, the same basis its segment rows use. Without it the session's current settings are the basis; reuse_basis names the one used.", "schema": {"type": "string", "minLength": 1, "maxLength": 80}},
+        {
+            "name": "limit",
+            "in": "query",
+            "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+        },
+        {
+            "name": "before_revision_number",
+            "in": "query",
+            "schema": {"type": "integer", "minimum": 1},
+        },
+        {
+            "name": "summary",
+            "in": "query",
+            "description": "Accepted for older clients and ignored: the list is always short, with null reuse counts and audio_reuse_checked=false; use the single-revision detail for reuse counts.",
+            "schema": {"type": "boolean", "default": False},
+        },
+        {
+            "name": "generation_run_id",
+            "in": "query",
+            "description": "Count reuse against this run's frozen settings snapshot, the same basis its segment rows use. Without it the session's current settings are the basis; reuse_basis names the one used.",
+            "schema": {"type": "string", "minLength": 1, "maxLength": 80},
+        },
     ]
     plan_status = paths["/api/v1/sessions/{sessionId}/generation-plan/status"]["get"]
     plan_status.setdefault("parameters", []).append(
-        {"name": "summary", "in": "query", "description": "When true, the embedded plan history skips audio-reuse inspection and undo-guard evaluation. Default full preserves the legacy payload.", "schema": {"type": "boolean", "default": False}},
+        {
+            "name": "summary",
+            "in": "query",
+            "description": "When true, the embedded plan history skips audio-reuse inspection and undo-guard evaluation. Default full preserves the legacy payload.",
+            "schema": {"type": "boolean", "default": False},
+        },
     )
     inspection = paths["/api/v1/sessions/{sessionId}/generation-segments"]["get"]
-    inspection["parameters"].extend([
-        {"name": "audio_version_side", "in": "query", "description": "Choose the exact before or after take map of a recast run.", "schema": {"type": "string", "enum": ["before", "after"], "default": "after"}},
-        {"name": "take_history", "in": "query", "description": "Return all take history or only the selected take for each segment. Default full preserves the legacy response.", "schema": {"type": "string", "enum": ["selected", "full"], "default": "full"}},
-        {"name": "q", "in": "query", "description": "Literal search across the complete selected speech plan. Matching items include original-text UTF-16 search_matches offsets.", "schema": {"type": "string", "maxLength": 4000}},
-        {"name": "match_case", "in": "query", "schema": {"type": "boolean", "default": False}},
-        {"name": "whole_word", "in": "query", "schema": {"type": "boolean", "default": False}},
-        {"name": "text_field", "in": "query", "description": "Spoken text uses optimized_text when present, otherwise text.", "schema": {"type": "string", "enum": ["text", "spoken"], "default": "text"}},
-        {"name": "boundary_flags", "in": "query", "description": "Filter nonremoved speech blocks by boundary-risk flags.", "schema": {"type": "boolean"}},
-        {"name": "operation", "in": "query", "description": "summary leaves out each top-level operation_json value whose compact JSON exceeds 4 KB (such as a restore's per-segment mapping and lineage) and names those keys in operation_json_omitted; full returns the whole operation_json.", "schema": {"type": "string", "enum": ["summary", "full"], "default": "summary"}},
-    ])
-    inspection["parameters"].append({
-        "name": "segment_ids", "in": "query", "style": "form", "explode": False,
-        "schema": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
-                   "items": {"type": "string"}},
-    })
+    inspection["parameters"].extend(
+        [
+            {
+                "name": "audio_version_side",
+                "in": "query",
+                "description": "Choose the exact before or after take map of a recast run.",
+                "schema": {"type": "string", "enum": ["before", "after"], "default": "after"},
+            },
+            {
+                "name": "take_history",
+                "in": "query",
+                "description": "Return all take history or only the selected take for each segment. Default full preserves the legacy response.",
+                "schema": {"type": "string", "enum": ["selected", "full"], "default": "full"},
+            },
+            {
+                "name": "q",
+                "in": "query",
+                "description": "Literal search across the complete selected speech plan. Matching items include original-text UTF-16 search_matches offsets.",
+                "schema": {"type": "string", "maxLength": 4000},
+            },
+            {"name": "match_case", "in": "query", "schema": {"type": "boolean", "default": False}},
+            {"name": "whole_word", "in": "query", "schema": {"type": "boolean", "default": False}},
+            {
+                "name": "text_field",
+                "in": "query",
+                "description": "Spoken text uses optimized_text when present, otherwise text.",
+                "schema": {"type": "string", "enum": ["text", "spoken"], "default": "text"},
+            },
+            {
+                "name": "boundary_flags",
+                "in": "query",
+                "description": "Filter nonremoved speech blocks by boundary-risk flags.",
+                "schema": {"type": "boolean"},
+            },
+            {
+                "name": "operation",
+                "in": "query",
+                "description": "summary leaves out each top-level operation_json value whose compact JSON exceeds 4 KB (such as a restore's per-segment mapping and lineage) and names those keys in operation_json_omitted; full returns the whole operation_json.",
+                "schema": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
+            },
+        ]
+    )
+    inspection["parameters"].append(
+        {
+            "name": "segment_ids",
+            "in": "query",
+            "style": "form",
+            "explode": False,
+            "schema": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "uniqueItems": True,
+                "items": {"type": "string"},
+            },
+        }
+    )
     for parameter in inspection["parameters"]:
         if parameter["name"] == "fields":
-            parameter.update(style="form", explode=False, schema={
-                "type": "array", "minItems": 1, "maxItems": 40,
-                "items": {"type": "string", "enum": sorted(PROJECTABLE_SEGMENT_FIELDS)},
-            })
+            parameter.update(
+                style="form",
+                explode=False,
+                schema={
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 40,
+                    "items": {"type": "string", "enum": sorted(PROJECTABLE_SEGMENT_FIELDS)},
+                },
+            )
         elif parameter["name"] == "view":
-            parameter["schema"] = {"type": "string", "enum": ["full", "compact", "provenance"], "default": "full"}
-    paths["/api/v1/sessions/{sessionId}/generation-runs"]["get"]["parameters"].extend([
-        {"name": "generation_run_id", "in": "query", "schema": {"type": "string"},
-         "description": "Look up one run owned by this session."},
-        {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}},
-        {"name": "include_repairs", "in": "query", "schema": {"type": "boolean", "default": True}},
-    ])
-    inspection["parameters"].extend([
-        {"name": name, "in": "query", "required": False, "schema": {"type": kind}}
-        for name, kind in (("plan_revision_id", "string"), ("view", "string"), ("fields", "string"),
-                           ("cursor", "integer"), ("limit", "integer"), ("end_ordinal", "integer"),
-                           ("around_ordinal", "integer"), ("source_cue_id", "string"), ("radius", "integer"))
-    ])
+            parameter["schema"] = {
+                "type": "string",
+                "enum": ["full", "compact", "provenance"],
+                "default": "full",
+            }
+    paths["/api/v1/sessions/{sessionId}/generation-runs"]["get"]["parameters"].extend(
+        [
+            {
+                "name": "generation_run_id",
+                "in": "query",
+                "schema": {"type": "string"},
+                "description": "Look up one run owned by this session.",
+            },
+            {
+                "name": "limit",
+                "in": "query",
+                "schema": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            {
+                "name": "include_repairs",
+                "in": "query",
+                "schema": {"type": "boolean", "default": True},
+            },
+        ]
+    )
+    inspection["parameters"].extend(
+        [
+            {"name": name, "in": "query", "required": False, "schema": {"type": kind}}
+            for name, kind in (
+                ("plan_revision_id", "string"),
+                ("view", "string"),
+                ("fields", "string"),
+                ("cursor", "integer"),
+                ("limit", "integer"),
+                ("end_ordinal", "integer"),
+                ("around_ordinal", "integer"),
+                ("source_cue_id", "string"),
+                ("radius", "integer"),
+            )
+        ]
+    )
     # An edit names the plan revision it is made through, as the list read does,
     # so a view of a historical revision cannot write to the current plan.
     for path in (
@@ -4562,15 +4973,21 @@ def build_openapi_document() -> dict:
     ):
         parameters = paths[path]["patch"].setdefault("parameters", [])
         if not any(item.get("name") == "plan_revision_id" for item in parameters):
-            parameters.append({
-                "name": "plan_revision_id", "in": "query", "required": False,
-                "schema": {"type": "string", "minLength": 1},
-                "description": (
-                    "The speech-plan revision these edits are made through. "
-                    "An edit whose block is not in that revision is refused."
-                ),
-            })
-    paths["/api/v1/sessions/{sessionId}/generation-segments"]["patch"]["responses"]["200"]["headers"] = {
+            parameters.append(
+                {
+                    "name": "plan_revision_id",
+                    "in": "query",
+                    "required": False,
+                    "schema": {"type": "string", "minLength": 1},
+                    "description": (
+                        "The speech-plan revision these edits are made through. "
+                        "An edit whose block is not in that revision is refused."
+                    ),
+                }
+            )
+    paths["/api/v1/sessions/{sessionId}/generation-segments"]["patch"]["responses"]["200"][
+        "headers"
+    ] = {
         "Idempotency-Replayed": {
             "description": "True when returning the retained response for this request key.",
             "schema": {"type": "string", "enum": ["true"]},
@@ -4583,7 +5000,9 @@ def build_openapi_document() -> dict:
                 "additionalProperties": True,
                 "properties": {
                     "workspace_id": {
-                        "type": "string", "minLength": 1, "maxLength": 80,
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 80,
                         "description": "Owning workspace for a new audition; an older retained solo receipt may omit it.",
                     },
                     "preview": {
@@ -4594,7 +5013,10 @@ def build_openapi_document() -> dict:
                                 "type": "object",
                                 "required": ["source", "present"],
                                 "properties": {
-                                    "source": {"type": "string", "enum": ["inherited", "custom", "cleared"]},
+                                    "source": {
+                                        "type": "string",
+                                        "enum": ["inherited", "custom", "cleared"],
+                                    },
                                     "present": {"type": "boolean"},
                                 },
                             },
@@ -4616,8 +5038,10 @@ def build_openapi_document() -> dict:
             scopes = privileged_model_operations.get((path, method))
             if path.startswith("/api/v1/manager/") and method != "get":
                 scopes = (
-                    "manager.read" if path.endswith("/plans")
-                    else "manager.runtime" if "/runtime/" in path
+                    "manager.read"
+                    if path.endswith("/plans")
+                    else "manager.runtime"
+                    if "/runtime/" in path
                     else "manager.mutate",
                 )
             if scopes is None:
@@ -4625,19 +5049,24 @@ def build_openapi_document() -> dict:
             definition["x-required-role"] = "administrator"
             definition["x-required-scopes"] = ["app.admin", *scopes]
             definition["security"] = [
-                {"cookieAuth": []}, {"bearerToken": []},
+                {"cookieAuth": []},
+                {"bearerToken": []},
                 {"nativeOAuth": ["app.admin", *scopes]},
             ]
             definition.setdefault("responses", {}).setdefault(
-                "403", {"description": (
-                    "Current Administrator and both delegated scopes required"
-                    if len(scopes) == 1
-                    else "Current Administrator and delegated scopes required"
-                )}
+                "403",
+                {
+                    "description": (
+                        "Current Administrator and both delegated scopes required"
+                        if len(scopes) == 1
+                        else "Current Administrator and delegated scopes required"
+                    )
+                },
             )
 
     for path in (
-        "/api/v1/rvc/models", "/api/v1/rvc/convert",
+        "/api/v1/rvc/models",
+        "/api/v1/rvc/convert",
     ):
         for method, definition in paths[path].items():
             if method in {"get", "post"}:
@@ -4648,7 +5077,9 @@ def build_openapi_document() -> dict:
     ):
         paths[path][method]["x-required-scopes"] = scopes
         paths[path][method]["security"] = [
-            {"cookieAuth": []}, {"bearerToken": []}, {"nativeOAuth": scopes},
+            {"cookieAuth": []},
+            {"bearerToken": []},
+            {"nativeOAuth": scopes},
         ]
 
     extend_speech_catalogue_paths(paths)
@@ -4666,17 +5097,13 @@ def build_openapi_document() -> dict:
                 continue
             parameters = definition.setdefault("parameters", [])
             documented = {
-                parameter.get("name")
-                for parameter in parameters
-                if parameter.get("in") == "path"
+                parameter.get("name") for parameter in parameters if parameter.get("in") == "path"
             }
             for name in parameter_names:
                 if name in documented:
                     continue
                 schema = (
-                    {"type": "integer", "minimum": 0}
-                    if name == "index"
-                    else {"type": "string"}
+                    {"type": "integer", "minimum": 0} if name == "index" else {"type": "string"}
                 )
                 parameters.append(
                     {
@@ -4686,4 +5113,6 @@ def build_openapi_document() -> dict:
                         "schema": schema,
                     }
                 )
+    state_parameters(paths)
+    state_scopes(paths)
     return document

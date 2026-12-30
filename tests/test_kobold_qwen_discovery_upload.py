@@ -51,8 +51,8 @@ def controlled_get(monkeypatch):
             return outcome
 
         monkeypatch.setattr(
-        requests.Session, "get", lambda _session, url, **options: get(url, **options)
-    )
+            requests.Session, "get", lambda _session, url, **options: get(url, **options)
+        )
         return calls
 
     return install
@@ -177,8 +177,6 @@ def test_catalogue_all_failure_returns_exact_nine_presets_and_kobo(controlled_ge
     ] + [{"id": "kobo", "type": "cloned", "model": "Voice Cloning"}]
     assert calls == _expected_gets([*VOICE_PATHS, *FILE_PATHS], 8)
     assert key_resolver == [((), {})]
-
-
 
 
 @pytest.mark.parametrize("explicit_key", ["", " wrapper-fixture-key "])
@@ -460,10 +458,6 @@ def test_invalid_upload_paths_raise_before_http(tmp_path, key_resolver, upload_t
 
     assert records.calls == []
     assert key_resolver == [((), {})]
-
-
-
-
 
 
 def test_catalogue_keeps_provider_seeds_live_after_http(monkeypatch, key_resolver):

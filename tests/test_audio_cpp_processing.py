@@ -60,9 +60,7 @@ def test_off_mode_skips_without_side_effects(tmp_path, native, monkeypatch):
     source = make_wav(tmp_path / "song.wav")
     before = source.read_bytes()
     destination = tmp_path / "vocals.wav"
-    result = proc.isolate_vocals(
-        source, destination, {"transcription_vocal_isolation": "off"}
-    )
+    result = proc.isolate_vocals(source, destination, {"transcription_vocal_isolation": "off"})
     assert result["status"] == "skipped"
     assert not destination.exists()
     assert source.read_bytes() == before
@@ -90,9 +88,7 @@ def test_unknown_isolation_mode_is_rejected(tmp_path):
         ("htdemucs_q8_0", "htdemucs_q8_0", "htdemucs"),
     ],
 )
-def test_isolation_command_shape_and_valid_output(
-    tmp_path, native, mode, model_id, cli_family
-):
+def test_isolation_command_shape_and_valid_output(tmp_path, native, mode, model_id, cli_family):
     source = make_wav(tmp_path / "song.wav", seconds=1.0)
     before = source.read_bytes()
     source_sha256 = hashlib.sha256(before).hexdigest()
@@ -511,26 +507,11 @@ def test_truncated_source_never_reaches_native_child(tmp_path, native):
     runner.assert_not_called()
 
 
-def test_atomic_install_stages_inside_destination_parent(tmp_path, monkeypatch):
-    import os as os_module
-
-    staged = tmp_path / "work" / "vocals-out.wav"
-    staged.parent.mkdir()
-    staged.write_bytes(b"audio-bytes")
-    destination = tmp_path / "takes" / "vocals.wav"
-    seen = {}
-    real_replace = os_module.replace
-
-    def recorder(src, dst):
-        seen["src"], seen["dst"] = src, dst
-        real_replace(src, dst)
-
-    monkeypatch.setattr(os_module, "replace", recorder)
-    proc._atomic_install(staged, destination)
-    assert destination.read_bytes() == b"audio-bytes"
-    assert Path(seen["dst"]) == destination
-    assert Path(seen["src"]).parent == destination.parent
-    assert not list(destination.parent.glob(".pandrator-install-*"))
+def test_making_a_sound_may_take_longer_on_the_processor():
+    assert proc.generation_seconds(10, "cpu") == 3600
+    assert proc.generation_seconds(240, "cpu") == 4 * 3600
+    assert proc.generation_seconds(240, "cuda") == 4800
+    assert proc.generation_seconds(10**6, "cpu") == 24 * 3600
 
 
 def test_long_separation_budget_preserves_explicit_limits():
@@ -560,10 +541,13 @@ def test_a_folder_with_a_space_is_shortened_like_any_other(path):
 
 
 def test_the_reason_between_two_paths_is_kept():
-    assert proc._redact_native_text(
-        "error: /home/alice b/in/input.wav does not match /home/alice/m/model.gguf, "
-        r"nor C:\\Users\\Al B\\x\\y.wav or D:\\z\\w.wav"
-    ) == "error: .../in/input.wav does not match .../m/model.gguf, nor .../x/y.wav or .../z/w.wav"
+    assert (
+        proc._redact_native_text(
+            "error: /home/alice b/in/input.wav does not match /home/alice/m/model.gguf, "
+            r"nor C:\\Users\\Al B\\x\\y.wav or D:\\z\\w.wav"
+        )
+        == "error: .../in/input.wav does not match .../m/model.gguf, nor .../x/y.wav or .../z/w.wav"
+    )
 
 
 def test_child_failure_message_shows_a_redacted_short_reason(tmp_path):
@@ -574,9 +558,7 @@ def test_child_failure_message_shows_a_redacted_short_reason(tmp_path):
         exit_code=1,
     )
     with pytest.raises(proc.AudioProcessingError) as caught:
-        proc._run_child(
-            [str(script)], {}, threading.Event(), None, purpose="generation"
-        )
+        proc._run_child([str(script)], {}, threading.Event(), None, purpose="generation")
     message = str(caught.value)
     assert "out of memory" in message
     assert "sk-secret-value" not in message

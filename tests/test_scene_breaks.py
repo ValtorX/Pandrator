@@ -28,17 +28,31 @@ LIVE_HEADINGS = [
 ]
 # Its four kinds of dash line inside dialogue, which are not headings.
 DIALOGUE_DASH_LINES = [
-    "\"Professor, it wasn't—\" Ron began.",
-    "\"You've got—\" Harry began.",
-    "\"Do you need—\" Harry started.",
-    "Perry shifted beside her. \"Well, you're obviously—\".",
+    '"Professor, it wasn\'t—" Ron began.',
+    '"You\'ve got—" Harry began.',
+    '"Do you need—" Harry started.',
+    'Perry shifted beside her. "Well, you\'re obviously—".',
 ]
 
 
 @pytest.mark.parametrize(
     "line",
-    ["* * *", "***", "#", "~~~", "⁂", "• • •", "· · ·", "-----.", "— — —", "– –", "___", "===",
-     "  *  *  *  ", "* * *."],
+    [
+        "* * *",
+        "***",
+        "#",
+        "~~~",
+        "⁂",
+        "• • •",
+        "· · ·",
+        "-----.",
+        "— — —",
+        "– –",
+        "___",
+        "===",
+        "  *  *  *  ",
+        "* * *.",
+    ],
 )
 def test_ornament_lines_are_separators(line):
     assert is_separator_line(line)
@@ -66,7 +80,7 @@ def test_heading_style_lines(line):
         "Harry.",
         "The sound came again.",
         # Dialogue, with a spaced dash or none.
-        "\"Wait — please\"",
+        '"Wait — please"',
         "'Three days later'",
         "“Saturday — Anna”",
         # Sentence punctuation inside, or another terminal mark.
@@ -91,7 +105,9 @@ def test_lines_that_are_not_headings(line):
 
 
 def test_twelve_words_is_the_longest_heading():
-    assert is_scene_heading_line("One two three four five six seven eight nine ten eleven — Twelve.")
+    assert is_scene_heading_line(
+        "One two three four five six seven eight nine ten eleven — Twelve."
+    )
 
 
 # Ordinary prose with a spaced dash: a dash that continues the clause, not a heading.

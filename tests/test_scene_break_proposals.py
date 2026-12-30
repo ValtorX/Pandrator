@@ -22,10 +22,11 @@ import pytest
 from sqlalchemy import select
 
 from pandrator.logic.scene_breaks import SceneRow, detect_scene_breaks
-from pandrator.web import models as m
-from pandrator.web.jobs import Worker
-from pandrator.web.scene_break_openapi import SceneBreakApplyResult, SceneBreakPreview
-from pandrator.web.scene_break_proposals import (
+from pandrator.web.cast.scene_break_rows import MarkedRow
+from pandrator.web.db import models as m
+from pandrator.web.jobs.jobs import Worker
+from pandrator.web.plans.scene_break_openapi import SceneBreakApplyResult, SceneBreakPreview
+from pandrator.web.plans.scene_break_proposals import (
     NO_PROVIDER_MESSAGE,
     PROPOSALS_CHANGED_MESSAGE,
     PROPOSE_JOB_KIND,
@@ -38,7 +39,6 @@ from pandrator.web.scene_break_proposals import (
     resolve_range,
     run_scene_break_proposals,
 )
-from pandrator.web.scene_break_rows import MarkedRow
 from tests.test_playlist_pause_projection import _assemble, _book, _pauses
 from tests.test_scene_break_marks import (
     BREAKS,
@@ -113,7 +113,9 @@ def stubbed(side_effect):
     """The configured provider and the model, both stubbed; yields the model's mock."""
 
     with (
-        patch("pandrator.web.provider_settings.build_llm_settings", side_effect=_settings),
+        patch(
+            "pandrator.web.providers.provider_settings.build_llm_settings", side_effect=_settings
+        ),
         patch(
             "pandrator.logic.llm_handler.chat_completion_with_metadata", side_effect=side_effect
         ) as model,
@@ -203,9 +205,7 @@ def test_asking_queues_a_job_and_writes_nothing_then_the_preview_lists_the_propo
         assert job.status == "succeeded", job.error_message
         assert job.session_id == book["session_id"]
         result = job.result_json
-        usage = list(
-            session.scalars(select(m.UsageEvent).where(m.UsageEvent.job_id == job_id))
-        )
+        usage = list(session.scalars(select(m.UsageEvent).where(m.UsageEvent.job_id == job_id)))
         stored = json.dumps([job.payload_json, result], ensure_ascii=False)
     assert result["plan_revision_id"] == book["revision_id"]
     assert result["model"] == "local/test"
@@ -359,11 +359,15 @@ def test_apply_refuses_every_proposal_that_is_not_current_and_acceptable(book):
         refused(accept(book, listed, [3, index]))
     refused(accept(book, listed, [0]))
     # A job that is not the session's, not a proposal job or not finished.
-    other = book["client"].post(
-        "/api/v1/sessions",
-        json={"name": "Another book", "workflow_kind": "audiobook"},
-        headers=book["headers"],
-    ).get_json()["id"]
+    other = (
+        book["client"]
+        .post(
+            "/api/v1/sessions",
+            json={"name": "Another book", "workflow_kind": "audiobook"},
+            headers=book["headers"],
+        )
+        .get_json()["id"]
+    )
     with book["services"]["database"].session() as session:
         foreign = m.Job(
             kind=PROPOSE_JOB_KIND,
@@ -389,9 +393,7 @@ def test_apply_refuses_every_proposal_that_is_not_current_and_acceptable(book):
             )
         )
         session.flush()
-        wrong_kind = session.scalar(
-            select(m.Job.id).where(m.Job.kind == "speech.performance")
-        )
+        wrong_kind = session.scalar(select(m.Job.id).where(m.Job.kind == "speech.performance"))
     for bad_id in (foreign_id, wrong_kind, "no-such-job"):
         refused(
             book["client"].post(
@@ -462,8 +464,9 @@ def test_proposals_belong_to_the_plan_revision_they_were_made_on(book):
     # A job queued on the old revision fails rather than proposing on the new one.
     with book["services"]["database"].session() as session:
         payload = dict(session.get(m.Job, job_id).payload_json)
-    with stubbed(_llm(CHOSEN)), pytest.raises(
-        ValueError, match="Ask for scene-break proposals again"
+    with (
+        stubbed(_llm(CHOSEN)),
+        pytest.raises(ValueError, match="Ask for scene-break proposals again"),
     ):
         run_scene_break_proposals(
             book["services"]["workflow_handlers"], payload, lambda *_a: None, threading.Event()
@@ -474,7 +477,9 @@ def test_the_provider_is_checked_before_a_job_is_queued(book):
     def unconfigured(*_args, **_kwargs):
         raise ValueError("Configure an enabled LLM provider and select a default model.")
 
-    with patch("pandrator.web.provider_settings.build_llm_settings", side_effect=unconfigured):
+    with patch(
+        "pandrator.web.providers.provider_settings.build_llm_settings", side_effect=unconfigured
+    ):
         response = ask(book)
     assert response.status_code == 422, response.get_json()
     error = response.get_json()["error"]
@@ -487,7 +492,7 @@ def test_the_provider_is_checked_before_a_job_is_queued(book):
     def bound(*_args, **_kwargs):
         raise ValueError("This workspace has no credential bound for the provider.")
 
-    with patch("pandrator.web.provider_settings.build_llm_settings", side_effect=bound):
+    with patch("pandrator.web.providers.provider_settings.build_llm_settings", side_effect=bound):
         assert ask(book).get_json()["error"]["message"] == (
             "This workspace has no credential bound for the provider."
         )
@@ -495,7 +500,7 @@ def test_the_provider_is_checked_before_a_job_is_queued(book):
     def silent(*_args, **_kwargs):
         raise ValueError()
 
-    with patch("pandrator.web.provider_settings.build_llm_settings", side_effect=silent):
+    with patch("pandrator.web.providers.provider_settings.build_llm_settings", side_effect=silent):
         assert ask(book).get_json()["error"]["message"] == NO_PROVIDER_MESSAGE
     with book["services"]["database"].session() as session:
         assert session.scalar(select(m.Job.id).where(m.Job.kind == PROPOSE_JOB_KIND)) is None
@@ -628,7 +633,7 @@ def test_a_cancelled_request_stores_no_proposals_and_the_preview_says_so(book):
 
 
 def test_cancelling_through_the_queue_while_the_job_runs_ends_it_canceled(book):
-    from pandrator.web import scene_break_proposals as module
+    from pandrator.web.plans import scene_break_proposals as module
 
     real_batches = module.proposal_batches
     queued = None
@@ -730,7 +735,9 @@ def test_a_chapter_range_limits_what_the_model_reads(case):
         listed = preview(book)
         assert len(calls) == 1
         assert [item["ordinal"] for item in listed["proposals"]] == [5]
-        assert listed["proposal_set"]["first_chapter"] == listed["proposal_set"]["last_chapter"] == 2
+        assert (
+            listed["proposal_set"]["first_chapter"] == listed["proposal_set"]["last_chapter"] == 2
+        )
         assert listed["proposal_set"]["chapter_count"] == 2
         assert listed["proposals"][0]["break_block"]["ordinal"] == 4
         # The whole book is the default.
@@ -790,19 +797,25 @@ def test_batches_hold_about_sixty_rows_with_context_and_cap_a_rows_text():
     assert [batch.first_ordinal for batch in second] == [133]
     assert second[0].request["context_before"] == []
     assert second[0].request["rows"][0] == {
-        "ordinal": 133, "text": "Chapter Two", "kind": "chapter_title"
+        "ordinal": 133,
+        "text": "Chapter Two",
+        "kind": "chapter_title",
     }
     assert reading_rows([_row(0, "cue", "subtitle_cue"), _row(1, "text")]) == [_row(1, "text")]
 
 
 def test_a_batch_also_closes_at_its_character_budget_but_holds_one_row():
-    from pandrator.web.scene_break_proposals import BATCH_CHARS
+    from pandrator.web.plans.scene_break_proposals import BATCH_CHARS
 
     rows = [_row(0, "Chapter One", "chapter_marker")]
     rows += [_row(index, f"{index:04d} " + "w" * 995) for index in range(1, 51)]  # 1000 each
     batches = proposal_batches(rows, 1, 1)
     per_batch = BATCH_CHARS // 1000
-    assert [len(batch.valid) for batch in batches] == [per_batch - 1, per_batch, 50 - 2 * per_batch + 1]
+    assert [len(batch.valid) for batch in batches] == [
+        per_batch - 1,
+        per_batch,
+        50 - 2 * per_batch + 1,
+    ]
     assert all(len(row["text"]) <= 1000 for batch in batches for row in batch.request["rows"])
     # A budget smaller than one row still sends one nameable row a request.
     tiny = proposal_batches(rows, 1, 1, batch_chars=10)
@@ -819,7 +832,9 @@ def test_replies_are_parsed_strictly():
     ) == [(3, ""), (4, "a b")]
     # Duplicates collapse; an over-long reason is capped.
     assert parse_openings(
-        json.dumps({"openings": [{"ordinal": 3, "reason": "r" * 900}, {"ordinal": 3, "reason": "z"}]}),
+        json.dumps(
+            {"openings": [{"ordinal": 3, "reason": "r" * 900}, {"ordinal": 3, "reason": "z"}]}
+        ),
         valid,
     ) == [(3, "r" * 300)]
     for raw in (
@@ -909,8 +924,13 @@ def test_an_older_request_s_proposals_are_refused_and_name_the_latest(book):
     assert refused.status_code == 409, refused.get_json()
     error = refused.get_json()["error"]
     assert error["code"] == "scene_break_proposals_changed"
-    for words in (older, newer, "not the latest", "Preview the scene breaks again",
-                  "latest proposal_set.job_id"):
+    for words in (
+        older,
+        newer,
+        "not the latest",
+        "Preview the scene breaks again",
+        "latest proposal_set.job_id",
+    ):
         assert words in error["message"]
     assert _state(book) == before
     assert _marks(book) == {block_id: {} for block_id in book["segment_ids"]}
@@ -1061,7 +1081,7 @@ def test_malformed_or_non_object_json_on_proposals_is_refused(book):
 
 
 def test_parse_openings_refuses_malformed_and_oversized_ordinal_strings():
-    from pandrator.web.scene_break_proposals import UnusableReply
+    from pandrator.web.plans.scene_break_proposals import UnusableReply
 
     for bad in ("--1", "- 1", "1" * 5000):
         with pytest.raises(UnusableReply):
@@ -1079,7 +1099,7 @@ def test_propose_replays_idempotently_after_provider_removed_and_checks_plan_bef
 
     # Even if the LLM provider is later removed, an idempotent retry replays the 202 response.
     with patch(
-        "pandrator.web.provider_settings.build_llm_settings",
+        "pandrator.web.providers.provider_settings.build_llm_settings",
         side_effect=ValueError(NO_PROVIDER_MESSAGE),
     ):
         replayed = ask(book, key=key)
@@ -1101,7 +1121,7 @@ def test_propose_replays_idempotently_after_provider_removed_and_checks_plan_bef
 def test_proposal_request_schema_rejects_inverted_chapter_range():
     from pydantic import ValidationError
 
-    from pandrator.web.scene_break_openapi import SceneBreakProposalsRequest
+    from pandrator.web.plans.scene_break_openapi import SceneBreakProposalsRequest
 
     with pytest.raises(ValidationError):
         SceneBreakProposalsRequest.model_validate({"first_chapter": 5, "last_chapter": 2})

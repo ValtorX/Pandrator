@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import logging
-import os
 import secrets
 import shutil
 import signal
@@ -26,6 +25,7 @@ from ..context import CancellationSignal, CancellationToken, DirectStartSignal, 
 from ..control_files import detached_process_options
 from ..errors import CancellationRequested
 from ..failures import ServiceFailure, log_last_words
+from ..log_files import limit_log, rotate_log
 from ..models import (
     HealthResult,
     HealthState,
@@ -78,7 +78,6 @@ START_SILENCE_MINUTE_SECONDS = 60.0
 NO_PROBE_SURVIVAL_SECONDS = 2.0
 # After a check of one service fails, wait this long before trying it again.
 CHECK_FAILURE_PAUSE_SECONDS = 5.0
-
 
 
 # Exit statuses Windows programs return, as people find them on the web.
@@ -215,8 +214,7 @@ class ProcessSupervisor:
             for port in spec.ports:
                 if port in occupied:
                     raise ValueError(
-                        f"Services {occupied[port]} and {spec.service_id} both "
-                        f"declare port {port}."
+                        f"Services {occupied[port]} and {spec.service_id} both declare port {port}."
                     )
             self._specs[spec.service_id] = spec
             self._validate_graph()
@@ -280,9 +278,7 @@ class ProcessSupervisor:
     def unregister(self, service_id: str) -> ManagedProcessSpec | None:
         with self._lock:
             if service_id in self._runtime or service_id in self._pending:
-                raise RuntimeError(
-                    f"Cannot unregister active service specification {service_id}."
-                )
+                raise RuntimeError(f"Cannot unregister active service specification {service_id}.")
             previous = self._specs.pop(service_id, None)
             try:
                 self.validate_complete()
@@ -320,8 +316,7 @@ class ProcessSupervisor:
         }
         if unknown:
             raise ValueError(
-                "Managed service dependencies are not registered: "
-                + ", ".join(sorted(unknown))
+                "Managed service dependencies are not registered: " + ", ".join(sorted(unknown))
             )
 
     def _store_stopped_service(self, existing: ManagedService) -> None:
@@ -338,11 +333,7 @@ class ProcessSupervisor:
 
     def _adopt_if_owned(self, spec: ManagedProcessSpec) -> None:
         existing = next(
-            (
-                service
-                for service in self.store.list_services()
-                if service.id == spec.service_id
-            ),
+            (service for service in self.store.list_services() if service.id == spec.service_id),
             None,
         )
         if existing is None:
@@ -432,21 +423,6 @@ class ProcessSupervisor:
                     "by an unrecognized process."
                 )
 
-    @staticmethod
-    def _rotate_log(path: Path, *, maximum_bytes: int = 10 * 1024 * 1024) -> None:
-        try:
-            size = path.stat().st_size
-        except FileNotFoundError:
-            return
-        if size < maximum_bytes:
-            return
-        backup = path.with_suffix(path.suffix + ".1")
-        try:
-            backup.unlink()
-        except FileNotFoundError:
-            pass
-        os.replace(path, backup)
-
     def _service_snapshot(
         self,
         runtime: _RuntimeProcess,
@@ -455,11 +431,7 @@ class ProcessSupervisor:
         desired_running: bool = True,
     ) -> ManagedService:
         port = runtime.spec.ports[0] if runtime.spec.ports else None
-        endpoint = (
-            f"http://127.0.0.1:{port}"
-            if port is not None
-            else None
-        )
+        endpoint = f"http://127.0.0.1:{port}" if port is not None else None
         return ManagedService(
             id=runtime.spec.service_id,
             component_id=runtime.spec.component_id,
@@ -494,13 +466,11 @@ class ProcessSupervisor:
         previous = runtime.last_persisted_service
         now = time.monotonic()
         changed = previous is None or (
-            self._service_persistence_value(previous)
-            != self._service_persistence_value(service)
+            self._service_persistence_value(previous) != self._service_persistence_value(service)
         )
         interval_elapsed = (
             runtime.last_persisted_monotonic is None
-            or now - runtime.last_persisted_monotonic
-            >= self.persistence_interval_seconds
+            or now - runtime.last_persisted_monotonic >= self.persistence_interval_seconds
         )
         if not (force or changed or interval_elapsed):
             return
@@ -715,9 +685,7 @@ class ProcessSupervisor:
         finally:
             if stoppable:
                 with self._starting_lock:
-                    self._starting[:] = [
-                        entry for entry in self._starting if entry[0] is not token
-                    ]
+                    self._starting[:] = [entry for entry in self._starting if entry[0] is not token]
 
     def _start_one(
         self,
@@ -728,9 +696,7 @@ class ProcessSupervisor:
         report: Callable[[str, int], None] | None = None,
         stoppable: bool = True,
     ) -> ManagedService:
-        with self._within_reach_of_stop(
-            spec.service_id, spec.component_id, stoppable
-        ) as local:
+        with self._within_reach_of_stop(spec.service_id, spec.component_id, stoppable) as local:
             return self._start_one_tracked(
                 spec,
                 restart_count=restart_count,
@@ -768,7 +734,7 @@ class ProcessSupervisor:
             raise ServiceFailure(failure) from error
         self._update_server_options(spec)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._rotate_log(log_path)
+        rotate_log(log_path)
         log_handle = log_path.open("ab", buffering=0)
         if cancellation is not None:
             if cancellation.requested:
@@ -889,11 +855,7 @@ class ProcessSupervisor:
             if grew:
                 last_growth_elapsed = elapsed
             name = "Pandrator" if spec.component_id == "pandrator" else spec.label
-            if (
-                sampled
-                and report is not None
-                and written.total >= INSTALLING_REPORT_BYTES
-            ):
+            if sampled and report is not None and written.total >= INSTALLING_REPORT_BYTES:
                 install_detail = (
                     f"{name} is setting itself up at its first start: "
                     f"{written.total / 1e6:,.0f} MB written so far"
@@ -931,10 +893,7 @@ class ProcessSupervisor:
             if process.poll() is not None:
                 exit_code, exit_signal = self._exit_status(process)
                 break
-            if (
-                spec.readiness.kind == "none"
-                and elapsed < NO_PROBE_SURVIVAL_SECONDS
-            ):
+            if spec.readiness.kind == "none" and elapsed < NO_PROBE_SURVIVAL_SECONDS:
                 time.sleep(0.2)
                 continue
             health = probe_health(spec)
@@ -1225,11 +1184,7 @@ class ProcessSupervisor:
             runtime = self._runtime.get(service_id)
             if runtime is None:
                 existing = next(
-                    (
-                        service
-                        for service in self.store.list_services()
-                        if service.id == service_id
-                    ),
+                    (service for service in self.store.list_services() if service.id == service_id),
                     ManagedService(
                         id=service_id,
                         component_id=self._specs.get(
@@ -1393,59 +1348,6 @@ class ProcessSupervisor:
             visit(service_id)
         return tuple(result)
 
-    def service_process_status(self, service_id: str) -> str:
-        """Whether a service runs, will be started again, or has ended.
-
-        Returns ``"running"``, ``"restarting"``, ``"ended"`` or ``"unknown"``.
-        A process registered in the runtime is checked directly, so a process
-        that ended before the monitor noticed still reports ``"restarting"``
-        while its restart policy allows another try and ``"ended"`` once the
-        circuit breaker is open.
-        """
-        with self._lock:
-            runtime = self._runtime.get(service_id)
-            if runtime is not None:
-                try:
-                    process = psutil.Process(runtime.identity.pid)
-                    alive = process.is_running() and abs(
-                        process.create_time() - runtime.identity.create_time
-                    ) <= 0.01
-                except psutil.NoSuchProcess:
-                    alive = False
-                except (psutil.AccessDenied, OSError):
-                    return "running"
-                if alive:
-                    return "running"
-                if runtime.restart_count < runtime.spec.restart.maximum_restarts:
-                    return "restarting"
-                return "ended"
-            if service_id in self._pending:
-                return "restarting"
-            stored = next(
-                (service for service in self.store.list_services() if service.id == service_id),
-                None,
-            )
-            if stored is None:
-                return "unknown"
-            if stored.process is not None:
-                try:
-                    process = psutil.Process(stored.process.pid)
-                    alive = process.is_running() and abs(
-                        process.create_time() - stored.process.create_time
-                    ) <= 0.01
-                except psutil.NoSuchProcess:
-                    alive = False
-                except (psutil.AccessDenied, OSError):
-                    return "running"
-                if alive:
-                    return "running"
-                return "ended"
-            if not stored.desired_running:
-                return "ended"
-            if stored.health is not None and stored.health.state == HealthState.FAILED:
-                return "ended"
-            return "restarting"
-
     def snapshot(self, *, wait_seconds: float = -1) -> list[ManagedService]:
         """The state of every service, asked now.
 
@@ -1469,20 +1371,14 @@ class ProcessSupervisor:
                             id=service_id,
                             component_id=spec.component_id,
                             service_key=service_id,
-                            endpoint=(
-                                f"http://127.0.0.1:{port}"
-                                if port is not None
-                                else None
-                            ),
+                            endpoint=(f"http://127.0.0.1:{port}" if port is not None else None),
                             port=port,
                             health=HealthResult(
                                 state=HealthState.STOPPED,
                                 service_id=service_id,
                             ),
                         )
-                    snapshots.append(
-                        service
-                    )
+                    snapshots.append(service)
                 else:
                     # Probing a silent service again would hold the lock for
                     # its whole timeout; the monitor's last answer will do.
@@ -1499,12 +1395,8 @@ class ProcessSupervisor:
 
     def _component_slot_removal_safe_locked(self, component_id: str) -> bool:
         if any(
-            runtime.spec.component_id == component_id
-            for runtime in self._runtime.values()
-        ) or any(
-            pending.spec.component_id == component_id
-            for pending in self._pending.values()
-        ):
+            runtime.spec.component_id == component_id for runtime in self._runtime.values()
+        ) or any(pending.spec.component_id == component_id for pending in self._pending.values()):
             return False
 
         for service in self.store.list_services():
@@ -1596,6 +1488,7 @@ class ProcessSupervisor:
                         first_error = error
                 else:
                     self._check_retry_until.pop(service_id, None)
+                    limit_log(self._log_path(runtime.spec), runtime.log_handle)
             for service_id in list(self._check_retry_until):
                 if service_id not in self._runtime:
                     self._check_retry_until.pop(service_id, None)
@@ -1642,8 +1535,7 @@ class ProcessSupervisor:
         if (
             not exited
             and runtime.degraded_health is not None
-            and time.monotonic() - runtime.probed_monotonic
-            < DEGRADED_PROBE_SECONDS
+            and time.monotonic() - runtime.probed_monotonic < DEGRADED_PROBE_SECONDS
         ):
             return
         health = (
@@ -1660,10 +1552,7 @@ class ProcessSupervisor:
         if not exited and health.state == HealthState.HEALTHY:
             runtime.health_failures = 0
             runtime.silent_since_at = ""
-            if (
-                now - runtime.started_monotonic
-                >= runtime.spec.restart.stable_after_seconds
-            ):
+            if now - runtime.started_monotonic >= runtime.spec.restart.stable_after_seconds:
                 runtime.restart_count = 0
             self._save_runtime_service(
                 runtime,
@@ -1675,9 +1564,7 @@ class ProcessSupervisor:
             runtime.silent_since_at = datetime.now(timezone.utc).isoformat()
             runtime.silent_seconds = 0.0
         else:
-            runtime.silent_seconds += min(
-                returned - runtime.probed_monotonic, SILENCE_GAP_SECONDS
-            )
+            runtime.silent_seconds += min(returned - runtime.probed_monotonic, SILENCE_GAP_SECONDS)
         runtime.probed_monotonic = returned
         reason = health.message
         if not exited and health.details.get("failure") == "timeout":
@@ -1700,11 +1587,7 @@ class ProcessSupervisor:
                 )
                 return
             reason = f"No answer for {int(runtime.silent_seconds)} seconds."
-        elif (
-            not exited
-            and runtime.health_failures
-            < runtime.spec.restart.health_failure_threshold
-        ):
+        elif not exited and runtime.health_failures < runtime.spec.restart.health_failure_threshold:
             self._save_runtime_service(
                 runtime,
                 self._service_snapshot(runtime, health),

@@ -115,8 +115,9 @@
   onMount(() =>
     invalidationBus.subscribe((change) => {
       if (
-        invalidates(change, 'sources', sessionId) ||
-        invalidates(change, 'jobs', sessionId)
+        !change.progressOnly &&
+        (invalidates(change, 'sources', sessionId) ||
+          invalidates(change, 'jobs', sessionId))
       )
         void load();
     })

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import Mapping
 from functools import lru_cache
@@ -18,12 +17,8 @@ CATALOGUE_ONLY_PACKAGES = {
     "longcat_audiodit2_nar_3_5b_dmdr_f16": (
         "with audio.cpp 0.9.9 it speaks noise in English, while the Q8 version reads well"
     ),
-    "qwen3_tts_0_6b_customvoice_bf16": (
-        "its weights live in a third party's repository"
-    ),
-    "qwen3_tts_0_6b_customvoice_q8_0": (
-        "its weights live in a third party's repository"
-    ),
+    "qwen3_tts_0_6b_customvoice_bf16": ("its weights live in a third party's repository"),
+    "qwen3_tts_0_6b_customvoice_q8_0": ("its weights live in a third party's repository"),
     "yue2_rs_ftw_4_6b_bf16": "its makers replaced it with version 2, which is offered",
     "yue2_rs_ftw_4_6b_q8_0": "its makers replaced it with version 2, which is offered",
 }
@@ -36,13 +31,15 @@ def inventory() -> dict[str, Any]:
     )
 
 
-def _raw_family_metadata(family: str) -> dict[str, Any]:
-    family = {"fish_audio_s2": "fish_audio"}.get(family, family)
-    return next((row for row in inventory()["families"] if row["id"] == family), {})
+@lru_cache(maxsize=1)
+def _families_by_id() -> dict[str, dict[str, Any]]:
+    return {row["id"]: row for row in inventory()["families"]}
 
 
 def family_metadata(family: str) -> dict[str, Any]:
-    return copy.deepcopy(_raw_family_metadata(family))
+    """Return the shared pinned family record; callers must not mutate it."""
+    family = {"fish_audio_s2": "fish_audio"}.get(family, family)
+    return _families_by_id().get(family, {})
 
 
 def family_takes_reference_text(family: str) -> bool:
@@ -57,7 +54,7 @@ def family_takes_reference_text(family: str) -> bool:
     """
     if family == "voxcpm2":
         return True
-    request_options = (_raw_family_metadata(family).get("options") or {}).get("request") or []
+    request_options = (family_metadata(family).get("options") or {}).get("request") or []
     return any(
         isinstance(option, Mapping) and option.get("name") == "reference_text"
         for option in request_options

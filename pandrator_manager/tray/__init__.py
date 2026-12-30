@@ -18,6 +18,7 @@ from typing import NotRequired, TypedDict, TypeVar
 
 import requests
 
+from ..application_work import in_words
 from ..client import ManagerApiError, ManagerClient, ManagerUnavailable
 from ..context import WorkspaceLayout
 from ..desktop import host_process_environment, notify_desktop, open_desktop_url
@@ -81,9 +82,7 @@ def _configure_tray_logging(layout: WorkspaceLayout) -> None:
         )
     except OSError:
         return
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     root.addHandler(handler)
     if root.level == logging.NOTSET or root.level > logging.INFO:
         root.setLevel(logging.INFO)
@@ -93,9 +92,7 @@ def desktop_session_available() -> bool:
     """Whether this computer has a graphical session the tray can use."""
 
     if sys.platform.startswith("linux"):
-        return bool(
-            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-        )
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     return True
 
 
@@ -193,21 +190,17 @@ def launch_tray_background(layout: WorkspaceLayout) -> tuple[bool, str]:
 
 _QUIT_QUESTIONS = {
     "application_busy": (
-        "Pandrator has queued or running work. Quitting stops it.\n\n"
-        "Quit Pandrator anyway?"
+        "Pandrator has queued or running work. Quitting stops it.\n\nQuit Pandrator anyway?"
     ),
     "application_activity_unknown": (
         "Pandrator could not check whether it has queued or running work. "
         "Quitting would stop any it has.\n\nQuit Pandrator anyway?"
     ),
 }
-_QUIT_UNCONFIRMED = (
-    "Pandrator could not confirm the quit. If it is still running, try again."
-)
+_QUIT_UNCONFIRMED = "Pandrator could not confirm the quit. If it is still running, try again."
 _QUIT_MESSAGES = {
     "maintenance_in_progress": (
-        "The Manager is busy starting services or running maintenance. "
-        "Try again in a moment."
+        "The Manager is busy starting services or running maintenance. Try again in a moment."
     ),
     "manager_stopping": "The Manager is already shutting down.",
 }
@@ -345,11 +338,7 @@ class TrayApplication:
         _item=None,
     ) -> None:
         label = next(
-            (
-                item.label
-                for item in self._engine_snapshot.items
-                if item.service_id == service_id
-            ),
+            (item.label for item in self._engine_snapshot.items if item.service_id == service_id),
             service_id,
         )
         self._in_background(
@@ -496,9 +485,7 @@ class TrayApplication:
             self._open_recovery_now()
             return
         open_desktop_url(
-            self._with_reconnect(
-                lambda client: client.launch(idempotency_key=idempotency_key)
-            )
+            self._with_reconnect(lambda client: client.launch(idempotency_key=idempotency_key))
         )
 
     def _in_background(
@@ -524,9 +511,7 @@ class TrayApplication:
                 try:
                     self._open_recovery_now()
                 except Exception as recovery_error:
-                    _LOGGER.warning(
-                        "Desktop tray could not open the Manager: %s", recovery_error
-                    )
+                    _LOGGER.warning("Desktop tray could not open the Manager: %s", recovery_error)
             finally:
                 with self._busy_guard:
                     self._busy.discard(service)
@@ -549,9 +534,7 @@ class TrayApplication:
                 self.icon.notify(message, title)
                 return
             except Exception as error:
-                _LOGGER.warning(
-                    "Desktop tray could not show a notification: %s", error
-                )
+                _LOGGER.warning("Desktop tray could not show a notification: %s", error)
         notify_desktop(title, message)
 
     def open_recovery(self, _icon=None, _item=None) -> None:
@@ -565,9 +548,7 @@ class TrayApplication:
         idempotency_key = str(uuid.uuid4())
         open_desktop_url(
             self._with_reconnect(
-                lambda client: client.recovery_url(
-                    idempotency_key=idempotency_key
-                )
+                lambda client: client.recovery_url(idempotency_key=idempotency_key)
             )
         )
 
@@ -595,6 +576,18 @@ class TrayApplication:
         )
 
     def _stop_pandrator(self) -> None:
+        work = self._with_reconnect(lambda client: client.running_work())
+        lost = [in_words(item) for item in work if not item.get("pauses")]
+        if lost:
+            # A menu cannot ask, and this would have to be started again.
+            self.notify(
+                "Pandrator is busy",
+                f"{', '.join(lost)}. Stop it in the Manager if this may be broken off.",
+            )
+            self._open_recovery_now()
+            return
+        if work:
+            self.notify("Pandrator is stopping", "It ends after the present passage.")
         idempotency_key = str(uuid.uuid4())
         self._with_reconnect(
             lambda client: client.application(
@@ -691,6 +684,7 @@ class TrayApplication:
             menu=pystray.Menu(self._pystray_menu_items),
         )
         self.icon.run(setup=self._refresh_pystray_menu)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pandrator-tray")

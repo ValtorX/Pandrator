@@ -160,6 +160,8 @@ def _client_with_response(response: _Response) -> ApplicationClient:
         session=_TransportSession([response]),
         local_bootstrap=lambda _target, _session: "csrf",
     )
+
+
 class QuickTranscriptionToolTests(unittest.TestCase):
     def test_language_is_omitted_by_default_but_explicit_auto_is_preserved(self):
         source = Base64TranscriptionSource(
@@ -188,9 +190,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
                 del format, wait_seconds
                 return {"id": transcription_id, "selection": selection}
 
-            def get_transcription_result(
-                self, transcription_id, *, format, offset, limit
-            ):
+            def get_transcription_result(self, transcription_id, *, format, offset, limit):
                 del transcription_id, format, offset, limit
                 return {"content": {"selection": selection}, "selection": selection}
 
@@ -219,9 +219,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
         )
         registry = TargetRegistry(
             [profile],
-            network_policy=NetworkPolicy(
-                lambda _host, _port: ("127.0.0.1",)
-            ),
+            network_policy=NetworkPolicy(lambda _host, _port: ("127.0.0.1",)),
             local_discovery=lambda _profile: ("http://127.0.0.1:8097", "manager"),
         )
         session = _TransportSession()
@@ -250,9 +248,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
             local = transcribe(
                 _runtime(root, local_application),
                 TranscribeInput(
-                    source=LocalFileTranscriptionSource(
-                        root="approved", path="clip.wav"
-                    ),
+                    source=LocalFileTranscriptionSource(root="approved", path="clip.wav"),
                     idempotency_key="transcribe:local",
                     wait_seconds=7,
                     qwen_asr_model="qwen3_asr_1_7b",
@@ -368,9 +364,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
             transcribe(
                 _runtime(root, application),
                 TranscribeInput(
-                    source=LocalFileTranscriptionSource(
-                        root="approved", path="clip.wav"
-                    ),
+                    source=LocalFileTranscriptionSource(root="approved", path="clip.wav"),
                     idempotency_key="transcribe:resume",
                 ),
             )
@@ -387,9 +381,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
                 transcribe(
                     _runtime(root, application),
                     TranscribeInput(
-                        source=LocalFileTranscriptionSource(
-                            root="approved", path="../outside.txt"
-                        ),
+                        source=LocalFileTranscriptionSource(root="approved", path="../outside.txt"),
                         idempotency_key="transcribe:escape",
                     ),
                 )
@@ -401,9 +393,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
                 transcribe(
                     _runtime(root, application),
                     TranscribeInput(
-                        source=LocalFileTranscriptionSource(
-                            root="approved", path="large.wav"
-                        ),
+                        source=LocalFileTranscriptionSource(root="approved", path="large.wav"),
                         idempotency_key="transcribe:large",
                     ),
                 )
@@ -413,9 +403,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
                 transcribe(
                     _runtime(root, application),
                     TranscribeInput(
-                        source=Base64TranscriptionSource(
-                            data="not-base64!", filename="clip.wav"
-                        ),
+                        source=Base64TranscriptionSource(data="not-base64!", filename="clip.wav"),
                         idempotency_key="transcribe:base64",
                     ),
                 )
@@ -431,9 +419,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
                 transcribe(
                     _runtime(root, application),
                     TranscribeInput(
-                        source=LocalFileTranscriptionSource(
-                            root="approved", path="escape.wav"
-                        ),
+                        source=LocalFileTranscriptionSource(root="approved", path="escape.wav"),
                         idempotency_key="transcribe:symlink",
                     ),
                 )
@@ -450,9 +436,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
             )
             get_transcription_result(
                 runtime,
-                GetTranscriptionResultInput(
-                    id="t-1", format="json", offset=10, limit=20
-                ),
+                GetTranscriptionResultInput(id="t-1", format="json", offset=10, limit=20),
             )
             cancel_transcription(runtime, CancelTranscriptionInput(id="t-1"))
             delete_transcription(runtime, DeleteTranscriptionInput(id="t-1"))
@@ -488,9 +472,7 @@ class QuickTranscriptionToolTests(unittest.TestCase):
                 transcribe(
                     _runtime(root, application),
                     TranscribeInput(
-                        source=LocalFileTranscriptionSource(
-                            root="approved", path="clip.txt"
-                        ),
+                        source=LocalFileTranscriptionSource(root="approved", path="clip.txt"),
                         idempotency_key="transcribe:suffix",
                     ),
                 )

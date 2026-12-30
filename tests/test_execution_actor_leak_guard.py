@@ -17,7 +17,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-GENERATED = '''
+GENERATED = """
 import unittest
 
 import pytest
@@ -85,9 +85,9 @@ def test_i_scoped_actor():
 
 def test_j_host_execution_actor(host_execution_actor):
     assert current_execution_actor.get() is not None
-'''
+"""
 
-NO_WEB_IMPORT = '''
+NO_WEB_IMPORT = """
 import sys
 
 
@@ -97,7 +97,7 @@ def test_k_never_imports_the_web_app():
 
 def test_l_still_unimported_after_the_first_test_teardown():
     assert "pandrator.web" not in sys.modules
-'''
+"""
 
 
 Results = dict[str, tuple[set[str], str]]
@@ -117,8 +117,15 @@ def _run(tmp_path: Path, name: str, source: str) -> tuple[int, str, Results]:
     environment.pop("PYTEST_ADDOPTS", None)
     result = subprocess.run(
         [
-            sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider",
-            f"--junitxml={report}", str(tests_dir / name),
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--tb=short",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={report}",
+            str(tests_dir / name),
         ],
         cwd=tmp_path,
         env=environment,

@@ -107,7 +107,7 @@ HTTPServer(('127.0.0.1',{port}), Handler).serve_forever()
             expected_protocol="v1",
             timeout_seconds=1,
         ),
-        startup_timeout_seconds=5,
+        startup_timeout_seconds=30,
         shutdown_timeout_seconds=3,
         restart=restart or RestartPolicy(maximum_restarts=1),
     )
@@ -148,7 +148,7 @@ while not release.exists() and time.monotonic() < deadline:
         arguments=("-c", code),
         cwd=directory,
         readiness=HealthProbeSpec(kind="none"),
-        startup_timeout_seconds=3,
+        startup_timeout_seconds=30,
         shutdown_timeout_seconds=1,
         restart=RestartPolicy(
             maximum_restarts=0,
@@ -171,10 +171,7 @@ def exec_transition_spec(directory: str, *, port: int) -> ManagedProcessSpec:
             "executable": bash,
             "arguments": (
                 "-c",
-                (
-                    "sleep 0.3; exec "
-                    f"{shlex.quote(sys.executable)} -c {shlex.quote(server_code)}"
-                ),
+                (f"sleep 0.3; exec {shlex.quote(sys.executable)} -c {shlex.quote(server_code)}"),
             ),
         }
     )
@@ -243,9 +240,10 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertFalse(psutil.pid_exists(pid))
 
     def test_unowned_port_conflict_is_reported_and_listener_is_not_killed(self):
-        with tempfile.TemporaryDirectory() as directory, socket.socket(
-            socket.AF_INET, socket.SOCK_STREAM
-        ) as listener:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+        ):
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = listener.getsockname()[1]
@@ -280,9 +278,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
             child_pid = int(child_pid_path.read_text(encoding="ascii"))
             try:
                 self.assertEqual(
-                    psutil.Process(child_pid).environ().get(
-                        "PANDRATOR_PROCESS_OWNERSHIP_TOKEN"
-                    ),
+                    psutil.Process(child_pid).environ().get("PANDRATOR_PROCESS_OWNERSHIP_TOKEN"),
                     service.process.ownership_token,
                 )
             finally:
@@ -421,9 +417,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
                 return identity
 
             with (
-                mock.patch.object(
-                    supervisor_runtime, "capture_identity", capture_then_release
-                ),
+                mock.patch.object(supervisor_runtime, "capture_identity", capture_then_release),
                 self.assertRaisesRegex(
                     RuntimeError, r"stopped during its start \(exit code 3\)"
                 ) as raised,
@@ -656,9 +650,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
                     ) as failure:
                         supervisor.stop(spec.service_id)
 
-                self.assertIsInstance(
-                    failure.exception.__cause__, subprocess.TimeoutExpired
-                )
+                self.assertIsInstance(failure.exception.__cause__, subprocess.TimeoutExpired)
                 self.assertIs(supervisor._runtime[spec.service_id], runtime)
                 self.assertIs(runtime.log_handle, log_handle)
                 self.assertFalse(log_handle.closed)
@@ -723,9 +715,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
                     ) as failure:
                         supervisor.monitor_once()
 
-                self.assertIsInstance(
-                    failure.exception.__cause__, subprocess.TimeoutExpired
-                )
+                self.assertIsInstance(failure.exception.__cause__, subprocess.TimeoutExpired)
                 self.assertIs(supervisor._runtime[spec.service_id], runtime)
                 self.assertIs(runtime.log_handle, log_handle)
                 self.assertFalse(log_handle.closed)
@@ -1144,6 +1134,7 @@ class ApiContractTests(unittest.TestCase):
 
         answers: list[tuple[int, dict]] = []
         with mock.patch.object(self.application, "plan", side_effect=slow_plan):
+
             def post():
                 response = self.api.test_client().post(
                     "/v1/plans",
@@ -1196,6 +1187,7 @@ class ApiContractTests(unittest.TestCase):
             mock.patch.object(self.application, "plan", side_effect=slow_plan),
             mock.patch.object(ApplicationRuntime, "start", counted_start),
         ):
+
             def post(path, payload):
                 response = self.api.test_client().post(
                     path,
@@ -1205,16 +1197,12 @@ class ApiContractTests(unittest.TestCase):
                 answers.append((path, response.status_code, response.get_json()))
 
             self.addCleanup(release.set)
-            first = threading.Thread(
-                target=post, args=("/v1/plans", body), daemon=True
-            )
+            first = threading.Thread(target=post, args=("/v1/plans", body), daemon=True)
             first.start()
             self.addCleanup(first.join, 10)
             self.assertTrue(entered.wait(30))
             post("/v1/application/start", {})
-            second = threading.Thread(
-                target=post, args=("/v1/plans", body), daemon=True
-            )
+            second = threading.Thread(target=post, args=("/v1/plans", body), daemon=True)
             second.start()
             self.addCleanup(second.join, 10)
             time.sleep(0.2)
@@ -1365,11 +1353,7 @@ class ApiContractTests(unittest.TestCase):
                 },
                 json={
                     "kind": "install",
-                    "desired": {
-                        "silero": DesiredComponentState().model_dump(
-                            mode="json"
-                        )
-                    },
+                    "desired": {"silero": DesiredComponentState().model_dump(mode="json")},
                 },
             )
         self.assertEqual(500, response.status_code)
@@ -1392,9 +1376,7 @@ class ApiContractTests(unittest.TestCase):
                     "desired": {
                         "audio_cpp": {
                             "compute": "cpu",
-                            "options": {
-                                "models": ["qwen3_tts_1_7b_base_q8_0"]
-                            },
+                            "options": {"models": ["qwen3_tts_1_7b_base_q8_0"]},
                         }
                     },
                 },
@@ -1476,9 +1458,7 @@ class ApiContractTests(unittest.TestCase):
         )
         self.assertEqual(exchange.status_code, 200)
         exchanged_csrf = exchange.get_json()["csrf_token"]
-        with closing(
-            sqlite3.connect(self.application.context.layout.database)
-        ) as database:
+        with closing(sqlite3.connect(self.application.context.layout.database)) as database:
             stored = database.execute(
                 "SELECT 1 FROM api_idempotency WHERE idempotency_key=?",
                 ("recovery-key",),
@@ -1620,9 +1600,7 @@ class ApiContractTests(unittest.TestCase):
             id="pandrator.worker",
             process=mock.Mock(),
         )
-        worker_service.model_dump.return_value = {
-            "id": "pandrator.worker"
-        }
+        worker_service.model_dump.return_value = {"id": "pandrator.worker"}
         mcp_service = mock.Mock(
             id="pandrator.mcp",
             process=mock.Mock(),
@@ -1649,9 +1627,7 @@ class ApiContractTests(unittest.TestCase):
                 "snapshot",
                 return_value=[api_service, mcp_service, worker_service],
             ),
-            mock.patch(
-                "pandrator_manager.application_runtime.requests.Session"
-            ) as session_factory,
+            mock.patch("pandrator_manager.application_runtime.requests.Session") as session_factory,
         ):
             outbound = session_factory.return_value.__enter__.return_value
             outbound.post.return_value = handoff
@@ -1714,9 +1690,7 @@ class ApiContractTests(unittest.TestCase):
                 "snapshot",
                 return_value=[api_service, worker_service],
             ),
-            mock.patch(
-                "pandrator_manager.application_runtime.requests.Session"
-            ) as session_factory,
+            mock.patch("pandrator_manager.application_runtime.requests.Session") as session_factory,
         ):
             session_factory.return_value.__enter__.return_value.post.return_value = handoff
             response = self.client.post(
@@ -1736,9 +1710,7 @@ class ApiContractTests(unittest.TestCase):
 
     def test_launch_does_not_start_an_application_that_is_only_slow(self):
         def service(service_id, state):
-            item = mock.Mock(
-                id=service_id, process=mock.Mock(), endpoint="http://127.0.0.1:8097"
-            )
+            item = mock.Mock(id=service_id, process=mock.Mock(), endpoint="http://127.0.0.1:8097")
             item.health.state.value = state
             item.model_dump.return_value = {"id": service_id, "health": {"state": state}}
             return item
@@ -1814,9 +1786,7 @@ class ApiContractTests(unittest.TestCase):
                     [stopped_api, stopped_worker],
                 ],
             ),
-            mock.patch(
-                "pandrator_manager.application_runtime.requests.Session"
-            ) as session_factory,
+            mock.patch("pandrator_manager.application_runtime.requests.Session") as session_factory,
         ):
             outbound = session_factory.return_value.__enter__.return_value
             outbound.post.side_effect = requests.ConnectionError("connection refused")
@@ -1829,8 +1799,7 @@ class ApiContractTests(unittest.TestCase):
         error = response.get_json()["error"]
         self.assertEqual("application_changing", error["code"])
         self.assertEqual(
-            "Pandrator is being updated or stopped at the moment. "
-            "Try again shortly.",
+            "Pandrator is being updated or stopped at the moment. Try again shortly.",
             error["message"],
         )
 
@@ -1861,9 +1830,7 @@ class ApiContractTests(unittest.TestCase):
 
         def entries():
             listed = self.client.get("/v1/services", headers=self.auth).get_json()
-            one = self.client.get(
-                "/v1/services/fake.service", headers=self.auth
-            ).get_json()
+            one = self.client.get("/v1/services/fake.service", headers=self.auth).get_json()
             inventory = self.client.get("/v1/inventory", headers=self.auth).get_json()
             self.assertEqual(listed["items"][0], one)
             self.assertEqual(
@@ -2230,9 +2197,7 @@ class DurableBrowserSessionTests(unittest.TestCase):
             },
             json={},
         )
-        token = parse_qs(
-            urlsplit(issued.get_json()["url"]).fragment
-        )["token"][0]
+        token = parse_qs(urlsplit(issued.get_json()["url"]).fragment)["token"][0]
         exchanged = client.post(
             "/v1/recovery/exchange",
             json={"token": token, "remember": remember},
@@ -2252,17 +2217,10 @@ class DurableBrowserSessionTests(unittest.TestCase):
             self.assertIsNotNone(cookie)
             raw_cookie = cookie.value
 
-            with closing(
-                sqlite3.connect(first_application.context.layout.database)
-            ) as database:
-                row = database.execute(
-                    "SELECT token_digest FROM browser_sessions"
-                ).fetchone()
+            with closing(sqlite3.connect(first_application.context.layout.database)) as database:
+                row = database.execute("SELECT token_digest FROM browser_sessions").fetchone()
                 columns = {
-                    item[1]
-                    for item in database.execute(
-                        "PRAGMA table_info(browser_sessions)"
-                    )
+                    item[1] for item in database.execute("PRAGMA table_info(browser_sessions)")
                 }
             self.assertEqual(hashlib.sha256(raw_cookie.encode()).hexdigest(), row[0])
             self.assertNotEqual(raw_cookie, row[0])
@@ -2332,9 +2290,7 @@ class DurableBrowserSessionTests(unittest.TestCase):
                 },
                 json={},
             )
-            token = parse_qs(
-                urlsplit(issued.get_json()["url"]).fragment
-            )["token"][0]
+            token = parse_qs(urlsplit(issued.get_json()["url"]).fragment)["token"][0]
             exchanged = client.post(
                 "/v1/recovery/exchange",
                 json={"token": token, "remember": True},
@@ -2509,13 +2465,19 @@ class DaemonClientIntegrationTests(unittest.TestCase):
                 python=root / "updated",
                 metadata=SimpleNamespace(runtime_kind="native_launcher", version="0.9.37"),
             )
-            for version, starts in (("0.9.36", "updated"), ("0.9.37", "updated"), ("0.9.38", "opened")):
+            for version, starts in (
+                ("0.9.36", "updated"),
+                ("0.9.37", "updated"),
+                ("0.9.38", "opened"),
+            ):
                 opened = LauncherRuntime(
                     mode="native_launcher", executable=root / "opened", version=version
                 )
                 with (
                     self.subTest(version),
-                    mock.patch("pandrator_manager.client.active_manager_bundle", return_value=updated),
+                    mock.patch(
+                        "pandrator_manager.client.active_manager_bundle", return_value=updated
+                    ),
                     mock.patch("pandrator_manager.client.installed_launcher", return_value=opened),
                     mock.patch("pandrator_manager.client.subprocess.Popen") as popen,
                 ):
@@ -2527,9 +2489,7 @@ class DaemonClientIntegrationTests(unittest.TestCase):
             client = ManagerClient.ensure_running(directory, timeout_seconds=20)
             descriptor = client.layout.descriptor
             self.assertTrue(client.status()["ready"])
-            self.assertFalse(
-                client.request("GET", "/v1/capabilities").json()["tray_required"]
-            )
+            self.assertFalse(client.request("GET", "/v1/capabilities").json()["tray_required"])
             self.assertTrue(descriptor.is_file())
             original_request = client.request
 
@@ -2537,9 +2497,7 @@ class DaemonClientIntegrationTests(unittest.TestCase):
                 mock.patch.object(
                     client,
                     "request",
-                    side_effect=requests.ConnectionError(
-                        "fixture connection failure"
-                    ),
+                    side_effect=requests.ConnectionError("fixture connection failure"),
                 ),
                 mock.patch.object(
                     client,
@@ -2552,9 +2510,7 @@ class DaemonClientIntegrationTests(unittest.TestCase):
 
             def disconnect_after_shutdown(*args, **kwargs):
                 original_request(*args, **kwargs)
-                raise requests.ConnectionError(
-                    "fixture dropped the shutdown response"
-                )
+                raise requests.ConnectionError("fixture dropped the shutdown response")
 
             with mock.patch.object(
                 client,

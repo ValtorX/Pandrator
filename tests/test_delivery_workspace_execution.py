@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from pandrator.web import models as m
 from pandrator.web.accounts.execution_actor import actor_from_storage, execution_actor_scope
+from pandrator.web.db import models as m
 from tests.test_evidence_access_routes import body, headers
 from tests.test_generation_workspace_execution import case as case
 from tests.test_generation_workspace_execution import design as design
@@ -143,7 +143,7 @@ def assert_kept_assembly(d):
         assert artifact.state == "current"
         assert g.f.services.paths.managed_path(artifact.relative_path).is_file()
     assert g.keep.read_bytes() == b"Earlier output must remain intact"
-    assert not list(g.f.services.paths.sessions.rglob(".delivery-*"))
+    assert not list(g.f.services.paths.sessions.rglob(".work-delivery-*"))
 
 
 def test_http_member_export_worker_publishes_owned_audio_readable_by_peer(delivery_case):
@@ -160,7 +160,7 @@ def test_http_member_export_worker_publishes_owned_audio_readable_by_peer(delive
         g.source["project_id"],
         g.source["id"],
     )
-    assert ".delivery-" not in output.relative_path
+    assert ".work-delivery-" not in output.relative_path
     path = g.f.services.paths.managed_path(output.relative_path)
     peer = g.f.users.bob.get(f"/api/v1/artifacts/{output.id}/content")
     assert peer.status_code == 200 and peer.data == path.read_bytes()
@@ -201,7 +201,7 @@ def test_member_book_subtitle_delivery_persists_cues_and_final_file(delivery_cas
             )
         ).all()
         assert len(cues) == 1
-        assert ".delivery-" not in cues[0].relative_path
+        assert ".work-delivery-" not in cues[0].relative_path
         assert g.f.services.paths.managed_path(cues[0].relative_path).is_file()
     assert_kept_assembly(d)
 
@@ -331,14 +331,14 @@ def test_registered_continuation_keeps_one_lease_through_assembly_and_export(
 
 def test_delivery_revocation_after_assembly_keeps_completed_audio(delivery_case, monkeypatch):
     d = delivery_case
-    export = d.g.handlers.export
+    export = d.g.handlers.delivery.export
 
     def revoke_then_export(payload, progress, cancel_event):
         assert payload["pinned_assembly_artifact_id"]
         revoke_member(d)
         return export(payload, progress, cancel_event)
 
-    monkeypatch.setattr(d.g.handlers, "export", revoke_then_export)
+    monkeypatch.setattr(d.g.handlers.delivery, "export", revoke_then_export)
     assert d.g.worker.run_once()
     job = d.g.f.services.jobs.get(d.queued["id"])
     assert job.status == "failed", job.error_message
@@ -355,7 +355,7 @@ def test_delivery_revocation_after_render_before_writer_keeps_prior_files(
 
     def revoke_after_hash(path, **kwargs):
         prepared = prepare(path, **kwargs)
-        if any(part.startswith(".delivery-") for part in path.parts):
+        if any(part.startswith(".work-delivery-") for part in path.parts):
             assert not reached
             reached.append(path)
             revoke_member(d)

@@ -8,7 +8,6 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import func, select
 
-from pandrator.web import models as m
 from pandrator.web.access.contracts import AccessContext, AccessDenied
 from pandrator.web.accounts.auth_models import UserCredential
 from pandrator.web.accounts.execution_actor import (
@@ -17,6 +16,7 @@ from pandrator.web.accounts.execution_actor import (
     current_execution_actor,
     execution_actor_scope,
 )
+from pandrator.web.db import models as m
 from pandrator.web.projects.models import ProjectMembership
 from tests.test_project_export_bundles import _translation
 from tests.test_project_operation_access import (
@@ -345,8 +345,8 @@ def test_a_stage_that_is_queued_or_running_is_not_run_again(protected_case):
 
 def test_a_continuation_refuses_overlapping_targets_and_aliases(protected_case):
     case = protected_case
-    from pandrator.web.workflow_resolution_types import ResolvedWorkflowStage
-    from pandrator.web.workflows import StageAlreadyRunning
+    from pandrator.web.settings.workflow_resolution_types import ResolvedWorkflowStage
+    from pandrator.web.workflow.workflows import StageAlreadyRunning
 
     def continuation(target, *, workflow_kind="dubbing"):
         payload = {"session_id": case.sid, "settings": {}}
@@ -430,8 +430,8 @@ def test_a_continuation_refuses_overlapping_targets_and_aliases(protected_case):
 
 def test_continuation_and_direct_stage_guard_overlap_bidirectionally(protected_case):
     case = protected_case
-    from pandrator.web.workflow_resolution_types import ResolvedWorkflowStage
-    from pandrator.web.workflows import StageAlreadyRunning
+    from pandrator.web.settings.workflow_resolution_types import ResolvedWorkflowStage
+    from pandrator.web.workflow.workflows import StageAlreadyRunning
 
     workflows = case.services.workflows
 
@@ -508,9 +508,7 @@ def test_read_only_viewer_is_forbidden_from_audio_impact_count_but_keeps_plain_i
                 role="viewer",
             )
         )
-    plain = case.client.get(
-        f"/api/v1/sessions/{case.sid}/stages/translate/impact", headers=headers
-    )
+    plain = case.client.get(f"/api/v1/sessions/{case.sid}/stages/translate/impact", headers=headers)
     assert plain.status_code == 200, plain.get_json()
     audio_off = case.client.get(
         f"/api/v1/sessions/{case.sid}/stages/translate/impact?audio=0", headers=headers

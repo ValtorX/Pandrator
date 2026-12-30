@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
-import tempfile
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -14,6 +13,8 @@ from typing import Callable, Sequence, cast
 
 import regex
 from PIL import ImageFont, features
+
+from pandrator.runtime.work_folders import WorkFolder
 
 from .book_cues import BookCue
 from .book_settings import BOOK_DEFAULTS, validate_book_settings
@@ -132,7 +133,9 @@ def _font_choice(
                 timeout=FONT_SEARCH_SECONDS,
             )
         except (OSError, subprocess.SubprocessError) as error:
-            logger.warning("Fontconfig named no font (%s); a common one is used.", type(error).__name__)
+            logger.warning(
+                "Fontconfig named no font (%s); a common one is used.", type(error).__name__
+            )
         else:
             match = _parse_font_match(result.stdout)
             if match is not None:
@@ -268,9 +271,7 @@ def write_book_ass(
             layout.style,
             "center",
             layout.font_index,
-            ImageFont.truetype(
-                str(layout.font_path), heading_size, index=layout.font_index
-            ),
+            ImageFont.truetype(str(layout.font_path), heading_size, index=layout.font_index),
         )
     for cue in cues:
         start, end = _ass_time(cue.start_ms), _ass_time(cue.end_ms)
@@ -322,7 +323,7 @@ def render_book_video(
     options = {**BOOK_DEFAULTS, **settings}
     if before_io is not None:
         before_io()
-    with tempfile.TemporaryDirectory(prefix=".book-video-", dir=destination.parent) as directory:
+    with WorkFolder("book-video", destination.parent) as directory:
         root = Path(directory)
         ass = root / "passages.ass"
         fonts = root / "fonts"

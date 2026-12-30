@@ -6,17 +6,18 @@ from uuid import UUID
 
 import pytest
 
-from pandrator.web.project_speech_references import (
+from pandrator.web.cast.project_speech_references import (
     normalize_speech_reference_binding,
     speech_reference_selector,
     speech_reference_selector_hash,
 )
-from pandrator.web.projects.copy_speech import (
+from pandrator.web.cast.speech_input_contracts import SpeechInputOwner
+from pandrator.web.project_copy.copy_speech import (
+    SpeechInputGraph,
     freeze_tts_reference,
     remap_tts_reference,
     validate_speech_copy_graph,
 )
-from pandrator.web.speech_input_contracts import SpeechInputOwner
 
 WORKSPACE_ID = str(UUID(int=1))
 PROJECT_ID = str(UUID(int=2))
@@ -149,7 +150,7 @@ def test_freeze_returns_deep_copy_of_valid_retained_reference():
     artifacts, edges = speech_graph()
 
     frozen = freeze_tts_reference(
-        row, EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
+        row, EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
     )
 
     assert frozen == row
@@ -168,7 +169,13 @@ def test_remap_changes_only_session_and_input_ids_and_resets_revision():
     assert remapped["session_id"] == NEW_SESSION_ID
     assert remapped["input_artifact_id"] == NEW_HEADER_ID
     assert remapped["revision"] == 1
-    for field in ("slot_key", "selector_json", "selector_hash", "binding_json", "input_content_hash"):
+    for field in (
+        "slot_key",
+        "selector_json",
+        "selector_hash",
+        "binding_json",
+        "input_content_hash",
+    ):
         assert remapped[field] == row[field]
     assert remapped is not row
     assert remapped["selector_json"] is not row["selector_json"]
@@ -202,9 +209,12 @@ def test_freeze_keeps_null_pin_structurally_valid_but_publication_rejects_it():
     row = reference_row(pin=None)
     artifacts, edges = speech_graph()
 
-    assert freeze_tts_reference(
-        row, EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
-    ) == row
+    assert (
+        freeze_tts_reference(
+            row, EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
+        )
+        == row
+    )
     with pytest.raises(ValueError):
         validate_speech_copy_graph(copy_rows(reference=row))
 
@@ -214,7 +224,9 @@ def test_freeze_rejects_invalid_reference_revision(revision):
     row = reference_row(revision=revision)
     artifacts, edges = speech_graph()
     with pytest.raises(ValueError):
-        freeze_tts_reference(row, EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges)
+        freeze_tts_reference(
+            row, EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
+        )
 
 
 def test_freeze_rejects_row_extra_fields_and_non_tts_slots():
@@ -224,13 +236,14 @@ def test_freeze_rejects_row_extra_fields_and_non_tts_slots():
             {**reference_row(), "created_at": "ignored"},
             EFFECTIVE_TTS,
             owner=OWNER,
-            artifacts=artifacts,
-            edges=edges,
+            graph=SpeechInputGraph(artifacts, edges),
         )
     row = reference_row()
     row["slot_key"] = "cast:narrator"
     with pytest.raises(ValueError):
-        freeze_tts_reference(row, EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges)
+        freeze_tts_reference(
+            row, EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
+        )
 
 
 def test_freeze_rejects_reference_session_outside_owner():
@@ -238,7 +251,9 @@ def test_freeze_rejects_reference_session_outside_owner():
     row["session_id"] = str(UUID(int=9))
     artifacts, edges = speech_graph()
     with pytest.raises(ValueError):
-        freeze_tts_reference(row, EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges)
+        freeze_tts_reference(
+            row, EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
+        )
 
 
 def test_freeze_rejects_selector_hash_mismatch_and_noncanonical_selector_fields():
@@ -248,8 +263,7 @@ def test_freeze_rejects_selector_hash_mismatch_and_noncanonical_selector_fields(
             reference_row(selector_hash="0" * 64),
             EFFECTIVE_TTS,
             owner=OWNER,
-            artifacts=artifacts,
-            edges=edges,
+            graph=SpeechInputGraph(artifacts, edges),
         )
     extra = {**SELECTOR, "secret": "not copied"}
     with pytest.raises(ValueError):
@@ -257,8 +271,7 @@ def test_freeze_rejects_selector_hash_mismatch_and_noncanonical_selector_fields(
             reference_row(selector=extra),
             EFFECTIVE_TTS,
             owner=OWNER,
-            artifacts=artifacts,
-            edges=edges,
+            graph=SpeechInputGraph(artifacts, edges),
         )
 
 
@@ -279,7 +292,7 @@ def test_freeze_rejects_effective_settings_or_noncanonical_binding_mismatch(
     if effective.get("model") != EFFECTIVE_TTS["model"]:
         row["selector_json"] = deepcopy(expected_selector)
     with pytest.raises(ValueError):
-        freeze_tts_reference(row, effective, owner=OWNER, artifacts=artifacts, edges=edges)
+        freeze_tts_reference(row, effective, owner=OWNER, graph=SpeechInputGraph(artifacts, edges))
 
 
 def test_freeze_rejects_binding_extra_fields():
@@ -289,8 +302,7 @@ def test_freeze_rejects_binding_extra_fields():
             reference_row(binding={**BINDING, "voice_id": str(UUID(int=10))}),
             EFFECTIVE_TTS,
             owner=OWNER,
-            artifacts=artifacts,
-            edges=edges,
+            graph=SpeechInputGraph(artifacts, edges),
         )
 
 
@@ -317,12 +329,15 @@ def test_freeze_preserves_managed_voice_alias_without_matching_binding_voice():
             "display_name": "Library title",
         }
     )
-    row = reference_row(selector=selector, selector_hash=speech_reference_selector_hash(selector), binding=binding)
+    row = reference_row(
+        selector=selector, selector_hash=speech_reference_selector_hash(selector), binding=binding
+    )
     artifacts, edges = speech_graph()
 
-    assert freeze_tts_reference(
-        row, effective, owner=OWNER, artifacts=artifacts, edges=edges
-    ) == row
+    assert (
+        freeze_tts_reference(row, effective, owner=OWNER, graph=SpeechInputGraph(artifacts, edges))
+        == row
+    )
 
 
 @pytest.mark.parametrize(
@@ -345,7 +360,7 @@ def test_freeze_rejects_invalid_header_graph_metadata(mutation):
     artifacts[HEADER_ID].update(mutation)
     with pytest.raises(ValueError):
         freeze_tts_reference(
-            reference_row(), EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
+            reference_row(), EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
         )
 
 
@@ -354,13 +369,13 @@ def test_freeze_rejects_missing_or_duplicate_header_projection():
     del artifacts[HEADER_ID]
     with pytest.raises(ValueError):
         freeze_tts_reference(
-            reference_row(), EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
+            reference_row(), EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
         )
     artifacts, edges = speech_graph()
     artifacts["duplicate-audio-key"] = deepcopy(artifacts[AUDIO_ID])
     with pytest.raises(ValueError):
         freeze_tts_reference(
-            reference_row(), EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
+            reference_row(), EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
         )
     duplicate = artifact_row(
         HEADER_ID,
@@ -373,7 +388,7 @@ def test_freeze_rejects_missing_or_duplicate_header_projection():
     artifacts["duplicate-key"] = duplicate
     with pytest.raises(ValueError):
         freeze_tts_reference(
-            reference_row(), EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
+            reference_row(), EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
         )
 
 
@@ -382,11 +397,23 @@ def test_freeze_rejects_missing_or_duplicate_header_projection():
     [
         [],
         [
-            {"parent_artifact_id": AUDIO_ID, "child_artifact_id": HEADER_ID, "relation": "derived_from"}
+            {
+                "parent_artifact_id": AUDIO_ID,
+                "child_artifact_id": HEADER_ID,
+                "relation": "derived_from",
+            }
         ],
         [
-            {"parent_artifact_id": AUDIO_ID, "child_artifact_id": HEADER_ID, "relation": "speech_reference"},
-            {"parent_artifact_id": AUDIO_ID, "child_artifact_id": HEADER_ID, "relation": "speech_reference"},
+            {
+                "parent_artifact_id": AUDIO_ID,
+                "child_artifact_id": HEADER_ID,
+                "relation": "speech_reference",
+            },
+            {
+                "parent_artifact_id": AUDIO_ID,
+                "child_artifact_id": HEADER_ID,
+                "relation": "speech_reference",
+            },
         ],
     ],
 )
@@ -394,7 +421,10 @@ def test_freeze_requires_one_matching_incoming_edge(edges_mutation):
     artifacts, _edges = speech_graph()
     with pytest.raises(ValueError):
         freeze_tts_reference(
-            reference_row(), EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges_mutation
+            reference_row(),
+            EFFECTIVE_TTS,
+            owner=OWNER,
+            graph=SpeechInputGraph(artifacts, edges_mutation),
         )
 
 
@@ -418,7 +448,7 @@ def test_freeze_rejects_invalid_audio_graph_metadata(mutation):
     artifacts[AUDIO_ID].update(mutation)
     with pytest.raises(ValueError):
         freeze_tts_reference(
-            reference_row(), EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
+            reference_row(), EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
         )
 
 
@@ -427,7 +457,7 @@ def test_freeze_rejects_missing_audio_and_owner_mismatch():
     del artifacts[AUDIO_ID]
     with pytest.raises(ValueError):
         freeze_tts_reference(
-            reference_row(), EFFECTIVE_TTS, owner=OWNER, artifacts=artifacts, edges=edges
+            reference_row(), EFFECTIVE_TTS, owner=OWNER, graph=SpeechInputGraph(artifacts, edges)
         )
     artifacts, edges = speech_graph()
     with pytest.raises(ValueError):
@@ -435,8 +465,7 @@ def test_freeze_rejects_missing_audio_and_owner_mismatch():
             reference_row(),
             EFFECTIVE_TTS,
             owner=SpeechInputOwner(WORKSPACE_ID, str(UUID(int=40)), SESSION_ID),
-            artifacts=artifacts,
-            edges=edges,
+            graph=SpeechInputGraph(artifacts, edges),
         )
 
 

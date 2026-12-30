@@ -22,13 +22,17 @@ import psutil
 import pytest
 
 from pandrator.runtime import DataPaths, startup_status
-from pandrator.web import database
-from pandrator.web.database import SCHEMA_HEAD, upgrade_database
+from pandrator.web.db import database
+from pandrator.web.db.database import SCHEMA_HEAD, upgrade_database
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/schema-0089-cast-book.sql.gz"
-STEPS_BETWEEN_0089_AND_HEAD = 20
-KILLED_STEPS = ("0090_revision_block_lists", "0092_block_content_hash", "0093_performance_plan_entries")
+STEPS_BETWEEN_0089_AND_HEAD = 25
+KILLED_STEPS = (
+    "0090_revision_block_lists",
+    "0092_block_content_hash",
+    "0093_performance_plan_entries",
+)
 COUNTED_TABLES = (
     "generation_segments",
     "generation_revision_blocks",
@@ -115,9 +119,7 @@ def bridge_handlers() -> list[str]:
 def subprocess_environment() -> dict[str, str]:
     environment = dict(os.environ)
     inherited = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = (
-        os.pathsep.join([str(ROOT), inherited]) if inherited else str(ROOT)
-    )
+    environment["PYTHONPATH"] = os.pathsep.join([str(ROOT), inherited]) if inherited else str(ROOT)
     environment["PYTHONNOUSERSITE"] = "1"
     return environment
 
@@ -180,8 +182,7 @@ def database_checks(paths: DataPaths) -> dict[str, int]:
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         tables = [
-            name
-            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         ]
         assert [name for name in tables if name.endswith("_0090")] == []
         assert db.execute(
@@ -204,7 +205,11 @@ def test_an_inactive_reporter_writes_nothing(tmp_path: Path) -> None:
     assert startup_status.current() is None
 
     startup_status.report(
-        startup_status.MIGRATING, step="0092_block_content_hash", step_index=3, step_count=5, detail="d"
+        startup_status.MIGRATING,
+        step="0092_block_content_hash",
+        step_index=3,
+        step_count=5,
+        detail="d",
     )
     startup_status.fail("boom")
     startup_status.finish()
@@ -302,9 +307,7 @@ def test_a_record_only_names_a_live_server_of_its_own(tmp_path: Path) -> None:
     paths.startup_status.write_text("not a record", encoding="utf-8")
     assert startup_status.server_preparing(paths) is None
 
-    paths.startup_status.write_text(
-        json.dumps({"schema": 2, "pid": os.getpid()}), encoding="utf-8"
-    )
+    paths.startup_status.write_text(json.dumps({"schema": 2, "pid": os.getpid()}), encoding="utf-8")
     assert startup_status.server_preparing(paths) is None
 
     write_record(paths, phase=startup_status.READY)
@@ -386,6 +389,10 @@ def test_an_upgrade_reports_its_steps_and_its_log(tmp_path: Path, monkeypatch, c
         "0098_artifact_list_indexes",
         "0099_speech_plan_status_indexes",
         "0100_job_quick",
+        "0101_deletion_indexes",
+        "0102_packed_values",
+        "0103_artifact_sizes",
+        "0104_shared_cues",
         "0095_foreign_key_indexes",
         "0096_generation_read_summary_columns",
         "0097_recast_audio_version_segments",
@@ -395,16 +402,15 @@ def test_an_upgrade_reports_its_steps_and_its_log(tmp_path: Path, monkeypatch, c
         "0101_join_artifact_list_indexes",
         "0102_join_speech_plan_status_indexes",
         "0103_join_job_quick",
+        "0105_join_shared_cues",
     ]
     assert indexes == list(range(1, STEPS_BETWEEN_0089_AND_HEAD + 1))
     assert steps
-    assert any(
-        write["detail"] == "Moved the entries of 5 performance plans." for write in writes
-    )
+    assert any(write["detail"] == "Moved the entries of 5 performance plans." for write in writes)
     # The reference check after the last step reads the whole database and
     # says so, instead of leaving the last step standing for minutes.
     assert any(
-        write["step"] == "0103_join_job_quick"
+        write["step"] == "0105_join_shared_cues"
         and write["detail"] == "Checking every reference in the upgraded database."
         for write in writes
     )
@@ -412,8 +418,13 @@ def test_an_upgrade_reports_its_steps_and_its_log(tmp_path: Path, monkeypatch, c
     assert "Running upgrade 0089_job_progress_state -> 0090_revision_block_lists" in errors
     assert "Running upgrade 0093_performance_plan_entries -> 0094_generation_run_takes" in errors
     assert "Running upgrade 0094_generation_run_takes -> 0095_foreign_key_indexes" in errors
-    assert "Running upgrade 0095_foreign_key_indexes -> 0096_generation_read_summary_columns" in errors
-    assert "Running upgrade 0096_generation_read_summary_columns -> 0097_recast_audio_version_segments" in errors
+    assert (
+        "Running upgrade 0095_foreign_key_indexes -> 0096_generation_read_summary_columns" in errors
+    )
+    assert (
+        "Running upgrade 0096_generation_read_summary_columns -> 0097_recast_audio_version_segments"
+        in errors
+    )
     assert "Running upgrade 0094_generation_run_takes -> 0095_revision_attribution" in errors
     assert "Running upgrade 0095_revision_attribution -> 0096_link_submission_note" in errors
     assert "Running upgrade 0096_link_submission_note -> 0097_translation_branch_holds" in errors
@@ -436,9 +447,7 @@ def test_an_upgrade_reports_its_steps_and_its_log(tmp_path: Path, monkeypatch, c
 
 
 @pytest.mark.parametrize("step", KILLED_STEPS)
-def test_a_migration_killed_at_a_step_finishes_on_the_next_start(
-    tmp_path: Path, step: str
-) -> None:
+def test_a_migration_killed_at_a_step_finishes_on_the_next_start(tmp_path: Path, step: str) -> None:
     startup_status._reset()
     baseline = data_folder_with_0089(tmp_path, "baseline")
     completed = run_migrate(baseline)

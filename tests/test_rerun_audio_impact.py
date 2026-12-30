@@ -18,10 +18,10 @@ from unittest import mock
 import pytest
 from sqlalchemy import select
 
-from pandrator.web import models as m
+from pandrator.web.accounts.auth import BootstrapTokenStore
 from pandrator.web.api import create_app
-from pandrator.web.auth import BootstrapTokenStore
-from pandrator.web.workspace_settings import WorkspaceSettingsService
+from pandrator.web.db import models as m
+from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 from tests.web_test_support import prepare_web_test_data_root
 
 TEXT = (

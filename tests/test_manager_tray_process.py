@@ -34,7 +34,8 @@ def test_tray_claim_checks_native_process_birth_time(tmp_path, stale):
     if stale:
         assert claimed == path
         assert json.loads(path.read_text(encoding="ascii")) == {
-            "pid": os.getpid(), "create_time": born,
+            "pid": os.getpid(),
+            "create_time": born,
         }
     else:
         assert claimed is None
@@ -158,9 +159,7 @@ def test_tray_refresh_rediscovers_a_manager_on_another_port_once(tmp_path):
     old = _TrayClient(layout, fail=True)
     fresh = _TrayClient(layout)
     application = tray.TrayApplication(old)
-    with mock.patch.object(
-        tray.ManagerClient, "discover", return_value=fresh
-    ) as discover:
+    with mock.patch.object(tray.ManagerClient, "discover", return_value=fresh) as discover:
         snapshot = application.engine_snapshot()
     discover.assert_called_once_with(layout.workspace)
     assert application.client is fresh
@@ -323,9 +322,7 @@ def test_tray_log_rotates_in_its_own_file(tmp_path):
         assert handler.backupCount == tray._TRAY_LOG_BACKUPS
         logging.getLogger("pandrator_manager.tray").warning("tray logged this")
         handler.flush()
-        assert "tray logged this" in (layout.logs / "tray.log").read_text(
-            encoding="utf-8"
-        )
+        assert "tray logged this" in (layout.logs / "tray.log").read_text(encoding="utf-8")
     finally:
         for handler in list(root.handlers):
             if handler not in before:
@@ -352,6 +349,11 @@ def test_stop_tray_succeeds_when_waiting_for_its_starter_fails(tmp_path):
         stderr=subprocess.DEVNULL,
     )
     try:
+        deadline = time.monotonic() + 30
+        while "tray" not in psutil.Process(process.pid).cmdline():
+            # The system knows a new program a moment before its command line.
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
         (layout.state / "tray.pid").write_text(
             json.dumps(
                 {
@@ -371,12 +373,8 @@ def test_stop_tray_succeeds_when_waiting_for_its_starter_fails(tmp_path):
             raise OSError(24, "Too many open files")
 
         with (
-            mock.patch.object(
-                tray_lifecycle, "_starter", return_value=[mock.Mock()]
-            ),
-            mock.patch.object(
-                tray_lifecycle.psutil, "wait_procs", side_effect=wait
-            ),
+            mock.patch.object(tray_lifecycle, "_starter", return_value=[mock.Mock()]),
+            mock.patch.object(tray_lifecycle.psutil, "wait_procs", side_effect=wait),
             mock.patch.object(tray_lifecycle.logging, "warning") as warning,
         ):
             stopped, reason = tray_lifecycle.stop_tray_background(layout)
@@ -394,36 +392,28 @@ def test_stop_tray_succeeds_when_waiting_for_its_starter_fails(tmp_path):
 def test_cgroup_v1_and_hybrid_systemd_records_name_the_service():
     cases = [
         (
-            "1:name=systemd:/user.slice/user-1000.slice/"
-            "user@1000.service/app.slice/tray.service\n",
+            "1:name=systemd:/user.slice/user-1000.slice/user@1000.service/app.slice/tray.service\n",
             "tray.service",
         ),
         (
-            "1:name=systemd:/slice/legacy.service\n"
-            "0::/slice/unified.service\n",
+            "1:name=systemd:/slice/legacy.service\n0::/slice/unified.service\n",
             "unified.service",
         ),
         (
-            "0::/slice/unified.service\n"
-            "1:name=systemd:/slice/legacy.service\n",
+            "0::/slice/unified.service\n1:name=systemd:/slice/legacy.service\n",
             "unified.service",
         ),
         ("0::/user.slice/session-2.scope\n", None),
     ]
     for content, expected in cases:
-        with mock.patch.object(
-            tray_lifecycle.Path, "read_text", return_value=content
-        ):
+        with mock.patch.object(tray_lifecycle.Path, "read_text", return_value=content):
             assert tray_lifecycle._user_service(1234) == expected
 
 
 def test_tray_ends_with_this_process_accepts_a_v1_service(tmp_path):
     layout = WorkspaceLayout.from_value(tmp_path / "workspace")
     process = mock.Mock(pid=4321)
-    groups = (
-        "1:name=systemd:/user.slice/user-1000.slice/"
-        "user@1000.service/tray.service\n"
-    )
+    groups = "1:name=systemd:/user.slice/user-1000.slice/user@1000.service/tray.service\n"
 
     def read_text(self, encoding=None):
         return groups
@@ -437,9 +427,7 @@ def test_tray_ends_with_this_process_accepts_a_v1_service(tmp_path):
             return_value=(process, "", False),
         ),
         mock.patch.object(tray_lifecycle.Path, "read_text", read_text),
-        mock.patch.object(
-            tray_lifecycle.subprocess, "run", return_value=answer
-        ) as run,
+        mock.patch.object(tray_lifecycle.subprocess, "run", return_value=answer) as run,
     ):
         assert tray_lifecycle.tray_ends_with_this_process(layout) is True
     run.assert_called_once()
@@ -535,6 +523,9 @@ def test_stop_reaches_a_pending_start_and_two_stops_stay_one(tmp_path):
             self.stop_release = threading.Event()
             self.stop_calls = 0
 
+        def running_work(self):
+            return []
+
         def application(self, action=None, *, idempotency_key=None):
             if action is None:
                 return {"installed": True}
@@ -563,16 +554,33 @@ def test_stop_reaches_a_pending_start_and_two_stops_stay_one(tmp_path):
     assert not application._busy
 
 
+@pytest.mark.parametrize("pauses", [True, False])
+def test_the_tray_does_not_break_off_work_without_a_question(tmp_path, pauses):
+    work = {"label": "Export", "project": "Film", "progress": 0.5, "pauses": pauses}
+    client = mock.Mock(layout=WorkspaceLayout.from_value(tmp_path / "workspace"))
+    client.running_work.return_value = [work]
+    application = tray.TrayApplication(client)
+    with (
+        mock.patch.object(application, "notify") as notify,
+        mock.patch.object(application, "_open_recovery_now") as open_manager,
+    ):
+        application._stop_pandrator()
+    if pauses:
+        client.application.assert_called_once()
+        open_manager.assert_not_called()
+        assert "after the present passage" in notify.call_args_list[0].args[1]
+    else:
+        client.application.assert_not_called()
+        open_manager.assert_called_once_with()
+        assert "Export of “Film” (50 %)" in notify.call_args_list[0].args[1]
+
+
 def test_a_thread_that_cannot_start_does_not_leave_the_tray_busy(tmp_path):
     layout = WorkspaceLayout.from_value(tmp_path / "workspace")
     application = tray.TrayApplication(_TrayClient(layout))
-    with mock.patch.object(
-        tray.threading, "Thread", side_effect=RuntimeError("no threads")
-    ):
+    with mock.patch.object(tray.threading, "Thread", side_effect=RuntimeError("no threads")):
         with pytest.raises(RuntimeError, match="no threads"):
-            application._in_background(
-                "failed", lambda: None, service="pandrator"
-            )
+            application._in_background("failed", lambda: None, service="pandrator")
     assert "pandrator" not in application._busy
 
 

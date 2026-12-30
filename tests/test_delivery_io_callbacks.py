@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from pandrator.logic import book_video
-from pandrator.web import soundtrack_export
+from pandrator.web.exports import soundtrack_export
 
 
 @pytest.mark.parametrize("deny_at", [1, 3, 5])
@@ -51,7 +51,7 @@ def test_book_render_denial_prevents_the_next_file_or_process_boundary(
         )
     assert caught.value is denied and len(calls) == deny_at
     command.assert_not_called()
-    assert not list(tmp_path.glob(".book-video-*"))
+    assert not list(tmp_path.glob(".work-book-video-*"))
     assert not (tmp_path / "book.mp4").exists()
     assert font.is_file()
 

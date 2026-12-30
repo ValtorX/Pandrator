@@ -291,6 +291,7 @@ def __getattr__(name: str) -> Any:
         return supported_model_ids()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
 # Public alias matching the naming used by the other native driver.
 # Digests: upstream v0.9.9 release assets, published 2026-12-21 from commit
 # 488cdc6f4b2e16ce01f000c5d93e717e70c0ff76. Portable CPU
@@ -439,8 +440,7 @@ def backend_has_device(payload: Mapping[str, Any] | None, backend: str) -> bool:
         return False
     wanted = str(backend or "").strip().casefold()
     return any(
-        isinstance(item, Mapping)
-        and str(item.get("backend") or "").strip().casefold() == wanted
+        isinstance(item, Mapping) and str(item.get("backend") or "").strip().casefold() == wanted
         for item in devices
     )
 
@@ -537,8 +537,7 @@ def tools_missing(context: ManagerContext, active: Path) -> bool:
     if not tools or not all(host_runs_tools(asset) for asset in tools):
         return False
     return not any(
-        (folder / "audiocpp_cli").is_file()
-        for folder in (active, active / TOOLS_DIRECTORY)
+        (folder / "audiocpp_cli").is_file() for folder in (active, active / TOOLS_DIRECTORY)
     )
 
 

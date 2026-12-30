@@ -60,6 +60,7 @@ import type {
   SourceAsset,
   SourceReferencesPage,
   ArtifactCandidatesPage,
+  ArtifactPage,
   StageArtifactPage,
   StageRerunImpact,
   StageSettingsMismatch,
@@ -892,6 +893,25 @@ export const sessionApi = {
       'post',
       { path: { runId } }
     ),
+  /** The bytes of every project, by its id. */
+  sizes: () =>
+    apiJson<ApiSchema<'ProjectSizes'>>('/project-sizes').then(
+      (answer) => answer.sizes
+    ),
+  space: (sessionId: string) =>
+    apiJson<ApiSchema<'ProjectSpace'>>(`/sessions/${sessionId}/space`),
+  clearSpace: (
+    sessionId: string,
+    kind: ApiSchema<'ProjectSpaceClear'>['kind']
+  ) =>
+    apiJson<ApiSchema<'ProjectSpaceCleared'>>(
+      `/sessions/${sessionId}/space/clear`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind })
+      }
+    ),
   removeOutput: (sessionId: string, artifactId: string) =>
     typedApiJson<
       '/api/v1/sessions/{sessionId}/outputs/{artifactId}',
@@ -1132,6 +1152,16 @@ export const sourceApi = {
     >('/api/v1/sources/{sourceAssetId}/restore', 'post', {
       path: { sourceAssetId: source.id },
       headers: { 'If-Match': `"${source.revision}"` }
+    }),
+  /** Deletes a source in the trash for good, with its file. */
+  purge: (source: SourceAsset) =>
+    typedApiJson<
+      '/api/v1/sources/{sourceAssetId}/purge',
+      'post',
+      ApiSchema<'SourceDeleted'>
+    >('/api/v1/sources/{sourceAssetId}/purge', 'post', {
+      path: { sourceAssetId: source.id },
+      headers: { 'If-Match': `"${source.revision}"` }
     })
 };
 
@@ -1217,7 +1247,7 @@ export const artifactApi = {
     if (options.includeDeleted) query.set('include_deleted', 'true');
     if (options.outputOnly) query.set('output_only', 'true');
     if (options.role) query.set('role', options.role);
-    return typedApiJson<'/api/v1/artifacts', 'get', ItemPage<ArtifactRecord>>(
+    return typedApiJson<'/api/v1/artifacts', 'get', ArtifactPage>(
       '/api/v1/artifacts',
       'get',
       { query }

@@ -24,7 +24,7 @@
   import { appState } from '$lib/app-state.svelte';
   import { apiJson } from '$lib/api';
   import { errorMessage } from '$lib/errors';
-  import { artifactRoleLabel } from '$lib/artifact-display';
+  import { artifactRoleLabel, formatBytes } from '$lib/artifact-display';
   import { WORKFLOW_LABELS } from '$lib/library-display';
   import { languageLabel } from '$lib/language-registry';
   import {
@@ -41,6 +41,7 @@
   import { ProjectFoldersStore } from '$lib/project-folders-store.svelte';
   import ArtifactPreview from '$lib/ArtifactPreview.svelte';
   import NewSessionWizard from '$lib/NewSessionWizard.svelte';
+  import ProjectSpace from '$lib/ProjectSpace.svelte';
   import SessionDeleteDialog from '$lib/SessionDeleteDialog.svelte';
   import ProjectFolders from '$lib/ProjectFolders.svelte';
   import ProjectFolderDialog from '$lib/ProjectFolderDialog.svelte';
@@ -59,7 +60,16 @@
   let request = 0;
   let showTrash = $state(false);
   let expanded = $state('');
-  let artifacts = $state<Record<string, ArtifactRecord[]>>({});
+  let files = $state<
+    Record<
+      string,
+      { items: ArtifactRecord[]; total: number; recordings: number }
+    >
+  >({});
+  let sizes = $state<Record<string, number>>({});
+  let filesLoading = $state('');
+  let filesError = $state('');
+  let reindexing = $state('');
   let error = $state('');
   let preview = $state<ArtifactRecord | null>(null);
   let wizard = $state(false);
@@ -77,6 +87,7 @@
     folders.value.items.find((folder) => folder.id === selectedFolder)
   );
   const allProjects = $derived(libraryProjects(items));
+  const hasSizes = $derived(Object.keys(sizes).length > 0);
   const filtersActive = $derived(
     Boolean(search.trim() || workflowKind || projectStatus)
   );
@@ -89,6 +100,13 @@
         .toLowerCase()
         .includes(search.trim().toLowerCase())
     );
+  }
+  function projectSize(group: LibraryProject) {
+    const parts = new Set([
+      group.sourceId,
+      ...group.versions.map((item) => item.id)
+    ]);
+    return [...parts].reduce((sum, id) => sum + (sizes[id] ?? 0), 0);
   }
   const groups = $derived.by(() => {
     const memberships = folders.value.memberships;
@@ -113,6 +131,7 @@
         if (sort === 'manual' && currentFolder)
           return (positions.get(a.id) ?? 0) - (positions.get(b.id) ?? 0);
         if (sort === 'name') return a.name.localeCompare(b.name);
+        if (sort === 'size') return projectSize(b) - projectSize(a);
         const field = sort === 'created' ? 'created_at' : 'updated_at';
         return (
           Math.max(...b.versions.map((item) => Date.parse(item[field]))) -
@@ -145,6 +164,7 @@
       ]);
       if (current === request) {
         items = sessions.items;
+        void loadSizes();
         retentionEnabled = policy.days !== null;
       }
     } catch (caught) {
@@ -153,12 +173,51 @@
       if (current === request) loading = false;
     }
   }
-  async function expand(id: string) {
+  async function loadSizes() {
+    try {
+      sizes = await sessionApi.sizes();
+    } catch {
+      // The list is complete without them.
+    }
+  }
+  function expand(id: string) {
     expanded = expanded === id ? '' : id;
-    if (expanded && !artifacts[id])
-      artifacts[id] = (
-        await artifactApi.list({ sessionId: id, limit: 200 })
-      ).items;
+    if (expanded) void loadFiles(id);
+  }
+  const FILES = 50;
+  let filesRequest = 0;
+  /** The files of a project, or the next ones; what is shown stays until the answer is there. */
+  async function loadFiles(id: string, more = false) {
+    const current = ++filesRequest;
+    const shown = more ? files[id] : undefined;
+    let known = shown?.items ?? [];
+    filesLoading = id;
+    filesError = '';
+    try {
+      const read = (offset: number, limit: number) =>
+        artifactApi.list({ sessionId: id, limit, offset });
+      let page = await read(known.length, FILES);
+      const seen = new Set(known.map((item) => item.id));
+      if (
+        shown &&
+        (page.total !== shown.total ||
+          page.items.some((item) => seen.has(item.id)))
+      ) {
+        // Files came or went meanwhile, so every place has moved: read from the top.
+        page = await read(0, Math.min(500, known.length + FILES));
+        known = [];
+      }
+      if (current !== filesRequest) return;
+      files[id] = {
+        items: [...known, ...page.items],
+        total: page.total ?? 0,
+        recordings: page.single_recordings ?? 0
+      };
+    } catch (caught) {
+      if (current === filesRequest) filesError = errorMessage(caught);
+    } finally {
+      if (current === filesRequest) filesLoading = '';
+    }
   }
   async function trash(item: SessionRecord) {
     try {
@@ -181,13 +240,18 @@
     }
   }
   async function reindex(item: SessionRecord) {
+    if (reindexing) return;
+    reindexing = item.id;
     try {
       const result = await sessionApi.reindex(item.id);
       error = result.reports.length
         ? `${result.reports.length} artifact issue(s) found.`
         : 'Reindex complete; no artifact problems found.';
+      if (expanded === item.id) await loadFiles(item.id);
     } catch (caught) {
       error = errorMessage(caught);
+    } finally {
+      reindexing = '';
     }
   }
   async function move(group: LibraryProject, direction: number) {
@@ -348,7 +412,9 @@
             >{#if currentFolder}<option value="manual">Course order</option
               >{/if}<option value="updated">Recently updated</option><option
               value="created">Recently created</option
-            ><option value="name">Name</option></select
+            ><option value="name">Name</option>{#if hasSizes}<option
+                value="size">Disk space</option
+              >{/if}</select
           ></label
         >
         <p role="status" class="muted ml-auto py-2 text-xs">
@@ -407,7 +473,11 @@
                 <p class="muted mt-1 text-xs">
                   {nested
                     ? `${languageLabel(group.source?.source_language || group.versions[0].source_language)} source · ${group.versions.length} language version${group.versions.length === 1 ? '' : 's'}`
-                    : `${WORKFLOW_LABELS[group.versions[0].workflow_kind]} · ${projectActivity(group.versions[0], appState.jobs)} · Updated ${new Date(group.versions[0].updated_at).toLocaleString()}`}
+                    : `${WORKFLOW_LABELS[group.versions[0].workflow_kind]} · ${projectActivity(group.versions[0], appState.jobs)} · Updated ${new Date(group.versions[0].updated_at).toLocaleString()}`}{projectSize(
+                    group
+                  )
+                    ? ` · ${formatBytes(projectSize(group))}`
+                    : ''}
                 </p>
                 {#if nested}<p class="muted mt-2 text-xs">
                     {group.versions.map(versionLanguageLabel).join(' · ')}
@@ -450,12 +520,22 @@
                     >
                       <button
                         class="flex w-full items-center gap-2 rounded-lg p-2 text-left text-xs"
+                        disabled={Boolean(reindexing)}
                         onclick={() => reindex(group.source!)}
-                        ><RefreshCw size={15} />Reindex shared files</button
+                        ><RefreshCw size={15} />{reindexing === group.source.id
+                          ? 'Reindexing…'
+                          : 'Reindex shared files'}</button
                       >{#if group.source.trashed_at}<button
                           class="flex w-full items-center gap-2 rounded-lg p-2 text-left text-xs"
                           onclick={() => restore(group.source!)}
                           ><ArchiveRestore size={15} />Restore shared source</button
+                        ><button
+                          class="flex w-full items-center gap-2 rounded-lg p-2 text-left text-xs text-[var(--danger)]"
+                          onclick={() => (deleteTarget = group.source!)}
+                          ><Trash2 size={15} />{group.source.status ===
+                          'purging'
+                            ? 'Retry deletion'
+                            : 'Delete permanently'}</button
                         >{:else}<button
                           class="flex w-full items-center gap-2 rounded-lg p-2 text-left text-xs text-[var(--danger)]"
                           onclick={() => trash(group.source!)}
@@ -593,9 +673,15 @@
 {#snippet itemActions(item: SessionRecord, sharedOwner: boolean)}
   <button
     onclick={() => reindex(item)}
+    disabled={Boolean(reindexing)}
+    aria-busy={reindexing === item.id}
     title="Reindex artifacts"
     aria-label={`Reindex files for ${item.name}`}
-    class="tool"><RefreshCw size={16} /></button
+    class="tool"
+    ><RefreshCw
+      size={16}
+      class={reindexing === item.id ? 'animate-spin' : ''}
+    /></button
   >
   {#if !sharedOwner}
     {#if item.status === 'trashed' || item.status === 'purging'}{#if item.status !== 'purging'}<button
@@ -625,10 +711,20 @@
 {/snippet}
 
 {#snippet artifactList(item: SessionRecord)}
+  {@const shown = files[item.id]}
   <div class="mt-3 border-t border-[var(--line)] bg-[var(--paper)] p-3">
+    <div class="mb-4">
+      <ProjectSpace
+        sessionId={item.id}
+        onchange={(bytes) => {
+          sizes[item.id] = bytes;
+          void loadFiles(item.id);
+        }}
+      />
+    </div>
     <div class="section-label mb-3">Artifacts</div>
     <div class="grid gap-2 md:grid-cols-2">
-      {#each artifacts[item.id] ?? [] as artifact}<button
+      {#each shown?.items ?? [] as artifact (artifact.id)}<button
           onclick={() => (preview = artifact)}
           class="flex min-w-0 items-center gap-3 rounded-xl border border-[var(--line)] p-3 text-left"
           >{#if artifact.kind === 'audio'}<FileAudio
@@ -643,8 +739,40 @@
               {artifact.relative_path} · {artifact.state}
             </div>
           </div></button
-        >{:else}<p class="muted text-sm">No registered artifacts.</p>{/each}
+        >{:else}{#if shown && !shown.recordings}<p class="muted text-sm">
+            No registered artifacts.
+          </p>{/if}{/each}
     </div>
+    {#if filesLoading === item.id && !shown}<p
+        class="muted text-sm"
+        role="status"
+      >
+        Loading the files of this project…
+      </p>{/if}
+    {#if filesError}<div
+        class="mt-3 flex flex-wrap items-center gap-3 text-sm"
+        role="alert"
+      >
+        <span class="text-[var(--danger)]">{filesError}</span><button
+          class="btn"
+          onclick={() => loadFiles(item.id)}>Try again</button
+        >
+      </div>{/if}
+    {#if shown?.recordings}<p class="muted mt-3 text-sm">
+        {shown.recordings === 1
+          ? 'One recording of a single passage is'
+          : `${shown.recordings.toLocaleString()} recordings of single passages are`}
+        not listed here.
+        <a class="underline" href={`/sessions/${item.id}/generation`}
+          >Open Generation</a
+        >
+      </p>{/if}
+    {#if shown && shown.items.length < shown.total}<button
+        class="btn btn-secondary mt-3"
+        disabled={filesLoading === item.id}
+        onclick={() => loadFiles(item.id, true)}
+        >Load more ({shown.items.length} of {shown.total.toLocaleString()})</button
+      >{/if}
   </div>
 {/snippet}
 

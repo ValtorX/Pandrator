@@ -54,9 +54,7 @@ def _long_crisp_json(seconds=240):
             {
                 "offsets": {"from": start, "to": end},
                 "text": f"segment at {start}",
-                "words": [
-                    {"text": f"segment at {start}", "offsets": {"from": start, "to": end}}
-                ],
+                "words": [{"text": f"segment at {start}", "offsets": {"from": start, "to": end}}],
             }
         )
     return {
@@ -166,16 +164,10 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 "crispasr_vad_model": "silero",
                 "crispasr_cache_dir": cache_dir,
             }
-            opener = Mock(
-                side_effect=AssertionError("Linux cache hit must not download")
-            )
+            opener = Mock(side_effect=AssertionError("Linux cache hit must not download"))
             with patch.object(crispasr.platform, "system", return_value="Linux"):
-                resolved_model = crispasr._prefetch_windows_model(
-                    settings, opener=opener
-                )
-                resolved_vad = crispasr._prefetch_windows_vad_model(
-                    settings, opener=opener
-                )
+                resolved_model = crispasr._prefetch_windows_model(settings, opener=opener)
+                resolved_vad = crispasr._prefetch_windows_vad_model(settings, opener=opener)
 
             command = crispasr.build_command(
                 "audio.wav",
@@ -189,9 +181,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
         self.assertEqual(resolved_model, model_path)
         self.assertEqual(resolved_vad, vad_model_path)
         self.assertEqual(command[command.index("-m") + 1], str(model_path))
-        self.assertEqual(
-            command[command.index("--vad-model") + 1], str(vad_model_path)
-        )
+        self.assertEqual(command[command.index("--vad-model") + 1], str(vad_model_path))
         self.assertNotIn("--hf-repo", command)
         opener.assert_not_called()
 
@@ -207,16 +197,10 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 "crispasr_vad_model": "silero",
                 "crispasr_cache_dir": cache_dir,
             }
-            opener = Mock(
-                side_effect=AssertionError("Linux cache miss must not download")
-            )
+            opener = Mock(side_effect=AssertionError("Linux cache miss must not download"))
             with patch.object(crispasr.platform, "system", return_value="Linux"):
-                model_path = crispasr._prefetch_windows_model(
-                    settings, opener=opener
-                )
-                vad_model_path = crispasr._prefetch_windows_vad_model(
-                    settings, opener=opener
-                )
+                model_path = crispasr._prefetch_windows_model(settings, opener=opener)
+                vad_model_path = crispasr._prefetch_windows_vad_model(settings, opener=opener)
 
             command = crispasr.build_command(
                 "audio.wav",
@@ -324,9 +308,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 return NO_SPEECH_FOUND
             output_base = Path(command[command.index("-of") + 1])
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
-            Path(f"{output_base}.json").write_text(
-                json.dumps(_crisp_json()), encoding="utf-8"
-            )
+            Path(f"{output_base}.json").write_text(json.dumps(_crisp_json()), encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -403,13 +385,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
 
     def test_legacy_backend_names_migrate_to_crispasr_engines(self):
         self.assertEqual(stt_backends.normalize_stt_backend("whisperx"), "whisper")
-        self.assertEqual(
-            stt_backends.normalize_stt_backend("parakeet_onnx"), "parakeet"
-        )
+        self.assertEqual(stt_backends.normalize_stt_backend("parakeet_onnx"), "parakeet")
         self.assertEqual(crispasr.normalize_engine("parakeet-tdt-0.6b-v3"), "parakeet")
-        self.assertEqual(
-            crispasr.normalize_engine("moss-transcribe-diarize-0.9b"), "moss"
-        )
+        self.assertEqual(crispasr.normalize_engine("moss-transcribe-diarize-0.9b"), "moss")
 
     def test_moss_command_uses_native_diarization_long_energy_chunks_and_q8(self):
         command = crispasr.build_command(
@@ -494,9 +472,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
         self.assertEqual(command[command.index("--device") + 1], "1")
         self.assertEqual(command[command.index("-l") + 1], "pl")
         self.assertEqual(command[command.index("--vad-threshold") + 1], "0.42")
-        self.assertEqual(
-            command[command.index("--vad-min-silence-duration-ms") + 1], "450"
-        )
+        self.assertEqual(command[command.index("--vad-min-silence-duration-ms") + 1], "450")
 
     def test_parakeet_command_pins_unquantized_v3_and_native_timing(self):
         command = crispasr.build_command(
@@ -510,9 +486,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             executable="crispasr-test",
         )
 
-        self.assertIn(
-            "cstr/parakeet-tdt-0.6b-v3-GGUF:parakeet-tdt-0.6b-v3.gguf", command
-        )
+        self.assertIn("cstr/parakeet-tdt-0.6b-v3-GGUF:parakeet-tdt-0.6b-v3.gguf", command)
         self.assertNotIn("q4", " ".join(command).lower())
         self.assertNotIn("-dtw", command)
         self.assertNotIn("--gpu-backend", command)
@@ -544,9 +518,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
         self.assertEqual(parakeet[parakeet.index("--threads") + 1], "6")
         self.assertEqual(parakeet[parakeet.index("--chunk-seconds") + 1], "120")
         self.assertEqual(parakeet[parakeet.index("--chunk-overlap") + 1], "2.5")
-        self.assertEqual(
-            parakeet[parakeet.index("--hotwords") + 1], "Pandrator,CrispASR"
-        )
+        self.assertEqual(parakeet[parakeet.index("--hotwords") + 1], "Pandrator,CrispASR")
         self.assertEqual(parakeet[parakeet.index("--lid-backend") + 1], "ecapa")
         self.assertEqual(parakeet[parakeet.index("--beam-size") + 1], "4")
         self.assertEqual(parakeet[parakeet.index("--parakeet-decoder") + 1], "maes")
@@ -603,9 +575,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     },
                     executable="crispasr-test",
                 )
-                self.assertEqual(
-                    keyword, command[command.index("--vad-model") + 1]
-                )
+                self.assertEqual(keyword, command[command.index("--vad-model") + 1])
 
     def test_unsupported_quantization_falls_back_to_engine_f16(self):
         command = crispasr.build_command(
@@ -633,12 +603,8 @@ class CrispASRTranscriptionTests(unittest.TestCase):
         )
 
         self.assertEqual(command[command.index("--vad-threshold") + 1], "0.0")
-        self.assertEqual(
-            command[command.index("--vad-min-speech-duration-ms") + 1], "0"
-        )
-        self.assertEqual(
-            command[command.index("--vad-min-silence-duration-ms") + 1], "0"
-        )
+        self.assertEqual(command[command.index("--vad-min-speech-duration-ms") + 1], "0")
+        self.assertEqual(command[command.index("--vad-min-silence-duration-ms") + 1], "0")
         self.assertEqual(command[command.index("--vad-speech-pad-ms") + 1], "0")
 
     def test_phrase_hints_go_to_whisper_prompt_and_qwen_hotwords(self):
@@ -689,8 +655,16 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     "text": "(speaker 2) First line.",
                     "speaker": "(speaker 2)",
                     "words": [
-                        {"text": "First", "offsets": {"from": 0, "to": 400}, "speaker": "(speaker 2)"},
-                        {"text": "line.", "offsets": {"from": 400, "to": 1000}, "speaker": "(speaker 2)"},
+                        {
+                            "text": "First",
+                            "offsets": {"from": 0, "to": 400},
+                            "speaker": "(speaker 2)",
+                        },
+                        {
+                            "text": "line.",
+                            "offsets": {"from": 400, "to": 1000},
+                            "speaker": "(speaker 2)",
+                        },
                     ],
                 },
                 {
@@ -698,8 +672,16 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     "text": "Second line.",
                     "speaker": "(speaker 0)",
                     "words": [
-                        {"text": "Second", "offsets": {"from": 1000, "to": 1500}, "speaker": "(speaker 0)"},
-                        {"text": "line.", "offsets": {"from": 1500, "to": 2000}, "speaker": "(speaker ?)"},
+                        {
+                            "text": "Second",
+                            "offsets": {"from": 1000, "to": 1500},
+                            "speaker": "(speaker 0)",
+                        },
+                        {
+                            "text": "line.",
+                            "offsets": {"from": 1500, "to": 2000},
+                            "speaker": "(speaker ?)",
+                        },
                     ],
                 },
                 {
@@ -788,17 +770,11 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 executable="crispasr-test",
                 run_func=fake_run,
             )
-            metadata = json.loads(
-                Path(result.word_timestamps_path).read_text(encoding="utf-8")
-            )
+            metadata = json.loads(Path(result.word_timestamps_path).read_text(encoding="utf-8"))
             self.assertEqual(metadata["metadata"]["diarization_method"], "foxnose")
             self.assertEqual(metadata["crispasr"]["diarization_method"], "foxnose")
-            self.assertEqual(
-                metadata["transcription"][0]["speaker"], "(speaker 1)"
-            )
-            self.assertEqual(
-                metadata["transcription"][0]["words"][0]["speaker"], "(speaker 1)"
-            )
+            self.assertEqual(metadata["transcription"][0]["speaker"], "(speaker 1)")
+            self.assertEqual(metadata["transcription"][0]["words"][0]["speaker"], "(speaker 1)")
             self.assertTrue(
                 Path(result.srt_path).read_text(encoding="utf-8").strip().endswith("Hello")
             )
@@ -819,9 +795,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(
-                crispasr.CrispASRError, "did not return word timestamps"
-            ):
+            with self.assertRaisesRegex(crispasr.CrispASRError, "did not return word timestamps"):
                 crispasr._validate_word_timestamps(metadata)
             crispasr._validate_word_timestamps(metadata, require_words=False)
 
@@ -901,19 +875,13 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 executable="crispasr-test",
                 run_func=fake_align,
             )
-            result = json.loads(metadata.read_text(encoding="utf-8"))["transcription"][
-                0
-            ]
+            result = json.loads(metadata.read_text(encoding="utf-8"))["transcription"][0]
 
         self.assertEqual(result["id"], "moss-1")
-        self.assertEqual(
-            [word["text"] for word in result["words"]], ["Hello", "there."]
-        )
+        self.assertEqual([word["text"] for word in result["words"]], ["Hello", "there."])
         self.assertEqual(result["words"][0]["offsets"], {"from": 1100, "to": 1400})
         self.assertEqual(result["words"][1]["offsets"], {"from": 1500, "to": 1900})
-        self.assertTrue(
-            all(word["speaker"] == "(Speaker 2)" for word in result["words"])
-        )
+        self.assertTrue(all(word["speaker"] == "(Speaker 2)" for word in result["words"]))
 
     def test_runtime_probe_reports_compiled_compute_backends(self):
         version_output = """=== build info ===
@@ -922,12 +890,8 @@ class CrispASRTranscriptionTests(unittest.TestCase):
 """
         result = stt_backends.probe_crispasr_runtime(
             environ={"CRISPASR_EXECUTABLE": "C:/tools/crispasr.exe"},
-            path_exists=lambda path: (
-                str(path).replace("\\", "/") == "C:/tools/crispasr.exe"
-            ),
-            run_func=lambda *_args, **_kwargs: SimpleNamespace(
-                stdout=version_output, stderr=""
-            ),
+            path_exists=lambda path: str(path).replace("\\", "/") == "C:/tools/crispasr.exe",
+            run_func=lambda *_args, **_kwargs: SimpleNamespace(stdout=version_output, stderr=""),
         )
 
         self.assertTrue(result.installed)
@@ -947,9 +911,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 return NO_SPEECH_FOUND
             output_base = Path(command[command.index("-of") + 1])
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
-            Path(f"{output_base}.json").write_text(
-                json.dumps(_crisp_json()), encoding="utf-8"
-            )
+            Path(f"{output_base}.json").write_text(json.dumps(_crisp_json()), encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -972,9 +934,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             self.assertEqual(result.compute_backend, "cpu")
             self.assertIn("--vad-export-raw", commands[1])
             self.assertIn("-dtw", commands[2])
-            segments = srt_utils.parse_srt(
-                Path(result.srt_path).read_text(encoding="utf-8")
-            )
+            segments = srt_utils.parse_srt(Path(result.srt_path).read_text(encoding="utf-8"))
             self.assertEqual(segments[0].text, "Hello friend.")
             self.assertGreaterEqual(segments[0].end_ms - segments[0].start_ms, 833)
 
@@ -995,9 +955,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 return NO_SPEECH_FOUND
             output_base = Path(command[command.index("-of") + 1])
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
-            Path(f"{output_base}.json").write_text(
-                json.dumps(_long_crisp_json()), encoding="utf-8"
-            )
+            Path(f"{output_base}.json").write_text(json.dumps(_long_crisp_json()), encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1016,9 +974,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     "ensure_asset",
                     return_value=Path(temp_dir) / "ggml-tiny.bin",
                 ),
-                self.assertLogs(
-                    "pandrator.logic.dubbing.transcription", level="WARNING"
-                ) as logs,
+                self.assertLogs("pandrator.logic.dubbing.transcription", level="WARNING") as logs,
             ):
                 result = transcription.transcribe_source_file_with_metadata(
                     temp_dir,
@@ -1033,9 +989,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     run_func=fake_run,
                 )
 
-            payload = json.loads(
-                Path(result.word_timestamps_path).read_text(encoding="utf-8")
-            )
+            payload = json.loads(Path(result.word_timestamps_path).read_text(encoding="utf-8"))
             block = payload["metadata"]["language_check"]
             self.assertEqual(len(block["windows"]), 4)
             self.assertEqual(block["languages"], {"pl": 2, "de": 2})
@@ -1043,9 +997,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             self.assertIn("Polish", block["message"])
             self.assertIn("German", block["message"])
             self.assertEqual(result.routing["language_check"], block)
-            self.assertTrue(
-                any("Parts of this recording" in line for line in logs.output)
-            )
+            self.assertTrue(any("Parts of this recording" in line for line in logs.output))
 
     @pytest.mark.usefixtures("host_model_acquisition")
     def test_a_language_check_cut_short_by_its_budget_says_so(self):
@@ -1059,9 +1011,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 return NO_SPEECH_FOUND
             output_base = Path(command[command.index("-of") + 1])
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
-            Path(f"{output_base}.json").write_text(
-                json.dumps(_long_crisp_json()), encoding="utf-8"
-            )
+            Path(f"{output_base}.json").write_text(json.dumps(_long_crisp_json()), encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
         def first_two(_audio, windows, **_kwargs):
@@ -1075,7 +1025,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             # The first detection failed and used up the budget.
             return [stt_language_detection.WindowLanguageDetection(*windows[0])]
 
-        runtime = stt_backends.CrispASRRuntimeStatus(True, "fake-crispasr", "0.8.40", ("cpu",), "ready")
+        runtime = stt_backends.CrispASRRuntimeStatus(
+            True, "fake-crispasr", "0.8.40", ("cpu",), "ready"
+        )
         cases = (
             (first_two, None, 2),
             (first_failed, "language_detection_failed", 3),
@@ -1087,7 +1039,8 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 source.write_bytes(b"normalized-wav")
                 with (
                     patch.object(
-                        stt_language_detection, "prepare_detector",
+                        stt_language_detection,
+                        "prepare_detector",
                         return_value=(runtime, Path(temp_dir) / "ggml-tiny.bin"),
                     ),
                     patch.object(
@@ -1106,9 +1059,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                         source_is_normalized=True,
                         run_func=fake_run,
                     )
-                block = json.loads(
-                    Path(result.word_timestamps_path).read_text(encoding="utf-8")
-                )["metadata"]["language_check"]
+                block = json.loads(Path(result.word_timestamps_path).read_text(encoding="utf-8"))[
+                    "metadata"
+                ]["language_check"]
                 # The windows not reached are counted whatever the outcome.
                 self.assertEqual(block["skipped_windows"], skipped)
                 if reason is None:
@@ -1126,7 +1079,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
         from pandrator.logic.dubbing import stt_language_detection
 
         events = []
-        runtime = stt_backends.CrispASRRuntimeStatus(True, "fake-crispasr", "0.8.40", ("cpu",), "ready")
+        runtime = stt_backends.CrispASRRuntimeStatus(
+            True, "fake-crispasr", "0.8.40", ("cpu",), "ready"
+        )
 
         def fake_run(command, **_kwargs):
             if Path(command[0]).name.lower().startswith("ffmpeg"):
@@ -1137,9 +1092,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             events.append("recognition")
             output_base = Path(command[command.index("-of") + 1])
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
-            Path(f"{output_base}.json").write_text(
-                json.dumps(_long_crisp_json()), encoding="utf-8"
-            )
+            Path(f"{output_base}.json").write_text(json.dumps(_long_crisp_json()), encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
         def prepared(_settings, **kwargs):
@@ -1166,7 +1119,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 source.write_bytes(b"normalized-wav")
                 with (
                     patch.object(stt_language_detection, "prepare_detector", side_effect=prepare),
-                    patch.object(stt_language_detection, "detect_window_languages", side_effect=detect),
+                    patch.object(
+                        stt_language_detection, "detect_window_languages", side_effect=detect
+                    ),
                 ):
                     result = transcription.transcribe_source_file_with_metadata(
                         temp_dir,
@@ -1179,11 +1134,13 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                         },
                         source_is_normalized=True,
                         run_func=fake_run,
-                        progress_callback=lambda _value, detail=None, seen=progress: seen.append(detail),
+                        progress_callback=lambda _value, detail=None, seen=progress: seen.append(
+                            detail
+                        ),
                     )
-                block = json.loads(
-                    Path(result.word_timestamps_path).read_text(encoding="utf-8")
-                )["metadata"]["language_check"]
+                block = json.loads(Path(result.word_timestamps_path).read_text(encoding="utf-8"))[
+                    "metadata"
+                ]["language_check"]
                 if prepare is prepared:
                     # Fetched before recognition, then used as it was.
                     self.assertEqual(
@@ -1211,7 +1168,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
 
         from pandrator.logic.dubbing import stt_language_detection
 
-        runtime = stt_backends.CrispASRRuntimeStatus(True, "fake-crispasr", "0.8.40", ("cpu",), "ready")
+        runtime = stt_backends.CrispASRRuntimeStatus(
+            True, "fake-crispasr", "0.8.40", ("cpu",), "ready"
+        )
 
         def fake_run(command, **_kwargs):
             if Path(command[0]).name.lower().startswith("ffmpeg"):
@@ -1235,7 +1194,8 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     target.setframerate(1000)
                     target.writeframes(b"\x80" * (seconds * 1000))
                 with patch.object(
-                    stt_language_detection, "prepare_detector",
+                    stt_language_detection,
+                    "prepare_detector",
                     return_value=(runtime, Path("prepared.bin")),
                 ) as prepare:
                     result = transcription.transcribe_source_file_with_metadata(
@@ -1265,7 +1225,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
 
         # The detector is ready, so the failure comes from the detection that
         # runs after recognition, whether or not CrispASR is installed here.
-        runtime = stt_backends.CrispASRRuntimeStatus(True, "fake-crispasr", "0.8.40", ("cpu",), "ready")
+        runtime = stt_backends.CrispASRRuntimeStatus(
+            True, "fake-crispasr", "0.8.40", ("cpu",), "ready"
+        )
 
         def fake_run(command, **_kwargs):
             if Path(command[0]).name.lower().startswith("ffmpeg"):
@@ -1275,9 +1237,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 return NO_SPEECH_FOUND
             output_base = Path(command[command.index("-of") + 1])
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
-            Path(f"{output_base}.json").write_text(
-                json.dumps(_long_crisp_json()), encoding="utf-8"
-            )
+            Path(f"{output_base}.json").write_text(json.dumps(_long_crisp_json()), encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1285,7 +1245,8 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             source.write_bytes(b"normalized-wav")
             with (
                 patch.object(
-                    stt_language_detection, "prepare_detector",
+                    stt_language_detection,
+                    "prepare_detector",
                     return_value=(runtime, Path("prepared.bin")),
                 ),
                 patch.object(
@@ -1310,9 +1271,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 )
 
             self.assertTrue(detect.called)
-            payload = json.loads(
-                Path(result.word_timestamps_path).read_text(encoding="utf-8")
-            )
+            payload = json.loads(Path(result.word_timestamps_path).read_text(encoding="utf-8"))
             self.assertEqual(
                 payload["metadata"]["language_check"],
                 {
@@ -1334,9 +1293,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 return NO_SPEECH_FOUND
             output_base = Path(command[command.index("-of") + 1])
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
-            Path(f"{output_base}.json").write_text(
-                json.dumps(_long_crisp_json()), encoding="utf-8"
-            )
+            Path(f"{output_base}.json").write_text(json.dumps(_long_crisp_json()), encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1360,9 +1317,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                     run_func=fake_run,
                 )
 
-            payload = json.loads(
-                Path(result.word_timestamps_path).read_text(encoding="utf-8")
-            )
+            payload = json.loads(Path(result.word_timestamps_path).read_text(encoding="utf-8"))
             self.assertEqual(
                 payload["metadata"]["language_check"],
                 {
@@ -1414,9 +1369,7 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 engine="parakeet",
                 compute_backend="cpu",
             )
-            with patch.object(
-                transcription, "transcribe", return_value=stub
-            ) as native:
+            with patch.object(transcription, "transcribe", return_value=stub) as native:
                 result = transcription.transcribe_source_file_with_metadata(
                     temp_dir,
                     source,
@@ -1508,13 +1461,13 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             self.assertEqual(str(native_srt), result.srt_path)
             self.assertEqual("recognizer-owned subtitle\n", native_srt.read_text())
             self.assertFalse(result.routing["require_word_timestamps"])
-            self.assertEqual(
-                ["transcript_json"], result.routing["metadata_requirements"]
-            )
+            self.assertEqual(["transcript_json"], result.routing["metadata_requirements"])
             metadata = json.loads(words_path.read_text(encoding="utf-8"))["metadata"]
             self.assertEqual("qwen3", metadata["stt_routing"]["engine"])
             self.assertFalse(metadata["stt_routing"]["require_word_timestamps"])
-            self.assertEqual("bs_roformer", metadata["vocal_isolation"]["transcription_vocal_isolation"])
+            self.assertEqual(
+                "bs_roformer", metadata["vocal_isolation"]["transcription_vocal_isolation"]
+            )
             isolation_metadata = metadata["vocal_isolation"]
             for key in (
                 "model_id",
@@ -1672,8 +1625,9 @@ class CrispASRTranscriptionTests(unittest.TestCase):
             Path(f"{output_base}.srt").write_text(SAMPLE_SRT, encoding="utf-8")
             return SimpleNamespace(stdout=b"", stderr=b"")
 
-        with tempfile.TemporaryDirectory() as temp_dir, self.assertRaisesRegex(
-            crispasr.CrispASRError, "both SRT and full JSON"
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            self.assertRaisesRegex(crispasr.CrispASRError, "both SRT and full JSON"),
         ):
             crispasr.transcribe(
                 Path(temp_dir) / "audio.wav",
@@ -1683,7 +1637,6 @@ class CrispASRTranscriptionTests(unittest.TestCase):
                 executable="crispasr-test",
                 run_func=fake_run,
             )
-
 
 
 if __name__ == "__main__":

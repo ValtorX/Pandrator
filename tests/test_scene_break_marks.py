@@ -16,10 +16,10 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from pandrator.web import models as m
-from pandrator.web import plan_blocks
-from pandrator.web.scene_break_marks import CHANGED_MESSAGE, NO_PLAN_MESSAGE
-from pandrator.web.scene_break_openapi import SceneBreakApplyResult, SceneBreakPreview
+from pandrator.web.cast import plan_blocks
+from pandrator.web.db import models as m
+from pandrator.web.plans.scene_break_marks import CHANGED_MESSAGE, NO_PLAN_MESSAGE
+from pandrator.web.plans.scene_break_openapi import SceneBreakApplyResult, SceneBreakPreview
 from tests.test_performance_plans import adopt, create, edit
 from tests.test_playlist_pause_projection import (
     _assemble,
@@ -32,7 +32,7 @@ from tests.test_segment_pause_edit import _block, _state
 
 pytest_plugins = ("tests.test_performance_plans",)
 
-DIALOGUE = "\"You've got—\" Harry began."
+DIALOGUE = '"You\'ve got—" Harry began.'
 SCENE_BOOK = [
     {"text": "Chapter One", "node_kind": "chapter_marker", "paragraph": "yes"},
     {"text": "Saturday Afternoon — Harry.", "paragraph": "yes"},  # 1 heading after a title
@@ -159,9 +159,10 @@ def test_preview_lists_headings_breaks_separators_and_skips_and_writes_nothing(b
         "Monday morning — The Great Hall.",
     ]
     assert [item["segment_id"] for item in result["breaks"]] == _ids(book, BREAKS)
-    assert [
-        (item["opening_segment_id"], item["opening_kind"]) for item in result["breaks"]
-    ] == [(book["segment_ids"][5], "heading"), (book["segment_ids"][8], "separator")]
+    assert [(item["opening_segment_id"], item["opening_kind"]) for item in result["breaks"]] == [
+        (book["segment_ids"][5], "heading"),
+        (book["segment_ids"][8], "separator"),
+    ]
     assert [(item["ordinal"], item["text"]) for item in result["separators"]] == [(8, "* * *")]
     assert [(item["segment_id"], item["reason"]) for item in result["skipped"]] == [
         (book["segment_ids"][1], "after_chapter_title")
@@ -388,7 +389,11 @@ def test_a_mark_with_a_content_change_is_refused(book):
             f"/api/v1/sessions/{book['session_id']}/generation-segments",
             json={
                 "updates": [
-                    {"id": block_id, "revision": _block(book, block_id).revision, "changes": changes}
+                    {
+                        "id": block_id,
+                        "revision": _block(book, block_id).revision,
+                        "changes": changes,
+                    }
                 ]
             },
             headers={**book["headers"], "Idempotency-Key": str(uuid.uuid4())},
@@ -417,10 +422,16 @@ def test_a_mark_beside_another_items_content_change_is_refused(book):
         f"/api/v1/sessions/{book['session_id']}/generation-segments",
         json={
             "updates": [
-                {"id": mark_id, "revision": _block(book, mark_id).revision,
-                 "changes": {"scene_break_after": True}},
-                {"id": text_id, "revision": _block(book, text_id).revision,
-                 "changes": {"text": "The castle slept on."}},
+                {
+                    "id": mark_id,
+                    "revision": _block(book, mark_id).revision,
+                    "changes": {"scene_break_after": True},
+                },
+                {
+                    "id": text_id,
+                    "revision": _block(book, text_id).revision,
+                    "changes": {"text": "The castle slept on."},
+                },
             ]
         },
         headers={**book["headers"], "Idempotency-Key": str(uuid.uuid4())},
@@ -488,9 +499,12 @@ def test_apply_needs_an_idempotency_key_and_a_hash(book):
     )
     assert no_key.status_code == 400
     assert _post(book, "apply", {}, key=str(uuid.uuid4())).status_code == 422
-    assert _post(
-        book, "apply", {"detection_hash": detection_hash, "extra": 1}, key=str(uuid.uuid4())
-    ).status_code == 422
+    assert (
+        _post(
+            book, "apply", {"detection_hash": detection_hash, "extra": 1}, key=str(uuid.uuid4())
+        ).status_code
+        == 422
+    )
 
 
 def test_the_typed_responses_describe_the_real_preview_and_apply(book):
@@ -556,7 +570,9 @@ def test_a_cleared_mark_is_listed_as_cleared_and_written_again_unless_its_openin
     result = skipped.get_json()
     SceneBreakApplyResult.model_validate(result)
     assert (result["written_count"], result["already_set_count"], result["skipped_count"]) == (
-        0, 2, 2
+        0,
+        2,
+        2,
     )
     statuses = {(item["segment_id"], item["mark"]): item["status"] for item in result["marks"]}
     assert statuses[(break_id, "scene_break_after")] == "skipped"
@@ -588,9 +604,12 @@ def test_skipping_an_opening_leaves_every_one_of_its_blocks_unchanged(book):
     assert _marks(book)[book["segment_ids"][7]] == {}
     assert _state(book)["revisions"] == before["revisions"]
     # A skipped opening that is a skipped (after a chapter title) one is a valid name too.
-    assert _apply_with(
-        book, preview(book)["detection_hash"], skip_openings=[book["segment_ids"][1]]
-    ).status_code == 200
+    assert (
+        _apply_with(
+            book, preview(book)["detection_hash"], skip_openings=[book["segment_ids"][1]]
+        ).status_code
+        == 200
+    )
 
 
 def test_skipping_something_that_is_not_an_opening_is_refused_with_its_remedy(book):
@@ -601,7 +620,10 @@ def test_skipping_something_that_is_not_an_opening_is_refused_with_its_remedy(bo
         assert refused.status_code == 422, refused.get_json()
         error = refused.get_json()["error"]
         assert error["code"] == "validation_error"
-        assert unknown in error["message"] and "Pass only the segment_id of a heading" in error["message"]
+        assert (
+            unknown in error["message"]
+            and "Pass only the segment_id of a heading" in error["message"]
+        )
         assert "heading, separator or skipped opening" in error["message"]
     assert _state(book) == before
     # A stale hash is still the first refusal.
@@ -658,7 +680,9 @@ def test_a_heading_mark_the_rule_does_not_find_is_listed_as_unmatched(book):
 def test_a_run_of_heading_rows_is_one_opening_in_the_preview(book):
     # "Draconia." read as a second heading row right after heading 5.
     with book["services"]["database"].session() as session:
-        plan_blocks.block_by_id(session, book["segment_ids"][6]).text = "Late Evening — The Citadel."
+        plan_blocks.block_by_id(
+            session, book["segment_ids"][6]
+        ).text = "Late Evening — The Citadel."
     listed = preview(book)
     assert [item["segment_id"] for item in listed["headings"]] == _ids(book, HEADINGS)
     assert (book["segment_ids"][6], "after_scene_heading") in [
@@ -745,24 +769,27 @@ def test_the_segment_edit_does_not_import_the_scene_break_modules():
     import ast
     from pathlib import Path
 
-    import pandrator.web.workspace as workspace
+    import pandrator.web.generation.generation_segment_edits as segment_edits
 
-    tree = ast.parse(Path(workspace.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(segment_edits.__file__).read_text(encoding="utf-8"))
     imported = {
-        node.module or ""
+        node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    } | {
+        alias.name
         for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-    } | {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
     assert not {
         name for name in imported if name.endswith(("scene_break_marks", "scene_break_proposals"))
     }
-    assert "scene_break_rows" in imported
+    assert any(name.endswith("scene_break_rows") for name in imported)
 
 
 def test_the_contract_offers_the_marks_as_plain_booleans():
     """Null is refused, so the edit contract shows neither null nor a null default (F10)."""
 
-    from pandrator.web.schemas import GenerationSegmentUpdate
+    from pandrator.web.http.schemas import GenerationSegmentUpdate
 
     properties = GenerationSegmentUpdate.model_json_schema()["properties"]
     for key in ("scene_break_after", "scene_heading"):
@@ -794,7 +821,9 @@ def test_unmatched_headings_excludes_non_paragraph_rows(book):
 def test_text_edit_and_clearing_optimized_text_preserve_scene_marks(book):
     block_id = book["segment_ids"][4]
     assert (
-        _patch_block(book, block_id, {"scene_break_after": True, "scene_heading": False}).status_code
+        _patch_block(
+            book, block_id, {"scene_break_after": True, "scene_heading": False}
+        ).status_code
         == 200
     )
     opt = _patch_block(book, block_id, {"optimized_text": "He left the room."})
@@ -846,7 +875,9 @@ def test_scene_mark_changes_stale_current_selection_assemblies(book):
     with database.immediate_session() as session:
         session.get(m.OutputAssembly, assembly_id).status = "completed"
         session.get(m.Artifact, artifact_id).state = "current"
-    assert _patch_block(book, book["segment_ids"][4], {"scene_break_after": False}).status_code == 200
+    assert (
+        _patch_block(book, book["segment_ids"][4], {"scene_break_after": False}).status_code == 200
+    )
     with database.session() as session:
         assert session.get(m.OutputAssembly, assembly_id).status == "stale"
         assert session.get(m.Artifact, artifact_id).state == "stale"

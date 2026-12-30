@@ -21,6 +21,8 @@ def build_openapi(*, session_cookie: str) -> dict:
         "/v1/legacy/import": ("post", "importLegacyWorkspace"),
         "/v1/services": ("get", "listManagedServices"),
         "/v1/application": ("get", "getManagedApplication"),
+        "/v1/application/work": ("get", "listManagedApplicationWork"),
+        "/v1/application/work/end-wait": ("post", "endManagedApplicationWait"),
         "/v1/application/start": ("post", "startManagedApplication"),
         "/v1/application/stop": ("post", "stopManagedApplication"),
         "/v1/application/restart": ("post", "restartManagedApplication"),
@@ -159,16 +161,10 @@ def build_openapi(*, session_cookie: str) -> dict:
             ]
             scope = automation_scopes.get((method, path))
             if scope:
-                security.append(
-                    {"managerAutomationBearer": [scope]}
-                )
-                operation["responses"]["403"] = {
-                    "description": "Scope or route denied"
-                }
+                security.append({"managerAutomationBearer": [scope]})
+                operation["responses"]["403"] = {"description": "Scope or route denied"}
                 operation["responses"]["429"] = {
-                    "description": (
-                        "Automation client request rate exceeded"
-                    )
+                    "description": ("Automation client request rate exceeded")
                 }
             operation["security"] = security
         paths.setdefault(path, {})[method] = operation
@@ -194,9 +190,7 @@ def build_openapi(*, session_cookie: str) -> dict:
             "401": {"description": "Authentication required"},
             "403": {"description": "Scope or route denied"},
             "409": {"description": "Plan or revision conflict"},
-            "429": {
-                "description": "Automation client request rate exceeded"
-            },
+            "429": {"description": "Automation client request rate exceeded"},
         },
     }
     paths["/v1/autostart"]["put"] = {
@@ -293,23 +287,14 @@ def build_openapi(*, session_cookie: str) -> dict:
                     ),
                     "flows": {
                         "authorizationCode": {
-                            "authorizationUrl": (
-                                "/v1/automation/authorize"
-                            ),
+                            "authorizationUrl": ("/v1/automation/authorize"),
                             "tokenUrl": "/v1/automation/token",
                             "scopes": {
-                                "manager.read": (
-                                    "Read Manager state and create "
-                                    "immutable plans."
-                                ),
+                                "manager.read": ("Read Manager state and create immutable plans."),
                                 "manager.runtime": (
-                                    "Control approved application and "
-                                    "managed-service runtime."
+                                    "Control approved application and managed-service runtime."
                                 ),
-                                "manager.mutate": (
-                                    "Execute and cancel exact Manager "
-                                    "operations."
-                                ),
+                                "manager.mutate": ("Execute and cancel exact Manager operations."),
                             },
                         }
                     },

@@ -110,10 +110,7 @@ def _macos_command(kind: str, title: str, message: str, *, which: Which) -> list
             'buttons {"No", "Yes"} default button "No" cancel button "No"'
         )
     else:
-        script = (
-            f"display dialog {text} with title {caption} "
-            'buttons {"OK"} default button "OK"'
-        )
+        script = f'display dialog {text} with title {caption} buttons {{"OK"}} default button "OK"'
     return [executable, "-e", script]
 
 
@@ -139,13 +136,7 @@ def ask_yes_no(
     selected_environ = os.environ if environ is None else environ
     try:
         if selected_system == "windows":
-            flags = (
-                _MB_YESNO
-                | _MB_ICONQUESTION
-                | _MB_DEFBUTTON2
-                | _MB_SETFOREGROUND
-                | _MB_TOPMOST
-            )
+            flags = _MB_YESNO | _MB_ICONQUESTION | _MB_DEFBUTTON2 | _MB_SETFOREGROUND | _MB_TOPMOST
             return message_box(title, message, flags) == _ID_YES
         if not _desktop_available(selected_system, selected_environ):
             return False
@@ -159,8 +150,7 @@ def ask_yes_no(
             logging.warning("No native dialog is available; answering No.")
             show_message(
                 title,
-                message
-                + "\n\nThis desktop has no dialog that can ask safely, so the answer "
+                message + "\n\nThis desktop has no dialog that can ask safely, so the answer "
                 "is No and nothing was stopped. Stop the work in Pandrator first, "
                 "or install zenity.",
                 system=system,

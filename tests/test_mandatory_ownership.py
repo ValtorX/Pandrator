@@ -15,8 +15,8 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import Engine, event
 
-from pandrator.web.database import Database, sqlite_url
-from pandrator.web.models import (
+from pandrator.web.db.database import Database, sqlite_url
+from pandrator.web.db.models import (
     AppSettingHistory,
     Artifact,
     Job,
@@ -863,23 +863,34 @@ def test_insert_at_revision_seeds_defaults_and_makes_the_id_readable(
         expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
     )
     with database.session() as session:
-        assert not present_columns(session.connection(), "jobs") & {"external_effect_json", "attach_to_session"}
+        assert not present_columns(session.connection(), "jobs") & {
+            "external_effect_json",
+            "attach_to_session",
+        }
         assert "attach_to_session" not in present_columns(session.connection(), "upload_sessions")
         insert_at_revision(session, job, upload)
         assert job.id and upload.id
         job_id, upload_id = job.id, upload.id
 
     with database.session() as session:
-        row = session.connection().exec_driver_sql(
-            "SELECT kind, status, payload_json, resource_keys_json, progress, attempts,"
-            " max_attempts, created_at FROM jobs WHERE id = ?",
-            (job_id,),
-        ).one()
+        row = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT kind, status, payload_json, resource_keys_json, progress, attempts,"
+                " max_attempts, created_at FROM jobs WHERE id = ?",
+                (job_id,),
+            )
+            .one()
+        )
         assert row[:7] == ("helper.job", "queued", '{"a": 1}', "[]", 0.0, 0, 1)
         assert row[7] is not None
-        state = session.connection().exec_driver_sql(
-            "SELECT state, received_json FROM upload_sessions WHERE id = ?", (upload_id,)
-        ).one()
+        state = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT state, received_json FROM upload_sessions WHERE id = ?", (upload_id,)
+            )
+            .one()
+        )
         assert tuple(state) == ("open", "{}")
 
 
@@ -919,4 +930,3 @@ def test_get_at_revision_loads_the_row_and_raises_for_a_missing_attribute(
         with pytest.raises(AttributeError, match="external_effect_json"):
             loaded.external_effect_json  # noqa: B018
         assert get_at_revision(session, Job, "missing") is None
-

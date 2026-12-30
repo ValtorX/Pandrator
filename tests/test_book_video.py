@@ -103,7 +103,7 @@ def test_render_uses_audio_range_synthetic_background_and_same_ass(tmp_path, lay
     assert command[command.index("-t") + 1] == "1.000"
     assert command[command.index("-pix_fmt") + 1] == "yuv420p"
     assert "libx264" in command and "aac" in command
-    assert not list(tmp_path.glob(".book-video-*"))
+    assert not list(tmp_path.glob(".work-book-video-*"))
 
 
 def test_render_in_a_folder_with_an_apostrophe_uses_real_ffmpeg(tmp_path, layout):
@@ -137,8 +137,13 @@ def test_render_in_a_folder_with_an_apostrophe_uses_real_ffmpeg(tmp_path, layout
     assert destination.is_file() and destination.stat().st_size > 0
     probe = subprocess.run(
         [
-            shutil.which("ffprobe"), "-v", "error", "-show_streams",
-            "-of", "json", str(destination),
+            shutil.which("ffprobe"),
+            "-v",
+            "error",
+            "-show_streams",
+            "-of",
+            "json",
+            str(destination),
         ],
         check=True,
         capture_output=True,
@@ -170,7 +175,7 @@ def test_render_cancellation_reaps_only_owned_process(tmp_path, layout):
                 progress=lambda *_: None,
                 cancel_event=threading.Event(),
             )
-    assert not list(tmp_path.glob(".book-video-*"))
+    assert not list(tmp_path.glob(".work-book-video-*"))
 
 
 def test_the_font_is_read_as_fontconfig_writes_it_on_windows_too(tmp_path):
@@ -232,9 +237,7 @@ def test_a_cancelled_export_does_not_wait_for_the_fonts():
         ("ko", "오늘 날씨 좋다", "ko"),
     ],
 )
-def test_cjk_languages_use_the_matching_fontconfig_face(
-    language, text, fontconfig_language
-):
+def test_cjk_languages_use_the_matching_fontconfig_face(language, text, fontconfig_language):
     import shutil
     import subprocess
 

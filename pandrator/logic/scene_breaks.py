@@ -33,7 +33,7 @@ HEADING_MAX_WORDS = 12
 _CJK_OPENING_QUOTES = "「『﹁﹃"
 _CJK_QUOTES = _CJK_OPENING_QUOTES + "」』﹂﹄"
 _OPENING_QUOTES = frozenset("\"'“”‘’«»„‚‹›" + _CJK_OPENING_QUOTES)
-_DOUBLE_QUOTES = frozenset("\"“”«»„" + _CJK_QUOTES)
+_DOUBLE_QUOTES = frozenset('"“”«»„' + _CJK_QUOTES)
 # A line opening with a dash is dialogue or a list item, not a heading.
 _DIALOGUE_DASHES = ("—", "–", "-", "\u2015", "\u2012")
 # Sentence marks of other scripts count as their Latin counterparts do: the CJK
@@ -108,9 +108,10 @@ class SceneBreakDetection:
 
         marks = [(item.id, SCENE_HEADING, item.ordinal) for item in self.headings]
         marks += [(item.row.id, SCENE_BREAK_AFTER, item.row.ordinal) for item in self.breaks]
-        return [(block_id, key) for block_id, key, _ordinal in sorted(
-            marks, key=lambda mark: (mark[2], mark[1])
-        )]
+        return [
+            (block_id, key)
+            for block_id, key, _ordinal in sorted(marks, key=lambda mark: (mark[2], mark[1]))
+        ]
 
     def mark_openings(self) -> dict[tuple[str, str], str]:
         """The opening row each mark is for, by (block id, mark key).
@@ -119,9 +120,7 @@ class SceneBreakDetection:
         """
 
         openings = {(item.id, SCENE_HEADING): item.id for item in self.headings}
-        openings.update(
-            {(item.row.id, SCENE_BREAK_AFTER): item.opening.id for item in self.breaks}
-        )
+        openings.update({(item.row.id, SCENE_BREAK_AFTER): item.opening.id for item in self.breaks})
         return openings
 
     def opening_ids(self) -> frozenset[str]:
@@ -179,8 +178,7 @@ def _dash_joins_names(line: str) -> bool:
 
     matches = list(_SPACED_DASH.finditer(line, overlapped=True))
     return bool(matches) and not any(
-        match.group(1).islower() and not _CASELESS_IN_USE.match(match.group(1))
-        for match in matches
+        match.group(1).islower() and not _CASELESS_IN_USE.match(match.group(1)) for match in matches
     )
 
 

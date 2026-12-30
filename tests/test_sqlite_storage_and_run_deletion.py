@@ -23,11 +23,11 @@ from pandrator.logic.dubbing.repair_markers import (
     EARLY_REPAIR_REASON,
 )
 from pandrator.runtime import DataPaths
-from pandrator.web import database as database_module
+from pandrator.web.accounts.auth import BootstrapTokenStore
 from pandrator.web.api import create_app
-from pandrator.web.artifacts import ArtifactService
-from pandrator.web.auth import BootstrapTokenStore
-from pandrator.web.database import (
+from pandrator.web.artifacts.artifacts import ArtifactService
+from pandrator.web.db import database as database_module
+from pandrator.web.db.database import (
     SCHEMA_HEAD,
     SQLITE_CACHE_SIZE_KIB,
     WAL_SIZE_LIMIT_BYTES,
@@ -37,7 +37,7 @@ from pandrator.web.database import (
     sqlite_url,
     upgrade_database,
 )
-from pandrator.web.models import (
+from pandrator.web.db.models import (
     Artifact,
     ArtifactEdge,
     AudioTake,
@@ -55,7 +55,9 @@ from pandrator.web.projects.artifact_identity import resolve_artifact_ownership
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "pandrator/web/migrations"
 MIGRATION_0095_PATH = MIGRATIONS_DIR / "versions/0095_foreign_key_indexes.py"
-PRE_0095_FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/schema-0089-cast-book.sql.gz"
+PRE_0095_FIXTURE = (
+    Path(__file__).resolve().parents[1] / "tests/fixtures/schema-0089-cast-book.sql.gz"
+)
 
 
 def _load_0095_indexes() -> tuple[tuple[str, str, list[str]], ...]:
@@ -72,10 +74,11 @@ ARTIFACT_LIST_INDEXES = {
     "idx_artifacts_session_created_roots",
     "idx_artifacts_kind_created_roots",
 }
-SPEECH_PLAN_STATUS_INDEXES = {
+UPSTREAM_INDEXES_AFTER_0095 = {
     "generation_plan_revisions": "idx_generation_plan_revisions_history",
     "jobs": "idx_jobs_session_status_id",
     "generation_runs": "idx_generation_runs_session_status_id",
+    "media_edit_plan_revisions": "ix_media_edit_plan_revisions_cues_revision_id",
 }
 
 
@@ -210,7 +213,8 @@ def _bootstrap_workspace(tmp_path: Path, segment_count: int) -> dict[str, Any]:
     )
     revision_id = plan["active_revision_id"]
     segment_ids = [
-        item["id"] for item in generation.list_segments(session_id, limit=max(segment_count, 50))["items"]
+        item["id"]
+        for item in generation.list_segments(session_id, limit=max(segment_count, 50))["items"]
     ]
     return {
         "app": app,
@@ -274,7 +278,10 @@ def test_sqlite_wal_connection_pragmas_and_error_cleanup(tmp_path: Path, monkeyp
             assert int(conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one()) == 1
             assert str(conn.exec_driver_sql("PRAGMA journal_mode").scalar_one()).lower() == "wal"
             assert int(conn.exec_driver_sql("PRAGMA synchronous").scalar_one()) == 1
-            assert int(conn.exec_driver_sql("PRAGMA cache_size").scalar_one()) == -SQLITE_CACHE_SIZE_KIB
+            assert (
+                int(conn.exec_driver_sql("PRAGMA cache_size").scalar_one())
+                == -SQLITE_CACHE_SIZE_KIB
+            )
             assert int(conn.exec_driver_sql("PRAGMA temp_store").scalar_one()) == 2
             assert (
                 int(conn.exec_driver_sql("PRAGMA journal_size_limit").scalar_one())
@@ -348,6 +355,14 @@ def test_sqlite_non_wal_journal_mode_does_not_downgrade_synchronous(
 # ---------------------------------------------------------------------------
 
 
+# Kept twice before upstream's 0101, which drops these and brings them back on the way down.
+DROPPED_BY_0101 = {
+    "ix_project_sound_cues_plan_logical",
+    "ix_project_sound_plans_session_revision",
+    "uq_generation_run_sequence",
+}
+
+
 def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
     tmp_path: Path,
 ) -> None:
@@ -387,13 +402,10 @@ def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
                 assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
                     (SCHEMA_HEAD,)
                 ]
-                columns = {
-                    row[1] for row in conn.execute("PRAGMA table_info(document_revisions)")
-                }
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(document_revisions)")}
                 assert "attribution_json" in columns
                 columns = {
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(project_link_submissions)")
+                    row[1] for row in conn.execute("PRAGMA table_info(project_link_submissions)")
                 }
                 assert "rejection_note" in columns
                 tables = {
@@ -454,7 +466,7 @@ def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
     # Verify every pre-existing index remained intact.
     upgraded_indexes = _all_explicit_indexes(legacy)
     for table_name, names in pre_indexes.items():
-        assert names <= upgraded_indexes[table_name]
+        assert names - DROPPED_BY_0101 <= upgraded_indexes[table_name]
 
 
 def test_0095_downgrade_and_idempotent_reupgrade_preserve_rows_and_prior_indexes(
@@ -505,17 +517,19 @@ def test_0095_downgrade_and_idempotent_reupgrade_preserve_rows_and_prior_indexes
     indexes_at_0095 = _all_explicit_indexes(db_path)
     command.downgrade(cfg, "0094_generation_run_takes")
     indexes_at_0094 = _all_explicit_indexes(db_path)
-    # Returning to the common ancestor also undoes upstream's 0099 and 0098 indexes and 0097 table.
+    # Returning to the common ancestor also undoes upstream's 0104, 0099 and 0098 indexes and 0097 table.
     assert ARTIFACT_LIST_INDEXES <= indexes_at_0095["artifacts"]
     expected_new_by_table.setdefault("artifacts", set()).update(ARTIFACT_LIST_INDEXES)
-    for table_name, index_name in SPEECH_PLAN_STATUS_INDEXES.items():
+    for table_name, index_name in UPSTREAM_INDEXES_AFTER_0095.items():
         assert index_name in indexes_at_0095[table_name]
         expected_new_by_table.setdefault(table_name, set()).add(index_name)
     assert set(indexes_at_0095) - set(indexes_at_0094) == {"translation_branch_holds"}
     del indexes_at_0095["translation_branch_holds"]
     for table_name, names_0095 in indexes_at_0095.items():
         removed = expected_new_by_table.get(table_name, set())
-        assert indexes_at_0094[table_name] == names_0095 - removed
+        assert (
+            indexes_at_0094[table_name] - DROPPED_BY_0101 == names_0095 - removed - DROPPED_BY_0101
+        )
     assert len(_unindexed_foreign_keys(db_path)) == len(EXPECTED_0095_INDEXES)
 
     # Re-upgrade twice (once normally, once after stamping back to 0094 to prove idempotency).
@@ -557,6 +571,7 @@ def test_mark_descendants_stale_many_handles_diamonds_cycles_states_and_batches(
 
     try:
         with database.immediate_session() as session:
+
             def mk(state: str = "current") -> str:
                 art, _ = _make_artifact(
                     session, paths=paths, session_id=session_id, role="derived", state=state
@@ -598,18 +613,29 @@ def test_mark_descendants_stale_many_handles_diamonds_cycles_states_and_batches(
             )
 
         with database.immediate_session() as session:
-            ArtifactService._mark_descendants_stale_many(
-                session, [r1, r2, c1, r3, r4, r5]
-            )
+            ArtifactService._mark_descendants_stale_many(session, [r1, r2, c1, r3, r4, r5])
 
         with database.session() as session:
             states = {
                 art_id: session.get(Artifact, art_id).state
                 for art_id in (
-                    r1, r2, d, leaf, hop1, hop2,
-                    c1, c2, r3, x, y,
-                    r4, deleted_mid, after_deleted,
-                    r5, stale_mid, after_stale,
+                    r1,
+                    r2,
+                    d,
+                    leaf,
+                    hop1,
+                    hop2,
+                    c1,
+                    c2,
+                    r3,
+                    x,
+                    y,
+                    r4,
+                    deleted_mid,
+                    after_deleted,
+                    r5,
+                    stale_mid,
+                    after_stale,
                     unrelated,
                 )
             }
@@ -649,9 +675,7 @@ def test_mark_descendants_stale_many_handles_diamonds_cycles_states_and_batches(
                     ArtifactService._mark_descendants_stale_many(session, roots)
             with database.session() as session:
                 stale_count = session.scalars(
-                    select(Artifact.id).where(
-                        Artifact.id.in_(children), Artifact.state == "stale"
-                    )
+                    select(Artifact.id).where(Artifact.id.in_(children), Artifact.state == "stale")
                 ).all()
                 assert len(stale_count) == root_count
             return sql["total"]
@@ -659,7 +683,7 @@ def test_mark_descendants_stale_many_handles_diamonds_cycles_states_and_batches(
         assert _measure_invalidation(5) == _measure_invalidation(80)
 
         # Multi-batch verification with small chunk size.
-        from pandrator.web import artifacts as artifacts_module
+        from pandrator.web.artifacts import artifacts as artifacts_module
 
         monkeypatch.setattr(artifacts_module, "_SQLITE_ID_BATCH_SIZE", 7)
         _measure_invalidation(25)
@@ -1259,14 +1283,12 @@ def test_delete_run_grouped_children_jobs_and_active_guards(tmp_path: Path) -> N
         database.dispose()
 
 
-def test_delete_run_multi_batch_tiebreak_and_http_route(
-    tmp_path: Path, monkeypatch
-) -> None:
-    from pandrator.web import artifacts as artifacts_module
-    from pandrator.web import workspace as workspace_module
+def test_delete_run_multi_batch_tiebreak_and_http_route(tmp_path: Path, monkeypatch) -> None:
+    from pandrator.web.artifacts import artifacts as artifacts_module
+    from pandrator.web.generation import generation_run_control as run_control_module
 
-    # Force multi-chunk execution across every chunked loop in workspace.py and artifacts.py.
-    monkeypatch.setattr(workspace_module, "_SQLITE_ID_BATCH_SIZE", 7)
+    # Force multi-chunk execution across every chunked loop in generation_run_control.py and artifacts.py.
+    monkeypatch.setattr(run_control_module, "_SQLITE_ID_BATCH_SIZE", 7)
     monkeypatch.setattr(artifacts_module, "_SQLITE_ID_BATCH_SIZE", 7)
 
     env = _bootstrap_workspace(tmp_path / "multibatch", segment_count=25)

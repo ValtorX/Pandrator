@@ -8,21 +8,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from pandrator.web import models as m
+from pandrator.web.accounts.auth import BootstrapTokenStore
 from pandrator.web.api import create_app
-from pandrator.web.auth import BootstrapTokenStore
-from pandrator.web.settings_policy import RevisionConflict
-from pandrator.web.speech_plan_source import (
+from pandrator.web.db import models as m
+from pandrator.web.generation.workflow_generation_start import (
+    GenerationStartContext,
+    run_reviewable_generation,
+)
+from pandrator.web.plans.speech_plan_source import (
     plan_source_compatibility,
     revision_source_compatibility,
     signature_reader,
     source_plan_settings,
     source_signatures,
 )
-from pandrator.web.workflow_generation_start import (
-    GenerationStartContext,
-    run_reviewable_generation,
-)
+from pandrator.web.settings.settings_policy import RevisionConflict
 
 SRT = (
     "1\n00:00:01,000 --> 00:00:03,000\nHello, world.\n\n"
@@ -285,18 +285,14 @@ def test_same_artifact_and_hash_is_exact():
 
 def test_same_text_and_timing_in_another_artifact_is_exact():
     assert (
-        plan_source_compatibility(
-            _settings(), _current(), {"text": "text", "timing": "timing"}
-        )
+        plan_source_compatibility(_settings(), _current(), {"text": "text", "timing": "timing"})
         == "exact"
     )
 
 
 def test_same_text_with_different_timing_is_timing_only():
     assert (
-        plan_source_compatibility(
-            _settings(), _current(), {"text": "text", "timing": "retimed"}
-        )
+        plan_source_compatibility(_settings(), _current(), {"text": "text", "timing": "retimed"})
         == "timing_only"
     )
 
@@ -307,9 +303,7 @@ def test_old_revision_without_signatures_falls_back_to_identity():
         "_source_content_hash": "hash-1",
     }
     assert (
-        plan_source_compatibility(
-            without_signatures, _current("artifact-1", "hash-1"), None
-        )
+        plan_source_compatibility(without_signatures, _current("artifact-1", "hash-1"), None)
         == "exact"
     )
     assert (
@@ -319,9 +313,7 @@ def test_old_revision_without_signatures_falls_back_to_identity():
         == "incompatible"
     )
     assert (
-        plan_source_compatibility(
-            without_signatures, _current("artifact-1", "changed"), None
-        )
+        plan_source_compatibility(without_signatures, _current("artifact-1", "changed"), None)
         == "incompatible"
     )
 
@@ -329,10 +321,7 @@ def test_old_revision_without_signatures_falls_back_to_identity():
 def test_revision_without_a_source_artifact_stays_compatible():
     assert plan_source_compatibility({}, _current(), None) == "exact"
     assert (
-        plan_source_compatibility(
-            {"_source_content_hash": "hash-1"}, _current(), None
-        )
-        == "exact"
+        plan_source_compatibility({"_source_content_hash": "hash-1"}, _current(), None) == "exact"
     )
 
 
@@ -437,9 +426,7 @@ def test_same_session_identical_prepared_text_is_exact_with_or_without_stored_ha
         preexisting = {"_source_artifact_id": first.id}
         assert revision_source_compatibility(db, preexisting, live_second) == "exact"
         assert (
-            plan_source_compatibility(
-                preexisting, live_second, signature_reader(db, live_second)
-            )
+            plan_source_compatibility(preexisting, live_second, signature_reader(db, live_second))
             == "exact"
         )
         # Revision storing both _source_artifact_id and _source_content_hash.
@@ -463,9 +450,7 @@ def test_different_prepared_text_remains_incompatible(app_case):
     with services.database.session() as db:
         live_second = db.get(m.Artifact, second.id)
         assert (
-            revision_source_compatibility(
-                db, {"_source_artifact_id": first.id}, live_second
-            )
+            revision_source_compatibility(db, {"_source_artifact_id": first.id}, live_second)
             == "incompatible"
         )
         assert (
@@ -504,9 +489,7 @@ def test_cross_session_or_deleted_prepared_text_with_same_hash_is_incompatible(a
         live_current = db.get(m.Artifact, current.id)
         for stored in (foreign, deleted, wrong_role):
             assert (
-                revision_source_compatibility(
-                    db, {"_source_artifact_id": stored.id}, live_current
-                )
+                revision_source_compatibility(db, {"_source_artifact_id": stored.id}, live_current)
                 == "incompatible"
             )
             assert (
@@ -541,13 +524,14 @@ def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_
     import threading
     from unittest.mock import patch
 
-    from pandrator.web.artifact_selection import choose_artifact
-    from pandrator.web.project_readiness import enrich_project_payload
-    from pandrator.web.speech_plan_workspace import (
+    from pandrator.web.artifacts.artifact_selection import choose_artifact
+    from pandrator.web.generation.generation_review import revision_detail
+    from pandrator.web.languages.project_readiness import enrich_project_payload
+    from pandrator.web.plans.speech_plan_workspace import (
         select_speech_plan,
         speech_plan_status,
     )
-    from pandrator.web.workspace_settings import WorkspaceSettingsService
+    from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
     bootstrap = BootstrapTokenStore()
     app = create_app(data_root=tmp_path, testing=True, bootstrap_tokens=bootstrap)
@@ -579,9 +563,7 @@ def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_
 
         def _segment(text: str, _options: dict, progress_callback=None):
             return [
-                {"original_sentence": line.strip()}
-                for line in text.splitlines()
-                if line.strip()
+                {"original_sentence": line.strip()} for line in text.splitlines() if line.strip()
             ]
 
         from sqlalchemy import select
@@ -639,12 +621,10 @@ def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_
 
         # Select rev1 while P2 remains the current selected prepared_text input.
         with services.database.immediate_session() as db:
-            select_speech_plan(
-                db, sid, revision_id=rev1_id, expected_plan_revision_id=rev2_id
-            )
+            select_speech_plan(db, sid, revision_id=rev1_id, expected_plan_revision_id=rev2_id)
 
         # Seed reusable takes on rev1 so reuse counts and downstream readers can be verified.
-        from pandrator.web.generation_audio_identity import IDENTITY_KEY
+        from pandrator.web.plans.generation_audio_identity import IDENTITY_KEY
 
         start_prep = services.generation.prepare_start(
             sid, speech_plan_revision_id=rev1_id, retain_speech_inputs=False
@@ -696,8 +676,9 @@ def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_
         rev1_item = next(item for item in status["items"] if item["id"] == rev1_id)
         assert rev1_item["compatible"] is True
         assert rev1_item["source_compatibility"] == "exact"
-        assert rev1_item["reusable_segment_count"] == len(block_ids)
-        assert rev1_item["stale_segment_count"] == 0
+        reuse = revision_detail(services.database, sid, rev1_id)["revision"]
+        assert reuse["reusable_segment_count"] == len(block_ids)
+        assert reuse["stale_segment_count"] == 0
 
         # 2. project_readiness agrees.
         project_stub = {
@@ -755,10 +736,10 @@ def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_
         assert unpinned_prep["frozen_snapshot"]["speech_plan_revision_id"] == rev1_id
 
         # 6. project_operations._generation_capture agrees on exact for P2.
-        from pandrator.web.project_operations import (
+        from pandrator.web.languages.project_operations import (
             TranslationProjectOperationService,
         )
-        from pandrator.web.speech_plan_workspace import review_speech_plan
+        from pandrator.web.plans.speech_plan_workspace import review_speech_plan
 
         ops = TranslationProjectOperationService(services)
 
@@ -774,9 +755,7 @@ def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_
             choose_artifact(db, sid, "prepare_text", p3.id)
 
         with pytest.raises(RevisionConflict, match="differs from the speech plan"):
-            services.workflow_handlers.refresh_generation_plan(
-                sid, dict(resolved_snapshot)
-            )
+            services.workflow_handlers.refresh_generation_plan(sid, dict(resolved_snapshot))
         with pytest.raises(RevisionConflict, match="differs from the speech plan"):
             services.generation.prepare_start(sid, retain_speech_inputs=False)
 
@@ -806,9 +785,7 @@ def test_narration_identical_and_changed_prepared_text_agree_across_readers(tmp_
             == "This plan was prepared from a different text version. Select matching text or prepare a new plan."
         )
         assert changed_status["can_generate"] is False
-        changed_rev1_item = next(
-            item for item in changed_status["items"] if item["id"] == rev1_id
-        )
+        changed_rev1_item = next(item for item in changed_status["items"] if item["id"] == rev1_id)
         assert changed_rev1_item["compatible"] is False
         assert changed_rev1_item["source_compatibility"] == "incompatible"
 
@@ -851,13 +828,13 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
 
     from sqlalchemy import select
 
-    from pandrator.web.artifact_selection import choose_artifact
-    from pandrator.web.audiobook_generation_preparation import (
+    from pandrator.web.artifacts.artifact_selection import choose_artifact
+    from pandrator.web.generation.audiobook_generation_preparation import (
         prepare_audiobook_generation,
     )
-    from pandrator.web.speech_plan_audio_reuse import inherit_rebuilt_plan_audio
-    from pandrator.web.speech_plan_workspace import select_speech_plan
-    from pandrator.web.workspace_settings import WorkspaceSettingsService
+    from pandrator.web.plans.speech_plan_audio_reuse import inherit_rebuilt_plan_audio
+    from pandrator.web.plans.speech_plan_workspace import select_speech_plan
+    from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
     bootstrap = BootstrapTokenStore()
     app = create_app(data_root=tmp_path, testing=True, bootstrap_tokens=bootstrap)
@@ -890,9 +867,7 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
 
         def _segment(text: str, _options: dict, progress_callback=None):
             return [
-                {"original_sentence": line.strip()}
-                for line in text.splitlines()
-                if line.strip()
+                {"original_sentence": line.strip()} for line in text.splitlines() if line.strip()
             ]
 
         with patch("pandrator.logic.text_preprocessor.preprocess_text", side_effect=_segment):
@@ -933,15 +908,13 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
 
         assert p1_id != p2_id
         # 1. Exercise inherit_rebuilt_plan_audio across rev1 (P1) -> rebuilt rev_same (P2) vs rev_diff (P3).
-        from pandrator.web.generation_audio_identity import (
+        from pandrator.web.plans.generation_audio_identity import (
             IDENTITY_KEY,
             AudioIdentityContext,
         )
 
         with services.database.immediate_session() as db:
-            select_speech_plan(
-                db, sid, revision_id=rev1_id, expected_plan_revision_id=rev2_id
-            )
+            select_speech_plan(db, sid, revision_id=rev1_id, expected_plan_revision_id=rev2_id)
             snapshot, _ = settings_svc.resolve_in_session(db, sid)
             audio_ctx = AudioIdentityContext(db, snapshot)
             rec = db.get(m.SessionRecord, sid)
@@ -1002,9 +975,7 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
 
         def _store_fresh_revision(source_art_id: str, number: int) -> str:
             with services.database.immediate_session() as db:
-                plan = db.scalar(
-                    select(m.GenerationPlan).where(m.GenerationPlan.session_id == sid)
-                )
+                plan = db.scalar(select(m.GenerationPlan).where(m.GenerationPlan.session_id == sid))
                 rev = m.GenerationPlanRevision(
                     plan_id=plan.id,
                     parent_revision_id=rev1_id,
@@ -1014,9 +985,7 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
                 )
                 db.add(rev)
                 db.flush()
-                for ordinal, (_old_id, spoken, node_kind, refs, _id) in enumerate(
-                    rev1_specs
-                ):
+                for ordinal, (_old_id, spoken, node_kind, refs, _id) in enumerate(rev1_specs):
                     db.add(
                         m.GenerationSegment(
                             plan_revision_id=rev.id,
@@ -1033,28 +1002,21 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
         rev_same_id = _store_fresh_revision(p2_id, 10)
         rev_diff_id = _store_fresh_revision(p3.id, 11)
         with services.database.immediate_session() as db:
-            plan = db.scalar(
-                select(m.GenerationPlan).where(m.GenerationPlan.session_id == sid)
-            )
+            plan = db.scalar(select(m.GenerationPlan).where(m.GenerationPlan.session_id == sid))
             resolved_snap, _ = settings_svc.resolve_in_session(db, sid)
             plan.active_revision_id = rev_same_id
             db.flush()
-            inherited_same = inherit_rebuilt_plan_audio(
-                db, rev1_id, rev_same_id, resolved_snap
-            )
+            inherited_same = inherit_rebuilt_plan_audio(db, rev1_id, rev_same_id, resolved_snap)
             plan.active_revision_id = rev_diff_id
             db.flush()
-            inherited_diff = inherit_rebuilt_plan_audio(
-                db, rev1_id, rev_diff_id, resolved_snap
-            )
+            inherited_diff = inherit_rebuilt_plan_audio(db, rev1_id, rev_diff_id, resolved_snap)
             plan.active_revision_id = rev1_id
             db.flush()
         assert inherited_same["reused_audio_count"] == len(rev1_specs), inherited_same
         assert inherited_diff["reused_audio_count"] == 0, inherited_diff
-        assert (
-            inherited_diff["reason_counts"].get("source_document_changed")
-            == len(rev1_specs)
-        ), inherited_diff
+        assert inherited_diff["reason_counts"].get("source_document_changed") == len(rev1_specs), (
+            inherited_diff
+        )
 
         # 2. Exercise prepare_audiobook_generation with rev1 (P1) selected, budget changed, while P2 is selected.
         with services.database.immediate_session() as db:
@@ -1062,9 +1024,7 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
         settings_svc.update(
             sid, "text", text_rev, {"audiobook_chunking": "manual", "max_sentence_length": 80}
         )
-        queued = prepare_audiobook_generation(
-            services, sid, speech_plan_revision_id=rev1_id
-        )
+        queued = prepare_audiobook_generation(services, sid, speech_plan_revision_id=rev1_id)
         assert queued["status"] == "queued", queued
 
         # Cancel queued job, then select differing P3 -> prepare_audiobook_generation preserves rev1.
@@ -1073,9 +1033,7 @@ def test_audio_reuse_and_audiobook_preparation_accept_identical_prepared_text(tm
             if job is not None:
                 job.status = "canceled"
             choose_artifact(db, sid, "prepare_text", p3.id)
-        preserved = prepare_audiobook_generation(
-            services, sid, speech_plan_revision_id=rev1_id
-        )
+        preserved = prepare_audiobook_generation(services, sid, speech_plan_revision_id=rev1_id)
         assert preserved["status"] == "preserved", preserved
         assert "differs from this plan's prepared text" in preserved["message"]
     finally:
@@ -1087,9 +1045,9 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
 ):
     from sqlalchemy import select
 
-    from pandrator.web.generation_audio_identity import IDENTITY_KEY, AudioIdentityContext
-    from pandrator.web.speech_plan_audio_reuse import inherit_rebuilt_plan_audio
-    from pandrator.web.workspace_settings import WorkspaceSettingsService
+    from pandrator.web.plans.generation_audio_identity import IDENTITY_KEY, AudioIdentityContext
+    from pandrator.web.plans.speech_plan_audio_reuse import inherit_rebuilt_plan_audio
+    from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
     bootstrap = BootstrapTokenStore()
     app = create_app(data_root=tmp_path, testing=True, bootstrap_tokens=bootstrap)
@@ -1110,9 +1068,7 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
             services, sid, "p-diff.json", '[{"text": "Different book entirely."}]\n'
         )
         p_foreign = _prepared_text_artifact(services, other_sid, "p-foreign.json", same_body)
-        p_foreign_2 = _prepared_text_artifact(
-            services, other_sid, "p-foreign-2.json", same_body
-        )
+        p_foreign_2 = _prepared_text_artifact(services, other_sid, "p-foreign-2.json", same_body)
         assert p1.id != p2.id and p1.content_hash == p2.content_hash
         assert p_foreign.id != p_foreign_2.id and p_foreign.content_hash == p_foreign_2.content_hash
 
@@ -1276,9 +1232,9 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
             parent_settings_override={"_source_artifact_id": p_foreign.id},
         )
         assert cross_doc_both_foreign["reused_audio_count"] == 0, cross_doc_both_foreign
-        assert (
-            cross_doc_both_foreign["reason_counts"].get("source_document_changed") == 1
-        ), cross_doc_both_foreign
+        assert cross_doc_both_foreign["reason_counts"].get("source_document_changed") == 1, (
+            cross_doc_both_foreign
+        )
 
         # 5. Non-Document-backed (source_revision_id=None) where both ancestor and target
         # reference foreign session prepared_text artifacts with identical content hash.
@@ -1332,9 +1288,7 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
                 )
             )
             db.flush()
-            plan_row = db.scalar(
-                select(m.GenerationPlan).where(m.GenerationPlan.id == plan_id)
-            )
+            plan_row = db.scalar(select(m.GenerationPlan).where(m.GenerationPlan.id == plan_id))
             plan_row.active_revision_id = nar_target.id
             db.flush()
             snap, _ = settings_svc.resolve_in_session(db, sid)
@@ -1343,13 +1297,10 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
             )
             plan_row.active_revision_id = rev1_id
             db.flush()
-        assert (
-            cross_non_doc_both_foreign["reused_audio_count"] == 0
-        ), cross_non_doc_both_foreign
-        assert (
-            cross_non_doc_both_foreign["reason_counts"].get("source_document_changed")
-            == 1
-        ), cross_non_doc_both_foreign
+        assert cross_non_doc_both_foreign["reused_audio_count"] == 0, cross_non_doc_both_foreign
+        assert cross_non_doc_both_foreign["reason_counts"].get("source_document_changed") == 1, (
+            cross_non_doc_both_foreign
+        )
 
         # 6. Additional negative guards: deleted target artifact, wrong role (clean_text),
         # mismatched target _source_content_hash, and same-ID foreign artifact in _source_document.
@@ -1370,9 +1321,7 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
         )
         wrong_role_doc = _run_inherit({"_source_artifact_id": p_wrong_role.id}, rev_num=10)
         assert wrong_role_doc["reused_audio_count"] == 0, wrong_role_doc
-        assert (
-            wrong_role_doc["reason_counts"].get("source_document_changed") == 1
-        ), wrong_role_doc
+        assert wrong_role_doc["reason_counts"].get("source_document_changed") == 1, wrong_role_doc
 
         # Mismatched _source_content_hash on non-Document-backed target revision is rejected.
         def _run_non_doc(parent_settings: dict, target_settings: dict, base_num: int) -> dict:
@@ -1426,9 +1375,7 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
                     )
                 )
                 db.flush()
-                plan_row = db.scalar(
-                    select(m.GenerationPlan).where(m.GenerationPlan.id == plan_id)
-                )
+                plan_row = db.scalar(select(m.GenerationPlan).where(m.GenerationPlan.id == plan_id))
                 plan_row.active_revision_id = nt.id
                 db.flush()
                 snap, _ = settings_svc.resolve_in_session(db, sid)
@@ -1443,9 +1390,7 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
             base_num=11,
         )
         assert bad_target_hash["reused_audio_count"] == 0, bad_target_hash
-        assert (
-            bad_target_hash["reason_counts"].get("source_document_changed") == 1
-        ), bad_target_hash
+        assert bad_target_hash["reason_counts"].get("source_document_changed") == 1, bad_target_hash
 
         same_id_foreign = _run_non_doc(
             {"_source_artifact_id": p_foreign.id},
@@ -1453,8 +1398,6 @@ def test_document_backed_narration_revisions_reuse_takes_for_same_prepared_text_
             base_num=13,
         )
         assert same_id_foreign["reused_audio_count"] == 0, same_id_foreign
-        assert (
-            same_id_foreign["reason_counts"].get("source_document_changed") == 1
-        ), same_id_foreign
+        assert same_id_foreign["reason_counts"].get("source_document_changed") == 1, same_id_foreign
     finally:
         services.database.dispose()

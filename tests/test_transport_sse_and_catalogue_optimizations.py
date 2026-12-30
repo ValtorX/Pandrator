@@ -1,10 +1,8 @@
-"""Boundary regression tests for HTTP gzip, provider HTTP pooling, SSE broadcaster, and lazy audio.cpp metadata."""
+"""Boundary regression tests for provider HTTP pooling, SSE broadcaster, and lazy audio.cpp metadata."""
 
 from __future__ import annotations
 
-import copy
 import gc
-import gzip
 import json
 import sqlite3
 import subprocess
@@ -25,7 +23,7 @@ from pandrator.logic import (
     xtts_catalogue_http,
 )
 from pandrator.web.api import create_app
-from pandrator.web.work import WorkService
+from pandrator.web.jobs.work import WorkService
 from pandrator_manager.components import catalog as manager_catalog
 from tests.web_test_support import append_job_log, latest_event_id
 
@@ -49,288 +47,6 @@ def _json_response(payload: object, *, status_code: int = 200) -> requests.Respo
     response._content = json.dumps(payload).encode("utf-8")
     response.headers["Content-Type"] = "application/json"
     return response
-
-
-# ---------------------------------------------------------------------------
-# R14: HTTP gzip compression
-# ---------------------------------------------------------------------------
-
-
-def test_http_gzip_compresses_eligible_json_and_weakens_etag(tmp_path: Path):
-    app, headers = _make_app(tmp_path)
-    try:
-        client = app.test_client()
-
-        # Large JSON API response (>= 512 bytes) without ETag: /api/v1/openapi.json
-        plain = client.get("/api/v1/openapi.json")
-        assert plain.status_code == 200
-        assert len(plain.data) >= 512
-        assert "Content-Encoding" not in plain.headers
-        assert "Accept-Encoding" in plain.vary
-
-        compressed = client.get(
-            "/api/v1/openapi.json",
-            headers={"Accept-Encoding": "gzip, deflate"},
-        )
-        assert compressed.status_code == 200
-        assert compressed.headers.get("Content-Encoding") == "gzip"
-        assert "Accept-Encoding" in compressed.vary
-        assert len(compressed.data) < len(plain.data)
-        assert gzip.decompress(compressed.data) == plain.data
-
-        # Large JSON API response with strong ETag: /api/v1/services/tts
-        tts_plain = client.get("/api/v1/services/tts", headers=headers)
-        assert tts_plain.status_code == 200
-        assert len(tts_plain.data) >= 512
-        plain_etag = tts_plain.headers.get("ETag")
-        assert plain_etag is not None and not plain_etag.startswith("W/")
-
-        tts_gzip = client.get(
-            "/api/v1/services/tts",
-            headers={**headers, "Accept-Encoding": "gzip"},
-        )
-        assert tts_gzip.status_code == 200
-        assert tts_gzip.headers.get("Content-Encoding") == "gzip"
-        assert "Accept-Encoding" in tts_gzip.vary
-        assert gzip.decompress(tts_gzip.data) == tts_plain.data
-        gzip_etag = tts_gzip.headers.get("ETag")
-        assert gzip_etag is not None and gzip_etag.startswith("W/")
-    finally:
-        app.extensions["pandrator"]["services"].close()
-
-
-def test_http_gzip_compresses_static_js_direct_passthrough_and_preserves_304(tmp_path: Path):
-    app, _headers = _make_app(tmp_path)
-    try:
-        static_app_dir = Path(app.static_folder or "") / "_app"
-        js_asset = next(
-            (
-                path
-                for path in sorted(static_app_dir.rglob("*.js"))
-                if path.stat().st_size >= 1024
-            ),
-            None,
-        )
-        assert js_asset is not None, "Expected a built JS asset >= 1024 bytes under static/_app"
-        rel_url = "/_app/" + js_asset.relative_to(static_app_dir).as_posix()
-        disk_bytes = js_asset.read_bytes()
-
-        client = app.test_client()
-        compressed = client.get(rel_url, headers={"Accept-Encoding": "gzip"})
-        assert compressed.status_code == 200
-        assert compressed.headers.get("Content-Encoding") == "gzip"
-        assert "Accept-Encoding" in compressed.vary
-        assert "Accept-Ranges" not in compressed.headers
-        assert gzip.decompress(compressed.data) == disk_bytes
-        etag = compressed.headers.get("ETag")
-        assert etag is not None and etag.startswith("W/")
-
-        # Conditional follow-up with the weakened ETag must return 304 without gzip body.
-        not_modified = client.get(
-            rel_url,
-            headers={"Accept-Encoding": "gzip", "If-None-Match": etag},
-        )
-        assert not_modified.status_code == 304
-        assert "Content-Encoding" not in not_modified.headers
-        assert "Accept-Encoding" in not_modified.vary
-
-        # Static HTML (/) and CSS (/_app/.../*.css) are also compressed via direct_passthrough.
-        html_disk = (Path(app.static_folder or "") / "index.html").read_bytes()
-        assert len(html_disk) >= 512, "Expected built index.html >= 512 bytes"
-        html_resp = client.get("/", headers={"Accept-Encoding": "gzip"})
-        assert html_resp.status_code == 200
-        assert html_resp.headers.get("Content-Encoding") == "gzip"
-        assert "Accept-Encoding" in html_resp.vary
-        assert gzip.decompress(html_resp.data) == html_disk
-
-        css_asset = next(
-            (
-                path
-                for path in sorted(static_app_dir.rglob("*.css"))
-                if path.stat().st_size >= 512
-            ),
-            None,
-        )
-        assert css_asset is not None, "Expected a built CSS asset >= 512 bytes under static/_app"
-        css_url = "/_app/" + css_asset.relative_to(static_app_dir).as_posix()
-        css_resp = client.get(css_url, headers={"Accept-Encoding": "gzip"})
-        assert css_resp.status_code == 200
-        assert css_resp.headers.get("Content-Encoding") == "gzip"
-        assert "Accept-Encoding" in css_resp.vary
-        assert gzip.decompress(css_resp.data) == css_asset.read_bytes()
-    finally:
-        app.extensions["pandrator"]["services"].close()
-
-
-@pytest.mark.parametrize(
-    "accept_encoding",
-    [
-        None,
-        "identity",
-        "deflate, br",
-        "gzip;q=0",
-        "gzip;q=0.0, *;q=1",
-        "*;q=0",
-    ],
-)
-def test_http_gzip_skips_when_accept_encoding_disallows_gzip(
-    tmp_path: Path, accept_encoding: str | None
-):
-    app, _headers = _make_app(tmp_path)
-    try:
-        client = app.test_client()
-        req_headers = {"Accept-Encoding": accept_encoding} if accept_encoding is not None else {}
-        response = client.get("/api/v1/openapi.json", headers=req_headers)
-        assert response.status_code == 200
-        assert "Content-Encoding" not in response.headers
-        assert "Accept-Encoding" in response.vary
-    finally:
-        app.extensions["pandrator"]["services"].close()
-
-
-def test_http_gzip_skips_small_head_range_sse_binary_and_artifact_content(tmp_path: Path):
-    from flask import Response as FlaskResponse
-
-    app, headers = _make_app(tmp_path)
-
-    @app.get("/_test_gzip_preencoded")
-    def _preencoded():
-        resp = FlaskResponse("x" * 1024, mimetype="text/plain")
-        resp.headers["Content-Encoding"] = "br"
-        return resp
-
-    @app.get("/_test_gzip_mime/<path:mime>")
-    def _mime(mime: str):
-        return FlaskResponse("<doc>" + ("a" * 1024) + "</doc>", mimetype=mime)
-
-    @app.get("/_test_gzip_streamed")
-    def _streamed():
-        def chunks():
-            yield b"streamed chunk " * 64
-
-        return FlaskResponse(chunks(), mimetype="text/plain")
-
-    try:
-        client = app.test_client()
-        gzip_headers = {**headers, "Accept-Encoding": "gzip"}
-
-        # Below 512 bytes (/api/v1/health)
-        small = client.get("/api/v1/health", headers={"Accept-Encoding": "gzip"})
-        assert small.status_code == 200
-        assert len(small.data) < 512
-        assert "Content-Encoding" not in small.headers
-
-        # HEAD request on large JSON endpoint
-        head = client.head("/api/v1/openapi.json", headers={"Accept-Encoding": "gzip"})
-        assert head.status_code == 200
-        assert "Content-Encoding" not in head.headers
-
-        # Range request (>= 512B so the 512B threshold cannot mask the Range/206 skip)
-        static_app_dir = Path(app.static_folder or "") / "_app"
-        js_asset = next(
-            path for path in sorted(static_app_dir.rglob("*.js")) if path.stat().st_size >= 2048
-        )
-        rel_url = "/_app/" + js_asset.relative_to(static_app_dir).as_posix()
-        ranged = client.get(
-            rel_url,
-            headers={"Accept-Encoding": "gzip", "Range": "bytes=0-600"},
-        )
-        assert ranged.status_code == 206
-        assert len(ranged.data) >= 512
-        assert "Content-Encoding" not in ranged.headers
-
-        # Binary media (/favicon-32.png)
-        logo = client.get("/favicon-32.png", headers={"Accept-Encoding": "gzip"})
-        assert logo.status_code == 200
-        assert "Content-Encoding" not in logo.headers
-
-        # SSE stream (text/event-stream)
-        sse = client.get("/api/v1/events", headers=gzip_headers, buffered=False)
-        try:
-            assert sse.status_code == 200
-            assert "Content-Encoding" not in sse.headers
-            chunk = next(sse.response).decode()
-            assert chunk == ": heartbeat\n\n"
-        finally:
-            sse.close()
-
-        # /api/v1/artifacts/<id>/content even for compressible text >= 512 bytes
-        artifacts = app.extensions["pandrator"]["artifacts"]
-        sessions = app.extensions["pandrator"]["sessions"]
-        session_record = sessions.create("Gzip Artifact Skip")
-        text_file = app.extensions["pandrator"]["paths"].temporary / "large.txt"
-        text_file.parent.mkdir(parents=True, exist_ok=True)
-        payload_text = "compressible artifact content " * 100
-        text_file.write_text(payload_text, encoding="utf-8")
-        artifact = artifacts.register(
-            text_file,
-            kind="txt",
-            role="source_text",
-            session_id=session_record.id,
-        )
-        content_resp = client.get(
-            f"/api/v1/artifacts/{artifact.id}/content",
-            headers=gzip_headers,
-        )
-        assert content_resp.status_code == 200
-        assert "Content-Encoding" not in content_resp.headers
-        assert content_resp.data == payload_text.encode("utf-8")
-
-        # Auth/credential endpoints stay uncompressed (BREACH protection, even before Vary).
-        auth_status = client.get("/api/v1/auth/status", headers=gzip_headers)
-        assert auth_status.status_code == 200
-        assert "Content-Encoding" not in auth_status.headers
-        assert "Accept-Encoding" not in auth_status.vary
-
-        # Non-SSE generator-streamed text response >= 512B stays uncompressed.
-        streamed = client.get("/_test_gzip_streamed", headers={"Accept-Encoding": "gzip"})
-        assert streamed.status_code == 200
-        assert len(streamed.data) >= 512
-        assert "Content-Encoding" not in streamed.headers
-
-        # Pre-set Content-Encoding is never double-compressed, and application/javascript,
-        # image/svg+xml, and application/xml >= 512 bytes are compressed.
-        pre = client.get("/_test_gzip_preencoded", headers={"Accept-Encoding": "gzip"})
-        assert pre.status_code == 200
-        assert pre.headers.get("Content-Encoding") == "br"
-        assert pre.data == b"x" * 1024
-
-        for mime in ("application/javascript", "image/svg+xml", "application/xml"):
-            resp = client.get(f"/_test_gzip_mime/{mime}", headers={"Accept-Encoding": "gzip"})
-            assert resp.status_code == 200
-            assert resp.headers.get("Content-Encoding") == "gzip"
-            assert "Accept-Encoding" in resp.vary
-            assert gzip.decompress(resp.data) == b"<doc>" + (b"a" * 1024) + b"</doc>"
-
-        # Strict-If-Match knowledge PATCH keeps strong ETag uncompressed for follow-up PATCH.
-        created = client.post(
-            f"/api/v1/sessions/{session_record.id}/knowledge/glossary",
-            headers=gzip_headers,
-            json={"source_language": "en", "target_language": "de"},
-        )
-        assert created.status_code in {200, 201}, created.get_json()
-        ledger = created.get_json()
-        large_entries = [
-            {"source": f"term-{idx}", "target": f"Begriff-{idx}-" + ("x" * 40), "locked": True}
-            for idx in range(20)
-        ]
-        patched = client.patch(
-            f"/api/v1/knowledge/{ledger['id']}",
-            headers={**gzip_headers, "If-Match": f'"{ledger["revision"]}"'},
-            json={"payload": {"entries": large_entries, "conflicts": []}},
-        )
-        assert patched.status_code == 200, patched.get_json()
-        assert len(patched.data) >= 512
-        assert "Content-Encoding" not in patched.headers
-        assert patched.headers["ETag"].startswith('"')
-        patched_again = client.patch(
-            f"/api/v1/knowledge/{ledger['id']}",
-            headers={**gzip_headers, "If-Match": patched.headers["ETag"]},
-            json={"payload": {"entries": large_entries, "conflicts": []}},
-        )
-        assert patched_again.status_code == 200, patched_again.get_json()
-    finally:
-        app.extensions["pandrator"]["services"].close()
 
 
 # ---------------------------------------------------------------------------
@@ -881,7 +597,9 @@ def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppressio
             assert next(resp_revoked.response).decode() == ": heartbeat\n\n"
             revoked_chunks: list[str] = []
             reader = threading.Thread(
-                target=lambda: revoked_chunks.extend(chunk.decode() for chunk in resp_revoked.response),
+                target=lambda: revoked_chunks.extend(
+                    chunk.decode() for chunk in resp_revoked.response
+                ),
                 daemon=True,
             )
             reader.start()
@@ -897,7 +615,7 @@ def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppressio
         # 4. Concurrent multi-subscriber job_visibility_clause isolation on shared broadcaster
         from pandrator.web.accounts.credential_resources import default_personal_resources
         from pandrator.web.accounts.installation_mode import INSTALLATION_POLICY_KEY
-        from pandrator.web.models import AppSetting
+        from pandrator.web.db.models import AppSetting
 
         alice_created = app.test_client().post(
             "/api/v1/admin/users",
@@ -947,8 +665,12 @@ def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppressio
         assert owner_session.status_code == 201, owner_session.get_json()
         owner_session_id = owner_session.get_json()["id"]
 
-        owner_stream = app.test_client().get("/api/v1/events", headers=owner_headers, buffered=False)
-        alice_stream = app.test_client().get("/api/v1/events", headers=alice_headers, buffered=False)
+        owner_stream = app.test_client().get(
+            "/api/v1/events", headers=owner_headers, buffered=False
+        )
+        alice_stream = app.test_client().get(
+            "/api/v1/events", headers=alice_headers, buffered=False
+        )
         try:
             assert next(owner_stream.response).decode() == ": heartbeat\n\n"
             assert next(alice_stream.response).decode() == ": heartbeat\n\n"
@@ -1088,32 +810,3 @@ def test_manager_presentation_for_audio_cpp_reuses_cached_models(
     assert any(component.id == "audio_cpp" for component in BUILTIN_COMPONENTS)
     registry = builtin_registry()
     assert registry.definition("audio_cpp").models == first.models
-
-
-def test_family_takes_reference_text_avoids_deepcopy_while_family_metadata_isolates(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    # Ensure inventory is loaded
-    audio_cpp_inventory_data.inventory()
-
-    deepcopy_calls = 0
-    original_deepcopy = copy.deepcopy
-
-    def counted_deepcopy(value, memo=None):
-        nonlocal deepcopy_calls
-        deepcopy_calls += 1
-        return original_deepcopy(value, memo)
-
-    monkeypatch.setattr(audio_cpp_inventory_data.copy, "deepcopy", counted_deepcopy)
-
-    result = audio_cpp_inventory_data.family_takes_reference_text("qwen3_tts")
-    assert isinstance(result, bool)
-    assert deepcopy_calls == 0
-
-    # family_metadata must still isolate callers from mutating cached inventory.
-    meta = audio_cpp_inventory_data.family_metadata("qwen3_tts")
-    assert deepcopy_calls >= 1
-    assert meta
-    meta["id"] = "mutated_in_caller"
-    meta_again = audio_cpp_inventory_data.family_metadata("qwen3_tts")
-    assert meta_again["id"] == "qwen3_tts"

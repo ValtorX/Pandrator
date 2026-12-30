@@ -5,10 +5,10 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from pandrator.web import models as m
-from pandrator.web.model_base import new_id
-from pandrator.web.projects.copy_snapshot import capture_current_project
-from pandrator.web.settings_policy import BUILTIN_DEFAULTS
+from pandrator.web.db import models as m
+from pandrator.web.db.model_base import new_id
+from pandrator.web.project_copy.copy_snapshot import capture_current_project
+from pandrator.web.settings.settings_policy import BUILTIN_DEFAULTS
 
 
 def _model_cache(case: Any) -> dict[str, tuple[str, str]]:
@@ -164,8 +164,14 @@ def prepare_legacy_copy_state(state: dict[str, Any]) -> None:
     restores their canonical pre-binding defaults.
     """
     for family in (
-        "generation_plans", "generation_plan_revisions", "generation_segments", "speech_plan_reviews",
-        "audio_takes", "project_sound_plans", "project_sound_cues", "sound_variants",
+        "generation_plans",
+        "generation_plan_revisions",
+        "generation_segments",
+        "speech_plan_reviews",
+        "audio_takes",
+        "project_sound_plans",
+        "project_sound_cues",
+        "sound_variants",
         "performance_plans",
     ):
         state["rows"].pop(family, None)

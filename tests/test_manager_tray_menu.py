@@ -290,9 +290,7 @@ class TrayApplicationEngineTests(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"pystray": fake_pystray}):
             top_level = application._pystray_menu_items()
             engine_group = next(
-                item
-                for item in top_level
-                if getattr(item, "text", "").startswith("Speech engines")
+                item for item in top_level if getattr(item, "text", "").startswith("Speech engines")
             )
             engine = engine_group.submenu.items[0]
 
@@ -316,9 +314,7 @@ class TrayApplicationEngineTests(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"pystray": fake_pystray}):
             top_level = application._pystray_menu_items()
             mcp_group = next(
-                item
-                for item in top_level
-                if getattr(item, "text", "").startswith("MCP server")
+                item for item in top_level if getattr(item, "text", "").startswith("MCP server")
             )
             self.assertEqual("MCP server — Stopped", mcp_group.text)
             self.assertEqual("Start MCP", mcp_group.submenu.items[0].text)
@@ -406,8 +402,7 @@ class TrayQuitPandratorTests(unittest.TestCase):
 
         self.dialogs.ask_yes_no.assert_not_called()
         self.assertEqual(
-            "The Manager is busy starting services or running maintenance. "
-            "Try again in a moment.",
+            "The Manager is busy starting services or running maintenance. Try again in a moment.",
             self.dialogs.show_message.call_args.args[1],
         )
         self.icon.stop.assert_not_called()

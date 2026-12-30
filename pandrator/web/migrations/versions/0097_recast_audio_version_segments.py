@@ -119,9 +119,7 @@ def _create(name: str, *items: SchemaItem) -> None:
     op.create_table(name, *items)
 
 
-def _index(
-    name: str, table: str, columns: list[str], *, sqlite_where: str | None = None
-) -> None:
+def _index(name: str, table: str, columns: list[str], *, sqlite_where: str | None = None) -> None:
     indexes = sa.inspect(op.get_bind()).get_indexes(table)
     existing = next((index for index in indexes if index["name"] == name), None)
     if existing is not None:
@@ -155,9 +153,7 @@ def upgrade() -> None:
         sa.Column("generated_take_id", sa.String(length=36), nullable=True),
         sa.Column("applied_take_id", sa.String(length=36), nullable=True),
         sa.Column("applied_take_revision", sa.Integer(), nullable=True),
-        sa.ForeignKeyConstraint(
-            ["run_id"], ["generation_runs.id"], ondelete="CASCADE"
-        ),
+        sa.ForeignKeyConstraint(["run_id"], ["generation_runs.id"], ondelete="CASCADE"),
     )
     _index(_INDEX_NAME, _TABLE_NAME, _INDEX_COLUMNS, sqlite_where=_INDEX_WHERE)
 
@@ -184,8 +180,7 @@ def downgrade() -> None:
             sa.column("applied_take_revision", sa.Integer()),
         )
         distinct_run_ids = [
-            str(run_id)
-            for run_id in bind.scalars(sa.select(segments.c.run_id).distinct()).all()
+            str(run_id) for run_id in bind.scalars(sa.select(segments.c.run_id).distinct()).all()
         ]
         # Also include any zero-row v2 recast runs without loading legacy v1 blobs.
         v2_header_run_ids = [

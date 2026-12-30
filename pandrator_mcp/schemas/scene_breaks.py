@@ -52,8 +52,7 @@ class MarkSceneBreaksInput(PreviewSceneBreaksInput):
     def _job_names_the_accepted(self):
         if self.accepted_proposals and not self.proposal_job_id:
             raise ValueError(
-                "Send proposal_job_id (proposal_set.job_id of the preview) with "
-                "accepted_proposals."
+                "Send proposal_job_id (proposal_set.job_id of the preview) with accepted_proposals."
             )
         return self
 

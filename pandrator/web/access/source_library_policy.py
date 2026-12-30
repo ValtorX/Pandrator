@@ -10,7 +10,7 @@ from ..accounts.credential_resources import credential_project_clause, credentia
 from ..accounts.execution_actor import HostActor, UserActor, current_execution_actor
 from ..accounts.job_authorization import require_execution_actor_in_session
 from ..accounts.models import Workspace
-from ..models import Artifact, SessionRecord, SessionSource, SourceAsset
+from ..db.models import Artifact, SessionRecord, SessionSource, SourceAsset
 from ..projects.models import Project
 from .artifact_visibility import resource_visibility_clause
 from .contracts import AccessDenied, ProjectAction, WorkspaceNotFound
@@ -21,8 +21,13 @@ from .project_visibility import project_ids_for_user, workspace_authority
 
 def _source_action(action: ProjectAction) -> ProjectAction:
     action = validate_project_action(action)
-    if action not in {ProjectAction.READ, ProjectAction.EDIT, ProjectAction.RUN}:
-        raise TypeError("A source-library READ, EDIT or RUN action is required.")
+    if action not in {
+        ProjectAction.READ,
+        ProjectAction.EDIT,
+        ProjectAction.RUN,
+        ProjectAction.PURGE,
+    }:
+        raise TypeError("A source-library READ, EDIT, RUN or PURGE action is required.")
     return action
 
 
@@ -207,5 +212,3 @@ def source_reference_visibility_clause() -> ColumnElement[bool]:
         .where(Project.id.in_(readable.correlate(None)))
     )
     return SessionSource.session_id.in_(sessions.correlate(None))
-
-

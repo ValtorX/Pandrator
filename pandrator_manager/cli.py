@@ -18,6 +18,7 @@ from typing import Any
 import requests
 from pydantic import ValidationError
 
+from .application_work import concerns_pandrator, in_words
 from .audio_cpp_inventory import CATALOGUE_ONLY_PACKAGES
 from .autostart import autostart_adapter
 from .cli_plan import describe_plan
@@ -50,7 +51,6 @@ from .models import (
     OperationState,
 )
 from .planning import _approximate_size
-from .releases.bundles import active_release_bundle
 from .runtime_specs import application_root, runtime_python
 from .uninstall import (
     clear_uninstall_status,
@@ -72,9 +72,7 @@ MCP_CONFIG_HOSTS = (
 
 # Only these commands may create an installation in an empty folder.  All
 # others stop and say that nothing is installed there.
-_INSTALLATION_CREATING_COMMANDS = frozenset(
-    {"setup", "daemon", "start-manager", "install"}
-)
+_INSTALLATION_CREATING_COMMANDS = frozenset({"setup", "daemon", "start-manager", "install"})
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -117,13 +115,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     subparsers.add_parser(
         "releases",
-        help="Show accepted application and manager release slots.",
+        help="Show accepted Manager release slots.",
     )
     subparsers.add_parser("list", help="List component definitions and state.")
 
-    models = subparsers.add_parser(
-        "models", help="List the speech models that can be installed."
-    )
+    models = subparsers.add_parser("models", help="List the speech models that can be installed.")
     models.add_argument(
         "--language", metavar="XX", help="Only models that speak this language code."
     )
@@ -198,24 +194,19 @@ def _parser() -> argparse.ArgumentParser:
         release = subparsers.add_parser(
             command,
             help=(
-                "Review a signed product release plan."
+                "Review a signed Manager release plan."
                 if command == "release-plan"
-                else "Review or execute a signed product release."
+                else "Review or execute a signed Manager release."
             ),
         )
         release.add_argument(
             "--manifest",
             type=Path,
             required=True,
-            help="Path to the signed JSON release manifest.",
+            help="Path to the signed JSON Manager release manifest.",
         )
         release.add_argument("--expected-revision", type=int)
         release.add_argument("--offline", action="store_true")
-        release.add_argument(
-            "--keep-stopped",
-            action="store_true",
-            help="Health-check the application but leave it stopped afterward.",
-        )
         release.add_argument("--idempotency-key")
         release.add_argument("--yes", action="store_true")
         release.add_argument("--wait", action="store_true")
@@ -342,19 +333,14 @@ def _parser() -> argparse.ArgumentParser:
 
     automation_client = subparsers.add_parser(
         "automation-client",
-        help=(
-            "List or revoke Manager recovery automation clients as the "
-            "local workspace owner."
-        ),
+        help=("List or revoke Manager recovery automation clients as the local workspace owner."),
     )
     automation_client_commands = automation_client.add_subparsers(
         dest="automation_client_command",
         required=True,
     )
     automation_client_commands.add_parser("list")
-    automation_client_revoke = automation_client_commands.add_parser(
-        "revoke"
-    )
+    automation_client_revoke = automation_client_commands.add_parser("revoke")
     automation_client_revoke.add_argument("client_id", type=uuid.UUID)
     automation_client_revoke.add_argument("--idempotency-key")
     automation_client_revoke.add_argument(
@@ -405,20 +391,12 @@ def _desired(
         if not component_id:
             raise ValueError("Component ID cannot be empty.")
         current = (stored or {}).get(component_id) or {}
-        given_compute = (
-            parts[1].lower() if len(parts) > 1 and parts[1] else None
-        )
+        given_compute = parts[1].lower() if len(parts) > 1 and parts[1] else None
         if given_compute is not None:
             compute = ComputeVariant(given_compute)
         else:
-            compute = ComputeVariant(
-                str(current.get("compute") or ComputeVariant.AUTO.value)
-            )
-        quantization = (
-            parts[2].strip() or None
-            if len(parts) > 2
-            else current.get("quantization")
-        )
+            compute = ComputeVariant(str(current.get("compute") or ComputeVariant.AUTO.value))
+        quantization = parts[2].strip() or None if len(parts) > 2 else current.get("quantization")
         options = copy.deepcopy(current.get("options") or {})
         if component_id == "audio_cpp" and (models or added):
             options.pop("models", None)
@@ -427,8 +405,7 @@ def _desired(
         if (
             component_id == "pandrator"
             and listed_components_present
-            and kind
-            in {OperationKind.INSTALL, OperationKind.UPDATE, OperationKind.REPAIR}
+            and kind in {OperationKind.INSTALL, OperationKind.UPDATE, OperationKind.REPAIR}
         ):
             # The page starts Pandrator after installing, updating or repairing it.
             options["start_after_install"] = True
@@ -590,6 +567,28 @@ def _render(payload: Any, *, as_json: bool) -> None:
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2))
 
 
+def _may_interrupt(client: ManagerClient, args: argparse.Namespace) -> bool:
+    """Ask a person at the terminal before work is broken off; a script is not asked."""
+    if (
+        args.runtime_action == "start"
+        or not (sys.stdin.isatty() and sys.stderr.isatty())
+        or not concerns_pandrator(args.services)
+    ):
+        return True
+    work = client.running_work()
+    lost = [in_words(item) for item in work if not item.get("pauses")]
+    if work and not lost:
+        print("Pandrator ends after the present passage.", file=sys.stderr)
+    if not lost:
+        return True
+    print(
+        f"Pandrator is busy: {', '.join(lost)}. This would have to be started again.",
+        file=sys.stderr,
+    )
+    print("Go on? [y/N] ", end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip().casefold() in {"y", "yes"}
+
+
 def _wait_for_operation(
     client: ManagerClient,
     operation: OperationRecord,
@@ -617,13 +616,8 @@ def _wait_for_operation(
                 if state in {"failed", "recovery_required"}:
                     return status
                 if state == "cleanup_interrupted":
-                    if (
-                        uninstall_resume is None
-                        or uninstall_resume.poll() is not None
-                    ):
-                        uninstall_resume = ManagerClient.start_daemon(
-                            client.layout.workspace
-                        )
+                    if uninstall_resume is None or uninstall_resume.poll() is not None:
+                        uninstall_resume = ManagerClient.start_daemon(client.layout.workspace)
                     time.sleep(0.2)
                     continue
         time.sleep(0.5)
@@ -650,8 +644,6 @@ def _wait_for_operation(
 def _environment_problem(layout: WorkspaceLayout) -> str | None:
     """Why the application cannot run a command yet, if that is the reason."""
 
-    if active_release_bundle(layout) is not None:
-        return None
     active = active_component_path(layout, "pandrator")
     roots = [root for root in (active, layout.root / "Pandrator", layout.root) if root]
     roots.append(layout.environments / "pandrator_installer")
@@ -661,10 +653,7 @@ def _environment_problem(layout: WorkspaceLayout) -> str | None:
     # The application makes its Python environment at its first start.
     if active is not None or (layout.root / "Pandrator" / "pixi.toml").is_file():
         return "Start Pandrator once, then run this again."
-    return (
-        "Pandrator is not installed here yet. Install it and start it once, "
-        "then run this again."
-    )
+    return "Pandrator is not installed here yet. Install it and start it once, then run this again."
 
 
 def _run_application_mcp(
@@ -695,8 +684,7 @@ def _run_application_mcp(
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError(
-            "The Pandrator application runtime could not run the MCP "
-            "administration command."
+            "The Pandrator application runtime could not run the MCP administration command."
         ) from error
     if completed.returncode != 0 or not completed.stdout.strip():
         problem = _environment_problem(layout)
@@ -1001,9 +989,7 @@ def _configure_mcp_paths(
         _render(
             {
                 "source_roots": source_payload.get("source_roots", ()),
-                "output_root_configured": bool(
-                    managed.get("local_output_root_configured")
-                ),
+                "output_root_configured": bool(managed.get("local_output_root_configured")),
             },
             as_json=True,
         )
@@ -1051,9 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
                 register_silero=not args.no_silero,
             )
         if args.command == "autostart":
-            adapter = autostart_adapter(
-                WorkspaceLayout.from_value(args.workspace)
-            )
+            adapter = autostart_adapter(WorkspaceLayout.from_value(args.workspace))
             if args.action == "enable":
                 payload: Any = adapter.install(activate=not args.no_activate)
             elif args.action == "disable":
@@ -1081,23 +1065,15 @@ def main(argv: list[str] | None = None) -> int:
             and args.host != "claude-desktop"
             and not args.include_credential
         ):
-            raise ValueError(
-                "Refusing to print a bearer credential without "
-                "--include-credential."
-            )
+            raise ValueError("Refusing to print a bearer credential without --include-credential.")
         if args.command == "mcp-stdio":
-            return _run_mcp_stdio(
-                WorkspaceLayout.from_value(args.workspace)
-            )
+            return _run_mcp_stdio(WorkspaceLayout.from_value(args.workspace))
         if args.command in _INSTALLATION_CREATING_COMMANDS:
             args.workspace = str(workspace_for_folder_choice(args.workspace))
         else:
             selected_layout = WorkspaceLayout.from_value(args.workspace)
             if not selected_layout.database.is_file():
-                message = (
-                    "There is no Pandrator installation in "
-                    f"{selected_layout.root}."
-                )
+                message = f"There is no Pandrator installation in {selected_layout.root}."
                 if folder_holds_installation(selected_layout.workspace):
                     message += (
                         " This folder is itself a Pandrator installation; use "
@@ -1121,18 +1097,11 @@ def main(argv: list[str] | None = None) -> int:
                 ).json()
             else:
                 if not args.yes:
-                    raise ValueError(
-                        "Automation-client revocation requires --yes."
-                    )
+                    raise ValueError("Automation-client revocation requires --yes.")
                 payload = client.request(
                     "DELETE",
-                    (
-                        "/v1/automation/clients/"
-                        f"{args.client_id}"
-                    ),
-                    idempotency_key=(
-                        args.idempotency_key or str(uuid.uuid4())
-                    ),
+                    (f"/v1/automation/clients/{args.client_id}"),
+                    idempotency_key=(args.idempotency_key or str(uuid.uuid4())),
                 ).json()
         elif args.command in {"status", "start-manager"}:
             payload = client.status()
@@ -1140,9 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
             report = client.doctor().model_dump(mode="json")
             if args.errors_only:
                 report["checks"] = [
-                    check
-                    for check in report["checks"]
-                    if check["status"] != "pass"
+                    check for check in report["checks"] if check["status"] != "pass"
                 ]
             payload = report
         elif args.command == "legacy":
@@ -1151,16 +1118,11 @@ def main(argv: list[str] | None = None) -> int:
             inspected = client.legacy_report()
             report = inspected.get("report")
             if not inspected.get("available") or not isinstance(report, dict):
-                raise ValueError(
-                    "No legacy installer configuration was found."
-                )
-            digest = str(
-                args.source_digest or report.get("source_digest") or ""
-            )
+                raise ValueError("No legacy installer configuration was found.")
+            digest = str(args.source_digest or report.get("source_digest") or "")
             if digest != str(report.get("source_digest") or ""):
                 raise ValueError(
-                    "The supplied source digest does not match the current "
-                    "legacy inspection."
+                    "The supplied source digest does not match the current legacy inspection."
                 )
             if not args.yes:
                 payload = {
@@ -1176,40 +1138,24 @@ def main(argv: list[str] | None = None) -> int:
             payload = client.releases()
         elif args.command in {"release-plan", "release-update"}:
             try:
-                manifest = json.loads(
-                    args.manifest.expanduser().read_text(encoding="utf-8")
-                )
+                manifest = json.loads(args.manifest.expanduser().read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as error:
-                raise ValueError(
-                    f"Could not read signed release manifest: {error}"
-                ) from error
+                raise ValueError(f"Could not read signed release manifest: {error}") from error
             if not isinstance(manifest, dict):
-                raise ValueError(
-                    "Signed release manifest must be a JSON object."
-                )
+                raise ValueError("Signed release manifest must be a JSON object.")
             plan = client.create_release_plan(
                 manifest,
                 expected_revision=args.expected_revision,
                 offline=args.offline,
-                start_after_activation=not args.keep_stopped,
-                idempotency_key=(
-                    f"{args.idempotency_key}:plan"
-                    if args.idempotency_key
-                    else None
-                ),
+                idempotency_key=(f"{args.idempotency_key}:plan" if args.idempotency_key else None),
             )
-            if (
-                args.command == "release-plan"
-                or not args.yes
-                or not plan.tasks
-            ):
+            if args.command == "release-plan" or not args.yes or not plan.tasks:
                 payload = plan
             else:
                 operation = client.submit_operation(
                     plan,
                     accepted_confirmations=tuple(
-                        confirmation.key
-                        for confirmation in plan.confirmations
+                        confirmation.key for confirmation in plan.confirmations
                     ),
                     idempotency_key=(
                         f"{args.idempotency_key}:operation"
@@ -1217,25 +1163,15 @@ def main(argv: list[str] | None = None) -> int:
                         else str(uuid.uuid4())
                     ),
                 )
-                payload = (
-                    _wait_for_operation(client, operation)
-                    if args.wait
-                    else operation
-                )
+                payload = _wait_for_operation(client, operation) if args.wait else operation
         elif args.command == "uninstall":
             plan = client.create_uninstall_plan(
                 expected_revision=args.expected_revision,
                 purge_data=args.purge_data,
                 export_data=(
-                    str(args.export_data.expanduser())
-                    if args.export_data is not None
-                    else None
+                    str(args.export_data.expanduser()) if args.export_data is not None else None
                 ),
-                idempotency_key=(
-                    f"{args.idempotency_key}:plan"
-                    if args.idempotency_key
-                    else None
-                ),
+                idempotency_key=(f"{args.idempotency_key}:plan" if args.idempotency_key else None),
             )
             if not args.yes:
                 payload = plan
@@ -1243,8 +1179,7 @@ def main(argv: list[str] | None = None) -> int:
                 operation = client.submit_operation(
                     plan,
                     accepted_confirmations=tuple(
-                        confirmation.key
-                        for confirmation in plan.confirmations
+                        confirmation.key for confirmation in plan.confirmations
                     ),
                     idempotency_key=(
                         f"{args.idempotency_key}:operation"
@@ -1252,11 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
                         else str(uuid.uuid4())
                     ),
                 )
-                payload = (
-                    _wait_for_operation(client, operation)
-                    if args.wait
-                    else operation
-                )
+                payload = _wait_for_operation(client, operation) if args.wait else operation
         elif args.command == "stop-manager":
             client.stop_manager()
             payload = {"status": "manager_stopping"}
@@ -1269,8 +1200,7 @@ def main(argv: list[str] | None = None) -> int:
                         service
                         for service in client.services()
                         if service["id"] == "pandrator.api"
-                        and (service.get("health") or {}).get("state")
-                        in {"healthy", "degraded"}
+                        and (service.get("health") or {}).get("state") in {"healthy", "degraded"}
                     ),
                     None,
                 )
@@ -1294,9 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
                     # Read before the settings, so a change made elsewhere
                     # after this read is a conflict, not stale settings
                     # planned over the newer ones.
-                    expected_revision = int(
-                        client.status()["configuration_revision"]
-                    )
+                    expected_revision = int(client.status()["configuration_revision"])
                 stored = {}
                 for item in client.components():
                     current = item.get("desired")
@@ -1311,11 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
                     kind=kind,
                 ),
                 expected_revision=expected_revision,
-                idempotency_key=(
-                    f"{args.idempotency_key}:plan"
-                    if args.idempotency_key
-                    else None
-                ),
+                idempotency_key=(f"{args.idempotency_key}:plan" if args.idempotency_key else None),
             )
             if args.command == "plan" or not args.yes:
                 payload = plan
@@ -1323,8 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
                 operation = client.submit_operation(
                     plan,
                     accepted_confirmations=tuple(
-                        confirmation.key
-                        for confirmation in plan.confirmations
+                        confirmation.key for confirmation in plan.confirmations
                     ),
                     idempotency_key=(
                         f"{args.idempotency_key}:operation"
@@ -1332,12 +1255,11 @@ def main(argv: list[str] | None = None) -> int:
                         else str(uuid.uuid4())
                     ),
                 )
-                payload = (
-                    _wait_for_operation(client, operation)
-                    if args.wait
-                    else operation
-                )
+                payload = _wait_for_operation(client, operation) if args.wait else operation
         elif hasattr(args, "runtime_action"):
+            if not _may_interrupt(client, args):
+                print("Nothing was stopped.", file=sys.stderr)
+                return 1
             payload = client.runtime(
                 args.runtime_action,
                 tuple(args.services),
@@ -1348,9 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.active:
                 terminal = {value.value for value in TERMINAL_OPERATION_STATES}
                 payload = [
-                    operation
-                    for operation in payload
-                    if operation.get("state") not in terminal
+                    operation for operation in payload if operation.get("state") not in terminal
                 ]
         elif args.command == "operation":
             payload = client.request(
@@ -1370,9 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
         if _unconfirmed_change(args) and not args.json:
             print(
                 describe_plan(
-                    payload.model_dump(mode="json")
-                    if hasattr(payload, "model_dump")
-                    else payload
+                    payload.model_dump(mode="json") if hasattr(payload, "model_dump") else payload
                 )
             )
             return 0

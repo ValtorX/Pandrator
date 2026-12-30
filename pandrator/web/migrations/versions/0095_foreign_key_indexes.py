@@ -105,9 +105,7 @@ def upgrade() -> None:
     tables = sorted({table_name for _index_name, table_name, _columns in INDEXES})
     existing_by_table = {
         table_name: {
-            index["name"]: index
-            for index in inspector.get_indexes(table_name)
-            if index.get("name")
+            index["name"]: index for index in inspector.get_indexes(table_name) if index.get("name")
         }
         for table_name in tables
     }
@@ -128,9 +126,7 @@ def downgrade() -> None:
     tables = sorted({table_name for _index_name, table_name, _columns in INDEXES})
     existing_by_table = {
         table_name: {
-            index["name"]
-            for index in inspector.get_indexes(table_name)
-            if index.get("name")
+            index["name"] for index in inspector.get_indexes(table_name) if index.get("name")
         }
         for table_name in tables
     }

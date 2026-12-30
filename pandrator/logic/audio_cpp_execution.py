@@ -7,7 +7,6 @@ import ipaddress
 import json
 import math
 import os
-import sys
 import threading
 import time
 import urllib.error
@@ -16,6 +15,8 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from pandrator.runtime.file_locks import file_lock
 
 from .cancellable_process import ProcessCancelled
 
@@ -37,30 +38,6 @@ def _lock_path() -> Path:
 def _check_cancelled(cancel_event: threading.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise ProcessCancelled("Audio.cpp execution was canceled.")
-
-
-def _lock_file(handle) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _unlock_file(handle) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _wait(cancel_event: threading.Event | None, deadline: float) -> None:
@@ -104,30 +81,13 @@ def local_audio_cpp_lock(
 
         path = _lock_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+b") as handle:
-            if sys.platform == "win32":
-                # Whoever holds the lock keeps others from reading the byte as well.
-                if os.fstat(handle.fileno()).st_size == 0:
-                    handle.write(b"0")
-                    handle.flush()
-            while True:
-                _check_cancelled(cancel_event)
-                try:
-                    _lock_file(handle)
-                    break
-                except OSError as error:
-                    if error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                        raise
-                    _wait(cancel_event, deadline)
+        with file_lock(path, lambda: _wait(cancel_event, deadline)):
+            _check_cancelled(cancel_event)
+            _thread_state.depth = 1
             try:
-                _check_cancelled(cancel_event)
-                _thread_state.depth = 1
-                try:
-                    yield
-                finally:
-                    _thread_state.depth = 0
+                yield
             finally:
-                _unlock_file(handle)
+                _thread_state.depth = 0
     finally:
         _thread_lock.release()
 
@@ -232,9 +192,7 @@ def _request_json(
     try:
         return json.loads(body)
     except (UnicodeError, ValueError) as error:
-        raise AudioCppExecutionError(
-            "Local audio.cpp returned invalid model data."
-        ) from error
+        raise AudioCppExecutionError("Local audio.cpp returned invalid model data.") from error
 
 
 def _model_rows(payload: object) -> list[dict]:
@@ -243,8 +201,7 @@ def _model_rows(payload: object) -> list[dict]:
             raise ValueError("Invalid response")
         rows = payload["data"]
         if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or not isinstance(row.get("loaded"), bool)
-            for row in rows
+            not isinstance(row, dict) or not isinstance(row.get("loaded"), bool) for row in rows
         ):
             raise ValueError("Invalid model rows")
         return rows
@@ -295,12 +252,8 @@ def unload_loaded_models(
     loaded_ids = [row.get("id") for row in rows if row["loaded"]]
     if not loaded_ids:
         return
-    if any(
-        not isinstance(model_id, str) or not model_id.strip() for model_id in loaded_ids
-    ):
-        raise AudioCppExecutionError(
-            "Local audio.cpp returned invalid loaded model IDs."
-        )
+    if any(not isinstance(model_id, str) or not model_id.strip() for model_id in loaded_ids):
+        raise AudioCppExecutionError("Local audio.cpp returned invalid loaded model IDs.")
     unload = ask("/v1/tasks/unload_models", payload={"model_ids": loaded_ids})
     if not isinstance(unload, dict) or any(
         not isinstance(unload.get(key), list)
@@ -348,9 +301,7 @@ def local_tts_audio_cpp_guard(
     """Serialize local TTS with native audio.cpp work."""
     try:
         parsed = urlsplit(base_url)
-        local = parsed.scheme in {"http", "https"} and is_local_host(
-            parsed.hostname or ""
-        )
+        local = parsed.scheme in {"http", "https"} and is_local_host(parsed.hostname or "")
     except ValueError:
         local = False
     if local:

@@ -44,11 +44,7 @@ class _Supervisor:
                     component_id=spec.component_id,
                     service_key=service_id,
                     desired_running=running,
-                    endpoint=(
-                        f"http://127.0.0.1:{spec.ports[0]}"
-                        if spec.ports
-                        else None
-                    ),
+                    endpoint=(f"http://127.0.0.1:{spec.ports[0]}" if spec.ports else None),
                     port=spec.ports[0] if spec.ports else None,
                     process=(
                         ProcessIdentity(
@@ -85,9 +81,7 @@ class _Supervisor:
             raise self.fail_start
         spec = self.specs[service_id]
         for dependency in spec.dependencies:
-            self.start(
-                dependency, cancellation=cancellation, stoppable=stoppable
-            )
+            self.start(dependency, cancellation=cancellation, stoppable=stoppable)
         self.started.append(service_id)
         self.running.add(service_id)
         return self.snapshot()[0]
@@ -160,9 +154,7 @@ class ApplicationRuntimeTests(unittest.TestCase):
         )
 
     def _running_supervisor(self) -> _Supervisor:
-        supervisor = _Supervisor(
-            running={PANDRATOR_API_SERVICE, PANDRATOR_WORKER_SERVICE}
-        )
+        supervisor = _Supervisor(running={PANDRATOR_API_SERVICE, PANDRATOR_WORKER_SERVICE})
         for spec in _specs(self.layout, exposure=EndpointExposure(port=18097)):
             supervisor.replace_spec(spec)
         return supervisor
@@ -197,9 +189,7 @@ class ApplicationRuntimeTests(unittest.TestCase):
             answer = session.return_value.__enter__.return_value.post.return_value
             answer.status_code = 200
             answer.json.return_value = {"token": "sign-in"}
-            self.assertEqual(
-                "http://127.0.0.1:18097/#bootstrap=sign-in", runtime.launch_url()
-            )
+            self.assertEqual("http://127.0.0.1:18097/#bootstrap=sign-in", runtime.launch_url())
             stopped = self._runtime(_Supervisor())
             with self.assertRaises(ManagerError) as refused:
                 stopped.launch_url()
@@ -215,6 +205,35 @@ class ApplicationRuntimeTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "application_start_failed")
         self.assertEqual(raised.exception.http_status, 409)
         self.assertIn("port is taken", raised.exception.message)
+
+    def test_recordings_pause_before_every_way_to_end_pandrator(self):
+        ways = {
+            "stop": (lambda runtime: runtime.stop(), False),
+            "restart": (lambda runtime: runtime.restart(), True),
+            "network": (
+                lambda runtime: runtime.update_network(
+                    EndpointExposure(port=18098),
+                    restart_if_running=True,
+                    secure_transport=False,
+                    remote_addr="127.0.0.1",
+                ),
+                True,
+            ),
+        }
+        for name, (end, goes_on) in ways.items():
+            with self.subTest(name):
+                supervisor = self._running_supervisor()
+                runtime = self._runtime(supervisor)
+                asked = []
+
+                def ask(_endpoint, path="", body=None, *, asked=asked, supervisor=supervisor):
+                    asked.append((path, (body or {}).get("goes_on"), list(supervisor.stopped)))
+                    return []
+
+                with mock.patch.object(runtime.work, "_ask", ask):
+                    end(runtime)
+                self.assertEqual(("/pause", goes_on, []), asked[0])
+                self.assertTrue(supervisor.stopped)
 
     def test_network_change_restarts_services_without_http(self):
         supervisor = self._running_supervisor()

@@ -36,13 +36,14 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import wave
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
+
+from pandrator.runtime.work_folders import WorkFolder
 
 from . import audio_cpp_assets as assets
 from . import audio_cpp_cli
@@ -97,11 +98,7 @@ def isolation_mode(settings: dict) -> str:
 
 def _backend(settings: dict) -> str:
     backend = (
-        str(
-            settings.get("audio_cpp_backend")
-            or settings.get("stt_compute_backend")
-            or "best"
-        )
+        str(settings.get("audio_cpp_backend") or settings.get("stt_compute_backend") or "best")
         .strip()
         .lower()
     )
@@ -120,15 +117,19 @@ def _timeout_seconds(settings: dict, *, duration_seconds: float = 0.0) -> float:
             "audio_cpp_timeout_seconds must be a number of seconds."
         ) from error
     if not math.isfinite(timeout):
-        raise AudioProcessingError(
-            "audio_cpp_timeout_seconds must be a finite number of seconds."
-        )
+        raise AudioProcessingError("audio_cpp_timeout_seconds must be a finite number of seconds.")
     if timeout <= 0:
         # RoFormer already windows internally but can run slower than real time
         # on older GPUs. Budget six times the recording plus startup, retaining
         # the one-hour floor and finite 24-hour ceiling. Explicit limits win.
         return min(max(_DEFAULT_TIMEOUT_SECONDS, duration_seconds * 6 + 120), 24 * 3600.0)
     return min(timeout, 24 * 3600.0)
+
+
+def generation_seconds(sound_seconds: float, backend: str) -> float:
+    """How long making a sound may take. A song on the processor takes hours."""
+    per_second = 60 if backend == "cpu" else 20
+    return min(max(_DEFAULT_TIMEOUT_SECONDS, sound_seconds * per_second), 24 * 3600.0)
 
 
 def _int_setting(settings: dict, key: str, default: int, minimum: int) -> int:
@@ -150,9 +151,7 @@ def _wav_info(path: Path) -> dict:
                     wav.setpos(frames - 1)
                     tail = wav.readframes(1)
                 except (OSError, wave.Error, EOFError) as error:
-                    raise AudioProcessingError(
-                        f"Truncated WAV data in file: {path}"
-                    ) from error
+                    raise AudioProcessingError(f"Truncated WAV data in file: {path}") from error
                 if len(tail) < params.sampwidth * params.nchannels:
                     raise AudioProcessingError(f"Truncated WAV data in file: {path}")
     except AudioProcessingError:
@@ -306,14 +305,11 @@ def native_error_tail(error: BaseException, *, max_chars: int = 500) -> str:
     if not text:
         return ""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    marked = [
-        line for line in lines
-        if any(marker in line.lower() for marker in _ERROR_MARKERS)
-    ]
-    chosen = (marked[-5:] if marked else lines[-5:])
+    marked = [line for line in lines if any(marker in line.lower() for marker in _ERROR_MARKERS)]
+    chosen = marked[-5:] if marked else lines[-5:]
     reason = "; ".join(chosen)
     if len(reason) > max_chars:
-        reason = "..." + reason[-(max_chars - 3):]
+        reason = "..." + reason[-(max_chars - 3) :]
     return reason
 
 
@@ -381,10 +377,7 @@ def _run_child(
     try:
         # FFmpeg normalization does not load a model. Native inference shares
         # the process lock and GPU-residency check with local TTS requests.
-        with (
-            native_audio_cpp_guard(command, internal)
-            if "--family" in command else nullcontext()
-        ):
+        with native_audio_cpp_guard(command, internal) if "--family" in command else nullcontext():
             run_cancellable(
                 command,
                 cancel_event=internal,
@@ -421,13 +414,9 @@ def _validate_output_wav(path: Path, expected_duration: float, label: str) -> di
         raise AudioProcessingError(f"audio.cpp {label} produced no output file.")
     try:
         if path.stat().st_size <= 0:
-            raise AudioProcessingError(
-                f"audio.cpp {label} produced an empty output; not accepted."
-            )
+            raise AudioProcessingError(f"audio.cpp {label} produced an empty output; not accepted.")
     except OSError as error:
-        raise AudioProcessingError(
-            f"audio.cpp {label} output is unreadable: {error}"
-        ) from error
+        raise AudioProcessingError(f"audio.cpp {label} output is unreadable: {error}") from error
     info = _wav_info(path)
     # Bounded absolute tolerance only: 1024 samples at the output rate,
     # capped at 50 ms. No duration-relative allowance (1% would be 36 s/hour).
@@ -445,9 +434,7 @@ def _reject_same_path(origin: Path, target: Path, operation: str) -> None:
     try:
         same = origin.resolve() == target.resolve()
     except OSError as error:
-        raise AudioProcessingError(
-            f"Could not resolve {operation} paths: {error}"
-        ) from error
+        raise AudioProcessingError(f"Could not resolve {operation} paths: {error}") from error
     if same:
         raise AudioProcessingError(
             f"{operation} source and destination are the same file; "
@@ -455,20 +442,21 @@ def _reject_same_path(origin: Path, target: Path, operation: str) -> None:
         )
 
 
-def _atomic_install(staged: Path, destination: Path) -> None:
-    # Stage inside the destination directory so os.replace stays on one
-    # filesystem (/tmp and the workspace are often different mounts).
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        dir=destination.parent, prefix=".pandrator-install-", delete=False
-    ) as output:
-        slot = Path(output.name)
-    try:
-        shutil.copyfile(staged, slot)
-        os.replace(slot, destination)
-    except BaseException:
-        slot.unlink(missing_ok=True)
-        raise
+def _work_folder(target: Path, purpose: str) -> WorkFolder:
+    """Beside the result: the system's temporary folder may lie in memory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return WorkFolder(purpose, target.parent)
+
+
+def _require_space_for_stems(folder: Path, model_input: dict) -> None:
+    """The separation writes up to four parts, each as large as its input."""
+    size = model_input["frames"] * model_input["channels"] * model_input["sampwidth"]
+    free = shutil.disk_usage(folder).free
+    if free < 4 * size:
+        raise AudioProcessingError(
+            f"Not enough free space to separate the voice: {4 * size / 1e9:.1f} GB are needed "
+            f"for a while, and {free / 1e9:.1f} GB are free."
+        )
 
 
 def isolate_vocals(
@@ -496,11 +484,9 @@ def isolate_vocals(
     _reject_same_path(origin, target, "Vocal isolation")
     model_id = ISOLATION_MODEL[mode]
     model_spec = assets.model_info(model_id)
-    model = assets.ensure_model(
-        model_id, values, cancel_event=cancel_event, progress=progress
-    )
+    model = assets.ensure_model(model_id, values, cancel_event=cancel_event, progress=progress)
     executable = assets.resolve_executable(values)
-    with tempfile.TemporaryDirectory(prefix="pandrator-isolate-") as temporary:
+    with _work_folder(target, "isolate") as temporary:
         root = Path(temporary)
         normalized, model_input = _normalize_wav(
             origin,
@@ -513,6 +499,7 @@ def isolate_vocals(
             label="isolation-input",
             progress=progress,
         )
+        _require_space_for_stems(root, model_input)
         if progress is not None:
             progress("isolate", 0, 1)
         out_dir = root / "stems"
@@ -546,12 +533,8 @@ def isolate_vocals(
         _run_child(command, isolation_settings, cancel_event, run_func, purpose="vocal isolation")
         check_cancelled(cancel_event)
         vocals = out_dir / "vocals.wav"
-        output_info = _validate_output_wav(
-            vocals, model_input["duration_s"], "vocal isolation"
-        )
-        staged = root / "vocals-out.wav"
-        shutil.copyfile(vocals, staged)
-        _atomic_install(staged, target)
+        output_info = _validate_output_wav(vocals, model_input["duration_s"], "vocal isolation")
+        os.replace(vocals, target)
     if progress is not None:
         progress("isolate", 1, 1)
         progress("install", 1, 1)
@@ -596,7 +579,7 @@ def clean_voice_sample(
     )
     model_dir = model.parent if model.suffix == ".safetensors" else model
     executable = assets.resolve_executable(values)
-    with tempfile.TemporaryDirectory(prefix="pandrator-clean-voice-") as temporary:
+    with _work_folder(target, "clean-voice") as temporary:
         root = Path(temporary)
         normalized, model_input = _normalize_wav(
             origin,
@@ -635,10 +618,8 @@ def clean_voice_sample(
         ]
         _run_child(command, values, cancel_event, run_func, purpose="voice cleanup")
         check_cancelled(cancel_event)
-        output_info = _validate_output_wav(
-            enhanced, model_input["duration_s"], "voice cleanup"
-        )
-        _atomic_install(enhanced, target)
+        output_info = _validate_output_wav(enhanced, model_input["duration_s"], "voice cleanup")
+        os.replace(enhanced, target)
     if progress is not None:
         progress("clean", 1, 1)
         progress("install", 1, 1)

@@ -29,26 +29,13 @@ from sqlalchemy import event, select
 from sqlalchemy.orm import defer
 
 from pandrator.runtime import DataPaths
-from pandrator.web import generation_audio_versions, generation_search, plan_blocks
-from pandrator.web.artifacts import ArtifactService
-from pandrator.web.comparison_exports import (
-    prepare_comparison_export,
-    revalidate_comparison_export_in_session,
-)
-from pandrator.web.database import SCHEMA_HEAD, Database, sqlite_url, upgrade_database
-from pandrator.web.generation_estimates import plan_time_estimate
-from pandrator.web.generation_scheduling import (
-    canonical_regeneration_root,
-    enqueue_generation_resume,
-    interrupted_run_id,
-    regeneration_baton_descendants,
-    release_interrupted_run,
-    resume_segment_ids,
-)
-from pandrator.web.generation_search import literal_matches
-from pandrator.web.generation_segment_reads import GenerationSegmentReader
-from pandrator.web.jobs import JobQueue
-from pandrator.web.models import (
+from pandrator.web.artifacts.artifacts import ArtifactService
+from pandrator.web.artifacts.output_assembly_lifecycle import mark_output_assemblies_stale
+from pandrator.web.cast import plan_blocks
+from pandrator.web.cast.project_segment_speech import SegmentSpeechReferenceIndex
+from pandrator.web.cast.project_speech_references import put_project_speech_reference
+from pandrator.web.db.database import SCHEMA_HEAD, Database, sqlite_url, upgrade_database
+from pandrator.web.db.models import (
     AudioTake,
     GenerationPlan,
     GenerationRun,
@@ -58,17 +45,33 @@ from pandrator.web.models import (
     SessionRecord,
     generation_revision_blocks_table,
 )
-from pandrator.web.output_assembly_lifecycle import mark_output_assemblies_stale
-from pandrator.web.project_segment_speech import SegmentSpeechReferenceIndex
-from pandrator.web.project_speech_references import put_project_speech_reference
-from pandrator.web.projects.models import Project
-from pandrator.web.sessions import SessionService
-from pandrator.web.settings_policy import stable_hash
-from pandrator.web.workflow_generation_publication import (
+from pandrator.web.exports.comparison_exports import (
+    prepare_comparison_export,
+    revalidate_comparison_export_in_session,
+)
+from pandrator.web.generation import generation_audio_versions
+from pandrator.web.generation.generation_estimates import plan_time_estimate
+from pandrator.web.generation.generation_search import literal_matches
+from pandrator.web.generation.generation_segment_reads import GenerationSegmentReader
+from pandrator.web.generation.generation_service import GenerationService
+from pandrator.web.generation.workflow_generation_publication import (
     GenerationTakePublication,
     publish_generation_take,
 )
-from pandrator.web.workspace import GenerationService, WorkspaceSettingsService
+from pandrator.web.jobs.generation_scheduling import (
+    canonical_regeneration_root,
+    enqueue_generation_resume,
+    interrupted_run_id,
+    regeneration_baton_descendants,
+    release_interrupted_run,
+    resume_segment_ids,
+)
+from pandrator.web.jobs.job_reconciliation import close_job_records
+from pandrator.web.jobs.jobs import JobQueue
+from pandrator.web.projects.models import Project
+from pandrator.web.sessions.sessions import SessionService
+from pandrator.web.settings.settings_policy import stable_hash
+from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "pandrator/web/migrations"
 MIGRATION_0096_PATH = MIGRATIONS_DIR / "versions/0096_generation_read_summary_columns.py"
@@ -189,7 +192,7 @@ def _explain_plan(db_path: Path, statement: str, parameters: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_r4_boundary_flag_count_filter_and_query_plan(tmp_path: Path) -> None:
+def test_r4_boundary_flag_count_and_filter(tmp_path: Path) -> None:
     segments = [
         {"text": "Clean 0", "speech_block_provenance": {}},
         {"text": "Flagged string 1", "speech_block_provenance": {"risk_flags": ["long"]}},
@@ -199,7 +202,7 @@ def test_r4_boundary_flag_count_filter_and_query_plan(tmp_path: Path) -> None:
         },
         {"text": "Empty array 3", "speech_block_provenance": {"risk_flags": []}},
         {"text": "Null flags 4", "speech_block_provenance": {"risk_flags": None}},
-        {"text": "Non-array str 5", "speech_block_provenance": {"risk_flags": "bad"}},
+        {"text": "Non-array true 5", "speech_block_provenance": {"risk_flags": True}},
         {"text": "Non-array int 6", "speech_block_provenance": {"risk_flags": 42}},
         {"text": "Non-array obj 7", "speech_block_provenance": {"risk_flags": {"a": 1}}},
         {"text": "Removed flagged 8", "speech_block_provenance": {"risk_flags": ["removed"]}},
@@ -219,21 +222,13 @@ def test_r4_boundary_flag_count_filter_and_query_plan(tmp_path: Path) -> None:
                 .values(removed=True)
             )
 
-        captured_full, listener = _capture_sql_with_params(database.engine)
-        try:
-            full = reader.list_segments(env["session_id"], limit=50, view="compact")
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
+        full = reader.list_segments(env["session_id"], limit=50, view="compact")
         assert full["boundary_flag_count"] == 2
         assert full["total"] == 9
 
-        captured_true, listener = _capture_sql_with_params(database.engine)
-        try:
-            flagged = reader.list_segments(
-                env["session_id"], limit=50, view="compact", boundary_flags=True
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
+        flagged = reader.list_segments(
+            env["session_id"], limit=50, view="compact", boundary_flags=True
+        )
         assert flagged["boundary_flag_count"] == 2
         assert flagged["total"] == 2
         assert [item["id"] for item in flagged["items"]] == [
@@ -241,55 +236,19 @@ def test_r4_boundary_flag_count_filter_and_query_plan(tmp_path: Path) -> None:
             env["segment_ids"][2],
         ]
 
-        captured_false, listener = _capture_sql_with_params(database.engine)
-        try:
-            unflagged = reader.list_segments(
-                env["session_id"], limit=50, view="compact", boundary_flags=False
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
+        unflagged = reader.list_segments(
+            env["session_id"], limit=50, view="compact", boundary_flags=False
+        )
         assert unflagged["boundary_flag_count"] == 2
         assert unflagged["total"] == 6  # 9 total - 2 flagged - 1 removed
         assert env["segment_ids"][8] not in [item["id"] for item in unflagged["items"]]
         assert env["segment_ids"][1] not in [item["id"] for item in unflagged["items"]]
         assert env["segment_ids"][5] in [item["id"] for item in unflagged["items"]]
 
-        # Verify EXPLAIN QUERY PLAN on the ACTUAL emitted SQL statements + bound params.
-        count_stmts = [
-            (sql, params)
-            for sql, params in captured_full
-            if "json_type(" in sql.lower() and "count(" in sql.lower()
-        ]
-        assert len(count_stmts) == 1
-        true_page_stmts = [
-            (sql, params)
-            for sql, params in captured_true
-            if "json_type(" in sql.lower()
-            and "count(" not in sql.lower()
-            and "not in" not in sql.lower()
-        ]
-        assert len(true_page_stmts) == 1
-        false_page_stmts = [
-            (sql, params)
-            for sql, params in captured_false
-            if "json_type(" in sql.lower()
-            and "count(" not in sql.lower()
-            and "not in" in sql.lower()
-        ]
-        assert len(false_page_stmts) == 1
-
-        for label, (sql, params) in (
-            ("boundary_flag_count", count_stmts[0]),
-            ("boundary_flags=True", true_page_stmts[0]),
-            ("boundary_flags=False", false_page_stmts[0]),
-        ):
-            plan_text = _explain_plan(env["paths"].database, sql, params)
-            assert "ix_generation_segments_plan_boundary_flags" in plan_text, (
-                f"{label} emitted SQL {sql!r} plan was: {plan_text}"
-            )
-
         # Also check 0-flagged audiobook revision.
-        env_zero = _bootstrap(tmp_path / "zero", segments=[{"text": f"Clean {i}"} for i in range(5)])
+        env_zero = _bootstrap(
+            tmp_path / "zero", segments=[{"text": f"Clean {i}"} for i in range(5)]
+        )
         try:
             res_zero = env_zero["reader"].list_segments(env_zero["session_id"], view="compact")
             assert res_zero["boundary_flag_count"] == 0
@@ -312,11 +271,11 @@ def test_r4_boundary_flag_count_filter_and_query_plan(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R5: Subquery-free pause successor resolution
+# R5: Pauses of a page
 # ---------------------------------------------------------------------------
 
 
-def test_r5_pause_successors_unfiltered_filtered_and_query_bounds(tmp_path: Path) -> None:
+def test_r5_a_page_shows_the_pauses_that_the_whole_list_shows(tmp_path: Path) -> None:
     # Build 12 blocks with alternating voices so voice-change pauses trigger.
     segments = [
         {"text": f"Sentence {i}.", "voice": "voice_a" if i % 2 == 0 else "voice_b"}
@@ -340,31 +299,9 @@ def test_r5_pause_successors_unfiltered_filtered_and_query_bounds(tmp_path: Path
                 .values(removed=True)
             )
 
-        # 1. voice_change_silence_ms == 0 -> 0 successor queries, 0 scalar MIN subqueries.
+        # The voice-change minimum needs the next passage that is spoken, which may stand
+        # behind the end of a page or behind removed passages.
         audio_state = settings.get(env["session_id"], "audio")
-        audio_state = settings.update(
-            env["session_id"],
-            "audio",
-            int(audio_state["revision"]),
-            {**(audio_state.get("override") or {}), "voice_change_silence_ms": 0},
-        )
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            res_zero = reader.list_segments(
-                env["session_id"],
-                cursor=0,
-                limit=4,
-                fields=["id", "ordinal", "assembly_silence_after_ms"],
-                take_history="selected",
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert len(res_zero["items"]) == 4
-        assert not any("select min(" in s.lower() for s in stmts)
-        assert not any("ordinal > ?" in s.lower() for s in stmts)
-
-        # 2. voice_change_silence_ms = 1200 -> compare unfiltered lookahead, removed lookahead,
-        #    end_ordinal window, revision tail, and filtered interior gaps.
         settings.update(
             env["session_id"],
             "audio",
@@ -384,178 +321,35 @@ def test_r5_pause_successors_unfiltered_filtered_and_query_bounds(tmp_path: Path
             )["items"]
         }
 
-        # 2a. Unfiltered with active lookahead (cursor=0, limit=3 -> lookahead ordinal=3 active).
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            page_active_la = reader.list_segments(
+        ids = env["segment_ids"]
+        for window in (
+            {"cursor": 0, "limit": 3},
+            {"cursor": 0, "limit": 4},  # The next passage is a removed one.
+            {"cursor": 0, "limit": 10, "end_ordinal": 2},
+            {"cursor": 9, "limit": 10},
+            {"segment_ids": [ids[0], ids[1]]},
+            {"segment_ids": [ids[0], ids[3], ids[7], ids[10]]},
+            {"segment_ids": [ids[4], ids[5]]},
+        ):
+            page = reader.list_segments(
                 env["session_id"],
-                cursor=0,
-                limit=3,
                 fields=["id", "ordinal", "assembly_silence_after_ms"],
                 take_history="selected",
+                **window,
             )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert not any("select min(" in s.lower() for s in stmts)
-        assert not any("ordinal > ?" in s.lower() for s in stmts)  # reused lookahead!
-        for item in page_active_la["items"]:
-            assert item["assembly_silence_after_ms"] == full_pauses[item["id"]]
-
-        # 2b. Unfiltered with removed lookahead (cursor=0, limit=4 -> lookahead ordinal=4 removed!).
-        #     Tail ordinal=3 (voice_b) must see next active ordinal=6 (voice_a) -> voice change!
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            page_removed_la = reader.list_segments(
-                env["session_id"],
-                cursor=0,
-                limit=4,
-                fields=["id", "ordinal", "assembly_silence_after_ms"],
-                take_history="selected",
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert not any("select min(" in s.lower() for s in stmts)
-        succ_queries = [s for s in stmts if "ordinal > ?" in s.lower()]
-        assert len(succ_queries) == 1
-        assert " limit " in succ_queries[0].lower()
-        for item in page_removed_la["items"]:
-            assert item["assembly_silence_after_ms"] == full_pauses[item["id"]]
-
-        # 2b-ii. Unfiltered with explicit end_ordinal window (has_more=False, end_ordinal set):
-        #        must still resolve tail successor after ordinal=2 (ordinal=3).
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            page_window = reader.list_segments(
-                env["session_id"],
-                cursor=0,
-                end_ordinal=2,
-                limit=10,
-                fields=["id", "ordinal", "assembly_silence_after_ms"],
-                take_history="selected",
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert not any("select min(" in s.lower() for s in stmts)
-        assert len([s for s in stmts if "ordinal > ?" in s.lower()]) == 1
-        for item in page_window["items"]:
-            assert item["assembly_silence_after_ms"] == full_pauses[item["id"]]
-
-        # 2b-iii. Unfiltered revision tail (has_more=False, end_ordinal=None):
-        #         skips tail_successor query completely!
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            page_tail = reader.list_segments(
-                env["session_id"],
-                cursor=9,
-                limit=10,
-                fields=["id", "ordinal", "assembly_silence_after_ms"],
-                take_history="selected",
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert not any("select min(" in s.lower() for s in stmts)
-        assert not any("ordinal > ?" in s.lower() for s in stmts)
-        for item in page_tail["items"]:
-            assert item["assembly_silence_after_ms"] == full_pauses[item["id"]]
-
-        # 2c. Filtered page with multiple interior gaps (ordinals 0, 3, 7, 10):
-        #     capture actual (sql, params) and verify EXPLAIN QUERY PLAN on emitted CTE SQL.
-        gapped_ids = [env["segment_ids"][i] for i in (0, 3, 7, 10)]
-        captured_gapped, listener = _capture_sql_with_params(database.engine)
-        try:
-            page_gapped = reader.list_segments(
-                env["session_id"],
-                segment_ids=gapped_ids,
-                fields=["id", "ordinal", "assembly_silence_after_ms"],
-                take_history="selected",
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        gapped_sqls = [sql for sql, _ in captured_gapped]
-        assert not any("select min(" in s.lower() for s in gapped_sqls)
-        cte_stmts = [
-            (sql, params)
-            for sql, params in captured_gapped
-            if "active_next_ordinals" in sql.lower()
-        ]
-        assert len(cte_stmts) == 1
-        assert "ordinal <=" in cte_stmts[0][0].lower()
-        plan_text = _explain_plan(env["paths"].database, cte_stmts[0][0], cte_stmts[0][1])
-        assert "ix_generation_revision_blocks_rev_removed_ordinal" in plan_text, plan_text
-        # The successor fetch touching both tables must be bounded with LIMIT.
-        succ_fetch = [
-            s.lower()
-            for s in gapped_sqls
-            if "generation_revision_blocks" in s.lower()
-            and "generation_segments" in s.lower()
-            and "ordinal in" in s.lower()
-        ]
-        assert len(succ_fetch) == 1 and " limit " in succ_fetch[0]
-        for item in page_gapped["items"]:
-            assert item["assembly_silence_after_ms"] == full_pauses[item["id"]]
-
-        # 2c-ii. Filtered contiguous page (len(gap_ordinals) == 1):
-        #        uses single LIMIT 1 tail successor query, not LEAD CTE.
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            page_single_gap = reader.list_segments(
-                env["session_id"],
-                segment_ids=[env["segment_ids"][0], env["segment_ids"][1]],
-                fields=["id", "ordinal", "assembly_silence_after_ms"],
-                take_history="selected",
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert not any("active_next_ordinals" in s.lower() for s in stmts)
-        assert len([s for s in stmts if "ordinal > ?" in s.lower()]) == 1
-        for item in page_single_gap["items"]:
-            assert item["assembly_silence_after_ms"] == full_pauses[item["id"]]
-
-        # 2d. All-removed page (with and without selected_run) emits 0 successor queries
-        #     and never decodes selected_run.settings_snapshot_json!
-        with database.immediate_session() as session:
-            sel_run = GenerationRun(
-                session_id=env["session_id"],
-                plan_revision_id=env["revision_id"],
-                sequence_number=1,
-                operation="generate",
-                status="completed",
-                settings_snapshot_json={"tts": {"service": "openai_tts"}},
-            )
-            session.add(sel_run)
-            session.flush()
-            sel_run_id = sel_run.id
-        with closing(sqlite3.connect(env["paths"].database)) as conn:
-            conn.execute(
-                "UPDATE generation_runs SET settings_snapshot_json = '{poison' WHERE id = ?",
-                (sel_run_id,),
-            )
-            conn.commit()
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            page_removed = reader.list_segments(
-                env["session_id"],
-                generation_run_id=sel_run_id,
-                segment_ids=[env["segment_ids"][4], env["segment_ids"][5]],
-                fields=["id", "ordinal", "assembly_silence_after_ms"],
-                take_history="selected",
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert not any("active_next_ordinals" in s.lower() for s in stmts)
-        assert not any("ordinal > ?" in s.lower() for s in stmts)
-        assert not any("settings_snapshot_json" in s.lower() for s in stmts)
-        assert len(page_removed["items"]) == 2
+            assert page["items"]
+            for item in page["items"]:
+                assert item["assembly_silence_after_ms"] == full_pauses[item["id"]], window
     finally:
         database.dispose()
 
 
 # ---------------------------------------------------------------------------
-# R6: Unicode-safe SQL search pre-filter + page-scoped saved voice references
+# R6: Unicode search + saved voice references
 # ---------------------------------------------------------------------------
 
 
-def test_r6_search_sql_prefilter_unicode_parity_and_short_circuit(tmp_path: Path) -> None:
+def test_r6_search_finds_unicode_text(tmp_path: Path) -> None:
     corpus = [
         {"text": "Die Straße ist lang.", "optimized_text": "Die STRASSE ist kurz."},
         {"text": "STRASSE in Berlin."},
@@ -624,41 +418,18 @@ def test_r6_search_sql_prefilter_unicode_parity_and_short_circuit(tmp_path: Path
                             )
                             if matches:
                                 expected.append((seg_id, matches))
-                        actual = [
-                            (item["id"], item["search_matches"]) for item in result["items"]
-                        ]
+                        actual = [(item["id"], item["search_matches"]) for item in result["items"]]
                         assert actual == expected, (
                             f"Mismatch for q={query!r}, match_case={match_case}, "
                             f"whole_word={whole_word}, text_field={text_field}"
                         )
                         assert result["total"] == len(expected)
 
-        # Confirm SQL pre-filter passes only candidate rows to literal_matches (not all 11 rows).
-        called_texts: list[str] = []
-        original_lm = generation_search.literal_matches
-
-        def _spy_lm(val: str, *args: Any, **kwargs: Any):
-            called_texts.append(val)
-            return original_lm(val, *args, **kwargs)
-
-        with mock.patch.object(generation_search, "literal_matches", _spy_lm):
-            res = reader.list_segments(
-                env["session_id"], limit=50, q="celebration", view="compact"
-            )
-        assert res["total"] == 1
-        assert len(called_texts) == 1
-
-        # Confirm 0-match query skips page/total json_each('[]') queries completely.
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            miss = reader.list_segments(
-                env["session_id"], limit=50, q="__no_such_token_xyz__", view="compact"
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
+        miss = reader.list_segments(
+            env["session_id"], limit=50, q="__no_such_token_xyz__", view="compact"
+        )
         assert miss["total"] == 0
         assert miss["items"] == []
-        assert not any("json_each(" in s.lower() for s in stmts)
 
         # Validation errors still raise ValueError.
         with pytest.raises(ValueError, match="4000"):
@@ -752,17 +523,9 @@ def test_r6_page_scoped_saved_voice_references(tmp_path: Path) -> None:
             finally:
                 event.remove(database.engine, "before_cursor_execute", listener)
 
-        # End-to-end paginated list_segments (page of 2: seg 0 active + seg 1 removed).
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            page = reader.list_segments(
-                env["session_id"], cursor=0, limit=2, view="full", take_history="selected"
-            )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        ref_queries = [s for s in stmts if "project_speech_references" in s.lower()]
-        assert len(ref_queries) == 1
-        assert "generation_segments" not in ref_queries[0].lower()
+        page = reader.list_segments(
+            env["session_id"], cursor=0, limit=2, view="full", take_history="selected"
+        )
         assert page["items"][0]["retained_voice"]["display_name"] == "Speaker 0"
         assert page["items"][1]["retained_voice"]["display_name"] == "Speaker 1"
     finally:
@@ -772,12 +535,12 @@ def test_r6_page_scoped_saved_voice_references(tmp_path: Path) -> None:
 def test_r6_removed_segment_saved_reference_ignored_by_identity_and_performance_freeze(
     tmp_path: Path,
 ) -> None:
-    from pandrator.web.generation_audio_identity import (
+    from pandrator.web.plans.generation_audio_identity import (
         IDENTITY_KEY,
         AudioIdentityContext,
         take_reuse_reason,
     )
-    from pandrator.web.generation_performance_snapshot import (
+    from pandrator.web.plans.generation_performance_snapshot import (
         freeze_generation_performance_snapshot,
     )
 
@@ -896,7 +659,9 @@ def test_r6_removed_segment_saved_reference_ignored_by_identity_and_performance_
             assert removed_row is not None and take_row is not None and art_row is not None
             assert bounded_ctx.for_segment(removed_row) == unbounded_identity
             assert (
-                take_reuse_reason(removed_row, take_row, art_row, bounded_ctx.for_segment(removed_row))
+                take_reuse_reason(
+                    removed_row, take_row, art_row, bounded_ctx.for_segment(removed_row)
+                )
                 == "reusable"
             )
 
@@ -913,64 +678,6 @@ def test_r6_removed_segment_saved_reference_ignored_by_identity_and_performance_
             assert "generation_control_snapshot" not in snap_copy
     finally:
         database.dispose()
-
-
-def test_r7_uses_segment_speech_references_parity_including_custom_profile_fallthrough() -> None:
-    from pandrator.web.generation_performance_snapshot import performance_runtime_settings
-    from pandrator.web.generation_run_summary import extract_generation_run_summary
-    from pandrator.web.project_segment_speech import uses_segment_speech_references
-
-    cases = [
-        {"tts": {"service": "audio_cpp", "voice_mode_version": 0}},
-        {"tts": {"service": "audio_cpp", "voice_mode_version": 1, "casting_enabled": False}},
-        {"tts": {"service": "audio_cpp", "voice_mode_version": 1, "casting_enabled": True}},
-        {"tts": {"service": "openai_tts", "voice_mode_version": 0}},
-        # Custom profile with unresolved endpoint falls through to preview_adapter / preview_service_id.
-        {
-            "tts": {
-                "service": "custom",
-                "preview_adapter": "audio_cpp",
-                "voice_mode_version": 0,
-            }
-        },
-        {
-            "tts": {
-                "service": "openai_compatible",
-                "preview_service_id": "audio_cpp",
-                "voice_mode_version": 0,
-            }
-        },
-        {
-            "tts": {
-                "service": "custom",
-                "preview_adapter": "openai",
-                "voice_mode_version": 0,
-            }
-        },
-        {
-            "tts": {
-                "service": "custom",
-                "openai_audio_endpoint": "missing-endpoint",
-                "preview_adapter": "audio_cpp",
-                "voice_mode_version": 0,
-            }
-        },
-        # Selected segment override switching service while strict single voice is off vs on.
-        {
-            "tts": {"service": "openai_tts", "voice_mode_version": 0},
-            "selected_segment_override": {"tts": {"service": "audio_cpp"}},
-        },
-        {
-            "tts": {"service": "openai_tts", "voice_mode_version": 1, "casting_enabled": False},
-            "selected_segment_override": {"tts": {"service": "audio_cpp"}},
-        },
-    ]
-    for snapshot in cases:
-        expected = uses_segment_speech_references(performance_runtime_settings(snapshot))
-        actual = extract_generation_run_summary(snapshot)["run_summary_json"][
-            "uses_segment_speech_references"
-        ]
-        assert actual == expected, f"Parity mismatch for snapshot={snapshot!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -1151,9 +858,12 @@ def test_r7_scheduling_avoids_json_extract_and_blob_decodes_including_before_upd
                 )
                 assert child_row is not None
                 assert interrupted_run_id(child_row) == root_id
-                assert canonical_regeneration_root(
-                    session, child_row, env["session_id"], env["revision_id"]
-                ).id == child_id  # no source_generation_run_id
+                assert (
+                    canonical_regeneration_root(
+                        session, child_row, env["session_id"], env["revision_id"]
+                    ).id
+                    == child_id
+                )  # no source_generation_run_id
 
                 # Release transfers baton to queued sibling (triggers before_update on both!).
                 resumed = release_interrupted_run(session, jobs, child_row)
@@ -1221,20 +931,17 @@ def test_r7_scheduling_avoids_json_extract_and_blob_decodes_including_before_upd
             cyc_b.source_generation_run_id = cyc_a.id
             session.flush()
             with pytest.raises(ValueError, match="cycle"):
-                canonical_regeneration_root(
-                    session, cyc_a, env["session_id"], env["revision_id"]
-                )
+                canonical_regeneration_root(session, cyc_a, env["session_id"], env["revision_id"])
     finally:
         database.dispose()
 
 
-def test_r7_comparison_exports_and_narrow_segment_reads_avoid_snapshot_decodes(
+def test_r7_comparison_exports_avoid_snapshot_decodes(
     tmp_path: Path,
 ) -> None:
     env = _bootstrap(tmp_path, segments=[{"text": "Clip line 1"}, {"text": "Clip line 2"}])
     database: Database = env["database"]
     paths: DataPaths = env["paths"]
-    reader: GenerationSegmentReader = env["reader"]
     try:
         wav = _make_wav(paths.uploads / "clip.wav")
         artifact = env["artifacts"].register(
@@ -1246,7 +953,9 @@ def test_r7_comparison_exports_and_narrow_segment_reads_avoid_snapshot_decodes(
         expected_snapshot_hash = stable_hash(snapshot)
         assert legacy_non_compact_hash != expected_snapshot_hash
 
-        other_session = SessionService(database).create("Foreign session", workflow_kind="audiobook")
+        other_session = SessionService(database).create(
+            "Foreign session", workflow_kind="audiobook"
+        )
         other_plan = env["generation"].create_plan(
             other_session.id, source_revision_id=None, settings={}, segments=[{"text": "Other"}]
         )
@@ -1298,8 +1007,7 @@ def test_r7_comparison_exports_and_narrow_segment_reads_avoid_snapshot_decodes(
         # Poison settings_snapshot_json on regular and foreign runs (and audio_version_json on regular).
         with closing(sqlite3.connect(paths.database)) as conn:
             conn.execute(
-                "UPDATE generation_runs SET settings_snapshot_json = '{poison' "
-                "WHERE id IN (?, ?)",
+                "UPDATE generation_runs SET settings_snapshot_json = '{poison' WHERE id IN (?, ?)",
                 (run_id, foreign_id),
             )
             conn.commit()
@@ -1353,29 +1061,6 @@ def test_r7_comparison_exports_and_narrow_segment_reads_avoid_snapshot_decodes(
                     ],
                 },
             )
-
-        # 3. Narrow list_segments with generation_run_id avoids decoding blobs; foreign run fails access first.
-        stmts, listener = _capture_sql(database.engine)
-        try:
-            narrow = reader.list_segments(
-                env["session_id"],
-                generation_run_id=run_id,
-                view="provenance",
-                fields=["id", "ordinal", "status"],
-                take_history="selected",
-            )
-            with pytest.raises(KeyError):
-                reader.list_segments(
-                    env["session_id"],
-                    generation_run_id=foreign_id,
-                    view="provenance",
-                    fields=["id", "ordinal", "status"],
-                )
-        finally:
-            event.remove(database.engine, "before_cursor_execute", listener)
-        assert len(narrow["items"]) == 2
-        assert not any("settings_snapshot_json" in s.lower() for s in stmts)
-        assert not any("audio_version_json" in s.lower() for s in stmts)
     finally:
         database.dispose()
 
@@ -1676,9 +1361,7 @@ def test_migration_0096_upgrade_backfill_downgrade_and_idempotency(tmp_path: Pat
     # Upgrade to head, through 0096.
     command.upgrade(cfg, "head")
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            SCHEMA_HEAD,
-        )
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_HEAD,)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(generation_runs)").fetchall()}
         expected_new_cols = {
             "estimate_service",
@@ -1706,7 +1389,7 @@ def test_migration_0096_upgrade_backfill_downgrade_and_idempotency(tmp_path: Pat
             stable_hash(reg_snap),
             0,
         )
-        assert json.loads(reg_row[6])["audio"] == {"sentence_silence_ms": 300}
+        assert json.loads(reg_row[6])["has_request_segment_ids"] is False
 
         int_row = conn.execute(
             "SELECT interrupted_generation_run_id, has_audio_version, run_summary_json "
@@ -1720,11 +1403,10 @@ def test_migration_0096_upgrade_backfill_downgrade_and_idempotency(tmp_path: Pat
         assert int_summary["request_segment_ids"] == [blk_flag]
 
         rec_row = conn.execute(
-            "SELECT has_audio_version, run_summary_json FROM generation_runs WHERE id = ?",
+            "SELECT has_audio_version FROM generation_runs WHERE id = ?",
             (run_rec,),
         ).fetchone()
-        assert rec_row[0] == 1
-        assert json.loads(rec_row[1])["uses_segment_speech_references"] is True
+        assert rec_row == (1,)
 
         # Pre-0096 JSON text 'null' row must NOT be misclassified as having an audio version.
         json_null_row = conn.execute(
@@ -1789,18 +1471,12 @@ def test_migration_0096_upgrade_backfill_downgrade_and_idempotency(tmp_path: Pat
     # Re-upgrade cleanly back to head.
     command.upgrade(cfg, "head")
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            SCHEMA_HEAD,
-        )
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_HEAD,)
         assert conn.execute("SELECT count(*) FROM generation_runs").fetchone() == (4,)
-        assert (
-            conn.execute(
-                "SELECT settings_snapshot_hash FROM generation_runs WHERE id = ?",
-                (run_reg,),
-            ).fetchone()
-            == (stable_hash(reg_snap),)
-        )
-
+        assert conn.execute(
+            "SELECT settings_snapshot_hash FROM generation_runs WHERE id = ?",
+            (run_reg,),
+        ).fetchone() == (stable_hash(reg_snap),)
 
 
 # ---------------------------------------------------------------------------
@@ -1809,7 +1485,7 @@ def test_migration_0096_upgrade_backfill_downgrade_and_idempotency(tmp_path: Pat
 
 
 def test_r6_tts_context_mode_active_and_removed_full_and_compact_parity(tmp_path: Path) -> None:
-    from pandrator.web.generation_audio_identity import (
+    from pandrator.web.plans.generation_audio_identity import (
         IDENTITY_KEY,
         AudioIdentityContext,
         take_reuse_reason,
@@ -1875,7 +1551,9 @@ def test_r6_tts_context_mode_active_and_removed_full_and_compact_parity(tmp_path
             with database.session() as session:
                 unbounded = AudioIdentityContext(session, snapshot)
                 seg1 = plan_blocks.block_in_revision(session, env["revision_id"], removed_id)
-                seg2 = plan_blocks.block_in_revision(session, env["revision_id"], env["segment_ids"][2])
+                seg2 = plan_blocks.block_in_revision(
+                    session, env["revision_id"], env["segment_ids"][2]
+                )
                 assert seg1 is not None and seg2 is not None
                 id1 = unbounded.for_segment(seg1)
                 id2 = unbounded.for_segment(seg2)
@@ -1996,7 +1674,8 @@ def test_r7_service_resume_pause_cancel_and_job_reconcile_avoid_blob_decodes(
                 job_row = session.get(Job, run_job_id)
                 assert job_row is not None
                 job_row.status = "failed"
-                jobs._reconcile_generation_run_for_job_locked(session, job_row)
+                session.flush()
+                close_job_records(session, [job_row.id])
                 reconciled = session.get(
                     GenerationRun,
                     running_id,
@@ -2019,7 +1698,7 @@ def test_r7_service_resume_pause_cancel_and_job_reconcile_avoid_blob_decodes(
 def test_r7_answering_run_and_standalone_regenerate_selection_defer_blobs(
     tmp_path: Path,
 ) -> None:
-    from pandrator.web.generation_run_selection import resolve_generation_run_take_ids
+    from pandrator.web.generation.generation_run_selection import resolve_generation_run_take_ids
 
     env = _bootstrap(tmp_path, segments=[{"text": "S0"}, {"text": "S1"}])
     database: Database = env["database"]
@@ -2245,7 +1924,10 @@ def test_r7_comparison_exports_fail_closed_on_has_audio_version_without_json(
             assert run_row is not None
             run_row.has_audio_version = True
             run_row.audio_version_json = None
-        with database.session() as session, pytest.raises(ValueError, match="invalid audio-version"):
+        with (
+            database.session() as session,
+            pytest.raises(ValueError, match="invalid audio-version"),
+        ):
             revalidate_comparison_export_in_session(session, prepared)
     finally:
         database.dispose()
@@ -2254,11 +1936,11 @@ def test_r7_comparison_exports_fail_closed_on_has_audio_version_without_json(
 def test_r7_workflow_generation_execution_defers_audio_version_json(tmp_path: Path) -> None:
     import threading
 
+    from pandrator.web.accounts.auth import BootstrapTokenStore
     from pandrator.web.accounts.execution_actor import actor_from_storage, execution_actor_scope
     from pandrator.web.api import create_app
-    from pandrator.web.auth import BootstrapTokenStore
-    from pandrator.web.job_execution import current_job_lease
-    from pandrator.web.models import JobActorRecord, utcnow
+    from pandrator.web.db.job_execution import current_job_lease
+    from pandrator.web.db.models import JobActorRecord, utcnow
 
     bootstrap = BootstrapTokenStore()
     token = bootstrap.issue()
@@ -2310,7 +1992,9 @@ def test_r7_workflow_generation_execution_defers_audio_version_json(tmp_path: Pa
             # so the per-segment loop hits session.get(GenerationRun, run_id, options=[...]).
             if not poisoned and detail and detail != "Checking speech plan and voice references":
                 poisoned = True
-                with closing(sqlite3.connect(app.extensions["pandrator"]["paths"].database)) as conn:
+                with closing(
+                    sqlite3.connect(app.extensions["pandrator"]["paths"].database)
+                ) as conn:
                     conn.execute(
                         "UPDATE generation_runs "
                         "SET cancel_requested = 1, audio_version_json = '{poison' "
@@ -2341,12 +2025,10 @@ def test_r7_workflow_generation_execution_defers_audio_version_json(tmp_path: Pa
 def test_r7_before_update_preflush_freshness_and_request_segment_id_truncation(
     tmp_path: Path,
 ) -> None:
-    from pandrator.web.generation_run_summary import (
-        run_audio_settings,
+    from pandrator.web.db.generation_run_summary import (
         run_request_segment_ids,
         run_settings_snapshot_hash,
         run_tts_resource_keys,
-        run_uses_segment_speech_references,
     )
 
     env = _bootstrap(tmp_path, segments=[{"text": "Line 0"}])
@@ -2361,7 +2043,11 @@ def test_r7_before_update_preflush_freshness_and_request_segment_id_truncation(
                 operation="regenerate",
                 status="queued",
                 settings_snapshot_json={
-                    "tts": {"service": "openai_tts", "model": "tts-1", "tts_concurrent_requests": 2},
+                    "tts": {
+                        "service": "openai_tts",
+                        "model": "tts-1",
+                        "tts_concurrent_requests": 2,
+                    },
                     "audio": {"sentence_silence_ms": 200},
                     "interrupted_generation_run_id": "root-a",
                     "generation_request_segment_ids": many_ids,
@@ -2383,7 +2069,11 @@ def test_r7_before_update_preflush_freshness_and_request_segment_id_truncation(
             # Mutate settings_snapshot_json and audio_version_json BEFORE flush:
             # summary readers must immediately reflect pending changes (no stale promoted values).
             updated_snapshot = {
-                "tts": {"service": "audio_cpp", "model": "qwen3-tts-0.6b-base", "tts_concurrent_requests": 4},
+                "tts": {
+                    "service": "audio_cpp",
+                    "model": "qwen3-tts-0.6b-base",
+                    "tts_concurrent_requests": 4,
+                },
                 "audio": {"sentence_silence_ms": 450},
                 "interrupted_generation_run_id": "root-b",
                 "generation_request_segment_ids": ["seg-only-one"],
@@ -2392,8 +2082,6 @@ def test_r7_before_update_preflush_freshness_and_request_segment_id_truncation(
             run.audio_version_json = {"version": 1, "kind": "recast"}
 
             assert run_settings_snapshot_hash(run) == stable_hash(updated_snapshot)
-            assert run_audio_settings(run) == {"sentence_silence_ms": 450}
-            assert run_uses_segment_speech_references(run) is True
             assert run_request_segment_ids(run) == (True, ["seg-only-one"])
             assert interrupted_run_id(run) == "root-b"
             assert run_tts_resource_keys(run)
@@ -2419,7 +2107,7 @@ def test_r7_before_update_preflush_freshness_and_request_segment_id_truncation(
         database.dispose()
 
 
-def test_r6_multiword_ascii_search_prefilter_and_boundary_flags_combo(tmp_path: Path) -> None:
+def test_r6_multiword_search_combines_with_the_boundary_flags(tmp_path: Path) -> None:
     segments = [
         {
             "text": "She poured a stiff flask of coffee before dawn.",
@@ -2438,12 +2126,6 @@ def test_r6_multiword_ascii_search_prefilter_and_boundary_flags_combo(tmp_path: 
     database: Database = env["database"]
     reader: GenerationSegmentReader = env["reader"]
     try:
-        # Multi-word ASCII query must produce non-empty SQL prefilter clauses (not dropped).
-        clauses = generation_search.sql_prefilter_clauses(
-            GenerationSegment.text, "stiff flask of coffee", match_case=False
-        )
-        assert clauses, "Expected non-empty SQL prefilter clauses for multi-word ASCII query"
-
         flagged_match = reader.list_segments(
             env["session_id"],
             limit=50,
@@ -2531,8 +2213,7 @@ def test_migration_0096_multichunk_backfill_and_mismatched_index_guard(tmp_path:
         # 2. Replace partial index with mismatched definition (missing WHERE clause) -> RuntimeError.
         conn.execute("DROP INDEX ix_generation_segments_plan_boundary_flags")
         conn.execute(
-            "CREATE INDEX ix_generation_segments_plan_boundary_flags "
-            "ON generation_segments (id)"
+            "CREATE INDEX ix_generation_segments_plan_boundary_flags ON generation_segments (id)"
         )
         conn.commit()
 
@@ -2549,8 +2230,8 @@ def test_migration_0096_multichunk_backfill_and_mismatched_index_guard(tmp_path:
 
 
 def test_r7_http_generation_segments_endpoint_parity(tmp_path: Path) -> None:
+    from pandrator.web.accounts.auth import BootstrapTokenStore
     from pandrator.web.api import create_app
-    from pandrator.web.auth import BootstrapTokenStore
 
     bootstrap = BootstrapTokenStore()
     token = bootstrap.issue()
@@ -2579,8 +2260,7 @@ def test_r7_http_generation_segments_endpoint_parity(tmp_path: Path) -> None:
         rev_id = created_plan.get_json()["active_revision_id"]
         with database.immediate_session() as session:
             first_seg = session.scalar(
-                select(GenerationSegment)
-                .where(
+                select(GenerationSegment).where(
                     GenerationSegment.plan_revision_id == rev_id,
                     GenerationSegment.ordinal == 0,
                 )

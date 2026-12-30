@@ -16,8 +16,6 @@ from sqlalchemy import select
 
 from pandrator.logic import audio_cpp_assets as assets
 from pandrator.logic import audio_cpp_sfx as sfx
-from pandrator.web import models as m
-from pandrator.web import sound_generation_admission as admission
 from pandrator.web.access.contracts import AccessDenied, WorkspaceNotFound
 from pandrator.web.access.sound_generation_policy import require_sound_generation_access
 from pandrator.web.accounts.auth_models import BrowserAuthSession
@@ -28,8 +26,10 @@ from pandrator.web.accounts.execution_actor import (
     execution_actor_scope,
 )
 from pandrator.web.accounts.resource_grant_models import ApiTokenWorkspaceGrant
-from pandrator.web.job_execution import JobLease, current_job_lease
-from pandrator.web.jobs import Worker
+from pandrator.web.db import models as m
+from pandrator.web.db.job_execution import JobLease, current_job_lease
+from pandrator.web.jobs.jobs import Worker
+from pandrator.web.sounds import sound_generation_admission as admission
 from tests.test_account_authentication_integration import case as case  # noqa: F401
 from tests.test_account_authentication_integration import current_browser_principal
 from tests.test_evidence_access_routes import team
@@ -108,7 +108,7 @@ def generation_case(case, monkeypatch):
         identity=identity,
     )
     f.actor, f.token = token_actor(f)
-    f.prepared = admission.prepare_generation(REQUEST, {})
+    f.prepared = admission.prepare_generation(REQUEST)
     events.clear()
     return f
 
@@ -214,7 +214,7 @@ def test_registered_member_worker_publishes_after_natural_token_expiry_and_brows
     f = generation_case
     for index, transport in enumerate(("token", "browser")):
         payload = {**REQUEST, "seed": 7 + index}
-        f.prepared = admission.prepare_generation(payload, {})
+        f.prepared = admission.prepare_generation(payload)
         actor = (
             f.actor
             if transport == "token"
@@ -383,7 +383,9 @@ def test_worker_acquisition_context_allows_verified_reuse_and_only_current_admin
 
     def native(*args, **kwargs):
         kwargs["before_io"]()
-        assets._ensure_trusted_file_locked(spec, destination, None, None, opener=opener, manager_source=None)
+        assets._ensure_trusted_file_locked(
+            spec, destination, None, None, opener=opener, manager_source=None
+        )
         return original(*args, **kwargs)
 
     monkeypatch.setattr(sfx, "generate_sound", native)

@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import event, func, select
 
-from pandrator.web import models as m
 from pandrator.web.access.artifact_policy import visible_artifact_ids_statement
 from pandrator.web.access.contracts import ProjectAction
 from pandrator.web.access.project_policy import require_project_access, require_project_creation
@@ -22,10 +21,15 @@ from pandrator.web.access.session_policy import (
     visible_session_ids_statement,
 )
 from pandrator.web.accounts.models import Workspace, WorkspaceMembership
-from pandrator.web.model_base import new_id
+from pandrator.web.db import models as m
+from pandrator.web.db.model_base import new_id
+from pandrator.web.project_copy.copy_files import stage_project_files
+from pandrator.web.project_copy.copy_publication import (
+    copy_identity,
+    prepare_project_copy,
+    publish_project_copy_rows,
+)
 from pandrator.web.projects.copy_contracts import ProjectCopyError
-from pandrator.web.projects.copy_files import stage_project_files
-from pandrator.web.projects.copy_publication import copy_identity, publish_project_copy_rows
 from tests.project_copy_test_support import capture_with_connections, seed_copy_model
 from tests.test_project_copy_snapshot import _context, _prepare_copy_case
 from tests.test_project_copy_snapshot import bundle_case as _bundle_case
@@ -131,10 +135,12 @@ def publication_case(bundle_case):
 def _publish(session, case, snapshot=None, staged=None, created_by=None):
     return publish_project_copy_rows(
         session,
-        snapshot or case.snapshot,
-        staged or case.staged,
-        copy_id=case.copy_id,
-        created_by_user_id=created_by or case.principal.user_id,
+        prepare_project_copy(
+            snapshot or case.snapshot,
+            staged or case.staged,
+            copy_id=case.copy_id,
+            created_by_user_id=created_by or case.principal.user_id,
+        ),
     )
 
 

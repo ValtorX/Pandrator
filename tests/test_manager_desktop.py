@@ -115,11 +115,7 @@ class StatusNotifierContractTests(unittest.TestCase):
     def test_dbus_menu_preserves_all_existing_tray_actions(self):
         menu = DBusMenu(self.dispatcher)
         layout = menu._layout(0, -1, [])
-        labels = [
-            child.value[1]["label"].value
-            for child in layout[2]
-            if "label" in child.value[1]
-        ]
+        labels = [child.value[1]["label"].value for child in layout[2] if "label" in child.value[1]]
 
         self.assertEqual(
             [
@@ -186,9 +182,7 @@ class StatusNotifierContractTests(unittest.TestCase):
         self.assertEqual(initial, menu.revision)
 
         changed = EngineMenuSnapshot(available=False, message="Unavailable")
-        self.assertTrue(
-            menu.update_engine_snapshot(changed, emit=False)
-        )
+        self.assertTrue(menu.update_engine_snapshot(changed, emit=False))
         self.assertEqual(initial + 1, menu.revision)
         self.assertEqual(
             "Unavailable",
@@ -328,15 +322,11 @@ class NativeDialogTests(unittest.TestCase):
             calls.append((title, message, flags))
             return 6
 
-        self.assertTrue(
-            dialogs.ask_yes_no("T", "M", system="windows", message_box=box)
-        )
+        self.assertTrue(dialogs.ask_yes_no("T", "M", system="windows", message_box=box))
         flags = calls[0][2]
         self.assertTrue(flags & 0x4)  # MB_YESNO
         self.assertTrue(flags & 0x100)  # MB_DEFBUTTON2, the "No" button
-        self.assertFalse(
-            dialogs.ask_yes_no("T", "M", system="windows", message_box=lambda *_: 7)
-        )
+        self.assertFalse(dialogs.ask_yes_no("T", "M", system="windows", message_box=lambda *_: 7))
 
     def test_zenity_question_command_defaults_to_cancel(self):
         runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout=""))
@@ -414,12 +404,10 @@ class NativeDialogTests(unittest.TestCase):
         runner.assert_not_called()
 
     def test_macos_question_defaults_to_no_and_escapes_the_text(self):
-        runner = mock.Mock(
-            return_value=mock.Mock(returncode=0, stdout="button returned:Yes\n")
-        )
+        runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout="button returned:Yes\n"))
         answer = dialogs.ask_yes_no(
-            "Ti\"tle",
-            "Line one\nLine \"two\"",
+            'Ti"tle',
+            'Line one\nLine "two"',
             system="macos",
             which=lambda name: "/usr/bin/osascript",
             runner=runner,

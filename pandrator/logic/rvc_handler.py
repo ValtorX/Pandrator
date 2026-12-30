@@ -23,6 +23,7 @@ RVC_API_URL = os.environ.get("PANDRATOR_RVC_API_URL", "http://127.0.0.1:8050").r
 RVC_HEALTH_TIMEOUT_SECONDS = 1.0
 RVC_REQUEST_TIMEOUT_SECONDS = 600.0
 
+
 def _http_session() -> requests.Session:
     return default_http_session()
 
@@ -70,7 +71,9 @@ def require_rvc(settings: dict) -> None:
 def _models_of_the_service() -> list[str] | None:
     """The models the service has now; None where it cannot say, as while it converts."""
     try:
-        response = _http_session().get(f"{RVC_API_URL}/v1/models", timeout=RVC_HEALTH_TIMEOUT_SECONDS)
+        response = _http_session().get(
+            f"{RVC_API_URL}/v1/models", timeout=RVC_HEALTH_TIMEOUT_SECONDS
+        )
         response.raise_for_status()
         models = response.json()["models"]
         return [str(model) for model in models]

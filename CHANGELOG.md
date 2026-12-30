@@ -1,0 +1,282 @@
+# Changelog
+
+What changed for people who use Pandrator. Every release has its own notes, with the downloads, on
+[GitHub Releases](https://github.com/lukaszliniewicz/Pandrator/releases); this page keeps the last versions.
+
+## [0.23.1](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.23.1)
+
+### Updating
+
+- **Versions.** Pandrator 0.23.1 and Manager 0.9.44. MCP 0.9.17 is unchanged.
+- **The database** changes at the first start: large copies in it are stored compressed from then on. 0.23.0 and older cannot open the data folder afterwards.
+
+### Backup
+
+- **The whole library can be backed up and restored** in the settings, also to move to another computer. The backup goes into a folder you choose, while you go on working, and the next one copies only what is new. Exports and other things that can be made again can be left out; API keys are only in it if you ask for it.
+- A restore checks every file before it changes anything. The restored library is there after the next start, and the present one is kept beside it until you delete it. The commands `pandrator library backup` and `pandrator library restore` do the same.
+
+### Disk space
+
+- **Every project says how much space it takes,** and the list can be sorted by it. Open a project's files to see what the space goes to, and clear what Pandrator can make again: mixed soundtracks, previews and joined narration.
+- **Mixed soundtracks** of film exports, about 1 GB for an hour of film, stayed in the project for good and were shown nowhere. Now each project keeps the last two for each way of mixing, for a week. Previews of projects that nobody has changed for a while go too.
+- **Comparison recordings** made by an assistant appear on the Output page and can be removed there.
+- **The database** takes far less room. Copies of settings, passages and captions that runs, jobs and exports keep are stored compressed, and it grows more slowly. What is there already is packed in the background, a few minutes a day. The database is upgraded, and an older version cannot open it afterwards.
+- **The database file can be made smaller**: deleting never gave the room back to the disk. When more than a fifth of the file is unused, the settings page offers under **Disk space** to make it smaller at the next start.
+- **What an interrupted export, assembly or copy leaves behind** is removed: these folders could hold gigabytes each. Pandrator tidies up once a day, also when it runs for months.
+- **Timing repairs that were not accepted** no longer fill the library: a film can have hundreds of attempts, each with a copy of all its passages. Their outcome stays in the history; their recordings go after the time you set under **Disk space** in the settings.
+- **Recordings in the source library can be deleted for good.** Moving one to the trash only hid it, and its file stayed for ever, also after the project was deleted. A trashed source now has **Delete permanently**, and the dialog that deletes a project lists the sources only that project uses, so that they can go with it.
+- **A project with several languages** can be deleted completely: its source goes when the last language has gone.
+- If the trash empties itself, that now includes sources that are moved there from now on.
+- **A deleted voice** leaves nothing behind: its recordings, transcripts and the raw uploads go with it. What earlier versions left is removed too.
+- **Discarded sounds and music**, up to 100 MB each, are deleted within the hour. A sound that any version of a project's sounds uses stays.
+- **Assistants' plans** are deleted a month after they ran, and after a day if nobody confirmed them: each holds the whole work it describes, and 800 of them took 330 MB in one library. Sign-ins, visits through links and tokens that ended more than a month ago go too, as do the pieces of waveform the recording editor draws.
+- **Editing a recording** stored all captions again with every moved cut, about 2 MB for a two-hour recording. They are stored once now. Saving also answers in half the time, and holds everybody else up for less than a tenth of a second instead of a whole one.
+- **Old versions** go by themselves: every update left the whole version before it, 2 to 3 GB of Pandrator each time, and a speech model you removed gave its room back only when the engine was uninstalled. A removed model now frees its space at once; the previous Pandrator stays for a day. Old downloads, what interrupted installations left and endless logs go too.
+- **Transcriptions** no longer leave their working sound in the project, about 115 MB for each hour of recording and as much again with separated voices. What earlier versions left goes after a week.
+
+### Work that was interrupted
+
+- **Stopping, restarting or updating Pandrator** no longer breaks off a narration. It pauses at the end of the passage that is being spoken, and goes on by itself after a restart or an update. After a stop you go on with it when you like. The Manager names the work in progress first, and says what would have to be started again, for example an export.
+- **Preparing a long speech plan** goes on after an interruption instead of starting, and costing, anew. Only passages whose text, voice notes, model or mode changed are planned again.
+- **A speech or sound model** of several gigabytes that Pandrator downloads goes on after a broken connection, a stop or a restart, instead of starting again. Whether the disk has room for it is said before the first byte.
+- **A long song on the processor** may take longer than an hour: it was ended after 60 minutes, and nothing could change that.
+- **Pandrator is not updated while a restored library waits** for the next start: restart it first.
+- **The ZIP of a project's languages** can be prepared again after a failure or a stop, without reloading the page. The project's Languages page lists its ZIPs with their size, to download or delete; nothing could delete them before. While a ZIP is made, the page no longer reads all exports again every few seconds.
+- **Copying a project to a workspace**: closing the window no longer loses sight of the copy, and opening it again shows how far it is. The list of jobs has a button that opens the finished copy. A large project is checked before anything is written, so other work waits less than half as long, and dubs with cloned voices no longer take longer and longer to check.
+- **A full disk no longer costs money**: an assistant's plan that had to wait for space translated and spoke everything again every minute. It now goes on with the stage it had reached, also after Pandrator was restarted in the middle.
+- **An export that waits for space** has published nothing yet, so trying again leaves no second copies of the captions.
+- The progress bar counts stages that were already done.
+- **A transcription is saved in one step**: if something fails at the end, nothing half finished is left, and the end of a two-hour film no longer stands still while its words are matched with the captions.
+
+### Costs
+
+- **Transcription by a cloud service** appears among the costs of a project, estimated from the published price.
+
+### Sounds and music
+
+- **A removed sound** can be put back with one press.
+- Discarding several takes in the sound workshop asks first.
+
+### Videos
+
+- **Previews of long videos** finish: they are no longer stopped after half an hour, and a film of four hours fits into the largest file. A sound preview that failed names the reason, for example a full disk.
+
+## [0.23.0](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.23.0)
+
+### Updating
+
+- **Versions.** Pandrator 0.23.0 and MCP 0.9.17. Manager 0.9.43 is unchanged.
+- **The database** gets new indexes at the first start. 0.22 and older cannot open the data folder afterwards.
+
+### Long books and films
+
+- **While a recording runs,** pages read again only what has changed. The overview, the languages page and the speech directions no longer load everything about once a second, and the directions can be read during a recording.
+- **Searching a long book** and opening the Generate dialog are much faster. Splitting and merging send only what changed.
+- **Changing the voice** of many passages at once, and undoing it, takes a fraction of the time: 40 passages in one second instead of nine.
+- **Preparing speech** for a long project, planning a workflow and cleaning a book with an assistant no longer keep others from saving.
+- **The list of recording runs** stays complete after many small corrections.
+- **Deleting a project** for good no longer holds up everybody else. In a library of 85,000 files the question before it took 50 seconds and takes 2, and others could not save for up to 39 seconds and wait 2 at most.
+- **Subtitles of long films** are saved in about half the time after a correction, and changes to many captions at once take much less work.
+- **Branching a film project** and replacing a source read the files first, so others can save meanwhile.
+- **Exporting a long audiobook** keeps the timings it has worked out when it is stopped, and the next export goes on from there. The bar moves while a recording is transcribed in parts and while a preview is made.
+- **Older recording runs** are read when you ask for them, and what a run was made with when you choose it.
+- **The buttons of a passage** stay where they are when its sounds arrive.
+- **The files of a project** load in parts, with sources and exports first. Thousands of single recordings no longer hide them.
+- **Lists and previews** keep answering while Pandrator is writing.
+- **Voices and speech models** are listed and searched with far less work, and a list that changes while you page through it starts again with a note.
+
+### Voices
+
+- **Recording a voice in the browser:** a microphone that cannot be used says why beside its button. In Firefox, pressing the button right after the page had opened could do nothing.
+
+### From another computer
+
+- **Pages and answers are compressed** for everybody who reaches Pandrator over a network or a tunnel, and a project opens with half as many files. A project's overview needs a third of the data.
+- **The audit log** records what people did and what was refused, no longer every page they looked at. With 10,000 entries it now reaches back much further.
+
+### Costs
+
+- **Web research** sends only the 40 newest earlier findings with each paid request.
+
+### Assistants and scripts
+
+- The list of tools an assistant reads is a sixth shorter.
+- The description of the API names every parameter, and every request that needs the current revision in `If-Match`.
+
+### For developers
+
+- The server's modules lie in folders by subject, all Python code has one format, and this file replaces the separate release files. `CONTRIBUTING.md` says where things are.
+
+## [0.22.4](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.22.4)
+
+- **Whisper** no longer repeats a sentence again and again in a long recording. It hears pieces of at most 28 seconds, cut at the pauses. In half an hour of lectures, 2.5 of 100 words were wrong instead of 15.
+- **Parakeet** is cut at pauses of 1.5 seconds, hears at most two minutes at once and finds the ends of sentences better.
+- **Minimum silence, Maximum speech and Forced chunk size** decide where a recording is cut for both. Before, some of them had no effect.
+- These pieces need **Voice activity detection**, which is on unless you switched it off.
+
+## [0.22.3](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.22.3)
+
+### Updating
+
+- **Versions.** Pandrator 0.22.3 and MCP 0.9.16. Manager 0.9.43 is unchanged, and so is the database.
+- **XTTS settings** you changed earlier now take effect. If you did not hear a difference then, check them.
+- **Shared installations.** Other accounts can use a model or speech server on that computer or in its network, such as Ollama, only at an address that an administrator allowed. This holds for addresses entered before as well. For the owner nothing changes.
+
+### Voices and speech
+
+- **XTTS settings** reach the model wherever you set them. A speed that a model does not know is left out with a note instead of failing the voiceover. ElevenLabs speeds go from 0.7 to 1.2.
+- **The voice you chose** is used by the automatic workflow too. It took the voice library's present state instead of the copy your project keeps.
+- **A damaged voice recording** is reported as one, preparing a voice can be cancelled at once, and a cloned Qwen voice that the server lost is named.
+- **Long passages** no longer stop a voiceover when their spoken form grows past the chosen length.
+- **Speech markup** in a text is refused before any paid request.
+- **On Windows,** listening to a voice while a recording runs with audio.cpp waits its turn. It could fail with "Permission denied", in the recording too.
+
+### Voice conversion (RVC)
+
+- The project's own switch works: every new recording is converted.
+- Pandrator asks the service first and stops if it is not there or no longer has the model. Before, a whole book could keep its old voice and count as converted.
+- A recording that already has the chosen voice is not converted again.
+- The recordings you chose are converted, passages with several voices too, and a paused conversion goes on converting.
+
+### Sounds and music
+
+- Loud speech with loud music is no longer distorted. New music under speech starts 12 dB lower.
+- Music that is longer than the recording ends with it and fades out.
+- The panel says why sounds are not in a recording, and when a new mix failed while the earlier one is still there. A sound that lost its place gets a new one with **Place again**.
+
+### Exports
+
+- **Your current recordings** comes first on the Output page: the recording you chose for each passage, whichever run made it. Recording edits can be exported this way too.
+
+### Large files
+
+- An upload that was interrupted goes on where it stopped: choose the same file again within a day. A part that fails is sent again by itself.
+- **Stop upload** ends an upload and removes what was sent. Too little room on the disk is said before it starts.
+- XTTS models can be uploaded in the browser. Their files were larger than Pandrator accepted.
+- Project bundles of more than 1 GB can be imported.
+
+### Working together
+
+- **Project links.** A guest with a "Manage project" link can make recordings with the voices you chose, from the upload to the finished file. The services, the models and the library of voices stay yours: a guest works with those of the project, sees them as chosen by its owner and cannot download the recordings behind a voice. The project itself can no longer be moved to the trash through a link. The list of links says which ones still work, and why others do not.
+- **Copies in a shared workspace.** Projects whose recording was attached or changed can be copied, reviewed pronunciations go with them, and a copy waits until there is enough room on the disk.
+- **Folders and programs of the computer** are shown only to its owner.
+- **Permanent deletion** also removes corrections sent through review links and the text kept by earlier copies. It no longer fails because of an assistant's unfinished work. Voice previews go after 30 days unless a voice was made of them.
+
+### Where your text goes
+
+- A plan names every service that will get your text, step by step, with its address. It asks before anything goes to a service outside your own network. A model on your own computer is no longer called an unresolved provider. Web research is named as well: the service that gets the search terms, and the model that reads the text for them.
+- The check of a caption with another recogniser says why it failed.
+- An EPUB that unpacks to an enormous size is refused instead of filling the memory.
+
+### Assistants (MCP 0.9.16)
+
+- When Pandrator refuses something, the assistant is told why. A wrong argument is named, with what the tool takes.
+- After a finished step the assistant is offered a next step that works.
+- Lists of passages and voices are shorter by default. `view="full"` gives everything.
+- Choosing another recording answers with the one that was chosen.
+- Subtitles of long films can be read and corrected in parts, and answers about them are much smaller.
+- Find and replace takes plain text, such as "Dr." or "C++", unless a pattern is asked for.
+- A subtitle file imported over an existing one replaces it as a new version.
+
+## [0.22.2](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.22.2)
+
+### Updating
+
+- **Versions.** Pandrator 0.22.2 and MCP 0.9.15. Manager 0.9.43 is unchanged, and so is the database.
+- **Books you have cleaned** stay as they are. Clean one again if chapters were missing or paragraphs were cut.
+- **Recordings** stay usable. Where the words of a passage have changed since it was recorded, the recording is marked and you decide.
+
+### Reading books and texts
+
+- **What was left out.** Every cleaning keeps a list of the passages it left out of the narration (contents, notes, publishing details), with the reason and the place. One click puts a passage back, and you can take that back too.
+- **Run cleaning** does what its two buttons say: by the settings, or with a language model. Before, it always asked a language model, also when that was switched off, and hid why it failed.
+- **PDF.** Paragraphs are no longer cut at years, initials, notes and page breaks. Words divided at the end of a line are joined in Cyrillic and Greek too.
+- **Chapters** are found by one set of rules in PDFs, EPUB 3 books and plain text, also when their numbers are written as words, and in Chinese and Japanese. The first paragraph of a chapter is read even where the book gives the chapter its name only in the table of contents.
+- **EPUB.** Title, author, language and cover are taken from the book unless you wrote your own.
+- **WebP covers** work on Windows too. An export with one was refused there.
+- **Chapter names** appear as the book writes them. An export after renaming a project has the new title.
+- **Encodings.** Text and subtitle files in older encodings of seventeen languages can be imported. A file with a few damaged characters is read and says how many; one that cannot be read is refused when you upload it.
+
+### Preparing speech
+
+- **Both Generate buttons** use the same words: your pronunciations and "optimise while generating" are followed on the Generation page as well.
+- **Text settings that changed** after the blocks were made are pointed out before anything is recorded, and edited blocks are never cut again without asking.
+- **Sentences** end where they end in Hindi, Arabic, Urdu, Armenian, Ethiopic, Burmese and Khmer. XTTS gets shorter blocks in Japanese, Chinese, Korean, Russian, Arabic and Hindi, so that it speaks them whole.
+- **A plan you have reviewed** is never prepared again by itself.
+- **Headings** cannot be merged into the text by mistake.
+- **Voices of another language.** Before dubbing into a new language Pandrator asks for a voice, and the list of voices opens on voices that exist.
+
+### Recording
+
+- **One passage that fails** is marked with the reason that the speech service gave, and the rest of the book goes on. It can be tried again, changed or left out.
+- **A new recording that fails** leaves the one before in place and says so.
+- **A corrected pronunciation** offers exactly the passages with that word again.
+- **Recordings that say an older text** are marked, on the Generation page and before an export.
+- **A computer that sleeps** no longer fails the job it was working on.
+- **An interrupted voiceover** goes on where it stopped and records only what is missing. If you have chosen another voice since, the earlier passages are recorded again with it, and Pandrator says how many before it starts. Passages you recorded differently on purpose stay.
+- **A held or stopped job** no longer keeps other projects waiting, and Pause works while a speech service is not answering. A cancelled or failed attempt is shown as what it is.
+- **Long audiobooks** of more than 12 hours can be assembled in every compressed format.
+- **Notifications.** The title of the browser tab shows the progress of long work, and Pandrator can tell you when it has ended or failed.
+
+### Subtitles
+
+- **Japanese and Chinese captions** are exported without added spaces and can be split at their sentences.
+- **An export of subtitles** records no speech.
+
+### Assistants (MCP 0.9.15)
+
+- A plan is carried out with the settings it was made with, and only once.
+- The passages left out of a narration can be listed and put back.
+
+## [0.22.1](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.22.1)
+
+### Updating
+
+- **Versions.** Pandrator 0.22.1, Manager 0.9.43 and MCP 0.9.14. The database does not change.
+- **Transcribe again** a recording whose sound starts late or has gaps, if its captions were out of step: the new transcript carries the right times.
+- **Speaker labels** that Whisper, Parakeet or Qwen gave in earlier versions were not reliable. Transcribe again where they matter.
+
+### Video and sound
+
+- **Captions, waveform and dub stay in step** when the sound of a recording starts later than its picture or has gaps, and long dubs no longer drift ahead of the picture.
+- **Edited recordings with hundreds of cuts** keep their captions in step, and can be rendered on Windows.
+- **Export** takes videos of any size, 10-bit video on NVIDIA and AMD cards, and folders with an apostrophe in their name. Subtitle tracks carry their right language.
+- **Exported files** keep the letters of the project's name. The audio format you chose is used.
+- **Files your browser cannot play**, AVI for example, get a playable preview in the recording editor.
+- **A finished edit** can be played and downloaded where it was made. Asking for a new proposal no longer marks the finished video and its translations as out of date, and an edit that waits for an assistant can be cancelled.
+- **Links.** Videos keep their full title, playlists are refused at once, and failed downloads leave nothing behind.
+
+### Transcription
+
+- **Speaker recognition** with Whisper, Parakeet and Qwen tells voices apart.
+- **More files and languages**: `.ts`, `.mpg`, `.wma` and similar formats, Norwegian and Filipino. Pandrator says when a recording is not in the language it was transcribed in.
+- **Cloud transcription** repeats a part that failed, stops when you cancel, notes the language it heard, and no longer waits for the graphics card.
+- **Chinese and Japanese captions** follow the words, and recordings can be cut inside a caption.
+- **Quick Transcribe** says why it failed.
+
+### Subtitles, translation and dubbing
+
+- **The subtitle editor marks captions** that are too fast to read, too long or too short, and an export says how many there are.
+- **Undo** covers checkboxes and earlier steps. If somebody saved first, your changes are kept beside the newer version.
+- **A translation opens beside its source.** WebVTT captions, from YouTube for example, are imported without their markup, and a file in an old encoding gets a clear message.
+- **Translation uses the input chosen on its card.** Switching the glossary off, or removing a term, takes effect in the next translation.
+- **DeepL** handles long files in Cyrillic, Greek and Asian scripts, and continues where it stopped.
+- **Recordings without speaker labels** are translated in whole sentences, and subtitles without punctuation, in Thai or Chinese for example, can be turned into speech.
+- **Generating several languages** makes only the missing or changed recordings, and tells you how many before it starts.
+
+### Working in Pandrator
+
+- **Go straight to a passage** of a long book by its number, find words in it, and let the page follow the voice. The list stays where you are after you choose a take, split or search.
+- **Settings dialogs store only what you changed**, and closing one by accident asks before your changes are lost.
+- **The new-project dialog** keeps the choices for subtitles and sound, and says what a project cannot use.
+- **Text cleaning, audio checks and recording jobs** update by themselves and recover after a short interruption. A button pressed again does the work again.
+- **The run history** stays complete after many single passages were made anew.
+- **Moving a project to the trash** can be undone at once.
+- **Refusals** name the field and the reason. Messages say project instead of session and link to the setting they mean.
+- **Scanned PDFs** with JPEG 2000 or JBIG2 pictures can be seen in the PDF editor. If Calibre is needed for a DOCX or MOBI file, Pandrator says so.
+- **People who open a project through a link** can play, download and keep reading.
+
+### Looks
+
+- **The light theme is neutral**: white and grey. Fields look like fields on every page, and errors are red.
+- **The status bar** appears only when something is running, playing or has failed, and no longer covers buttons.

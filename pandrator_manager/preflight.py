@@ -104,9 +104,12 @@ class HostPreflight:
         if missing and not replaces_engine:
             status, message = "error", f"Not enough space in {folder}: {needs} {remedy}"
         elif missing:
-            status, message = "warning", (
-                f"Space may run out in {folder}: {needs} An update often needs less, "
-                f"because part of it is installed already."
+            status, message = (
+                "warning",
+                (
+                    f"Space may run out in {folder}: {needs} An update often needs less, "
+                    f"because part of it is installed already."
+                ),
             )
         elif free < wanted:
             status, message = "warning", f"Space is tight in {folder}: {needs}"
@@ -139,6 +142,21 @@ class HostPreflight:
         additional_disk_bytes: int = 0,
     ) -> tuple[PreflightCheck, ...]:
         checks: list[PreflightCheck] = []
+        if (
+            any(task.id == "pandrator:activate" for task in tasks)
+            and (self.context.layout.data / "restore" / "ready.json").is_file()
+        ):
+            # An update that fails puts back its copy of the present library.
+            checks.append(
+                PreflightCheck(
+                    code="library.restore_waiting",
+                    status="error",
+                    message=(
+                        "A restored library waits to take its place. "
+                        "Restart Pandrator first, then update it."
+                    ),
+                )
+            )
         detected_compute = detect_compute(self.context)
         mutating_components = {str(task.component_id) for task in tasks if task.component_id}
         estimated_disk = sum(task.estimated_disk_bytes for task in tasks) + max(
@@ -304,12 +322,8 @@ class HostPreflight:
                         )
                     )
             if os.name == "nt":
-                versions = str(
-                    component_container(self.context.layout, component_id) / "versions"
-                )
-                if long_for_windows(
-                    versions, own_python=bool(definition.required_runtime_tools)
-                ):
+                versions = str(component_container(self.context.layout, component_id) / "versions")
+                if long_for_windows(versions, own_python=bool(definition.required_runtime_tools)):
                     checks.append(
                         PreflightCheck(
                             code=f"path.{component_id}",

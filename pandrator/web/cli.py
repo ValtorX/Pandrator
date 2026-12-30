@@ -15,7 +15,7 @@ import time
 import traceback
 import uuid
 import webbrowser
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -30,25 +30,20 @@ from pandrator.runtime import DataPaths, startup_status
 from pandrator.runtime.service_logging import configure_service_logging
 from pandrator.runtime.windows_paths import warn_if_data_root_too_long
 
-from .api import create_app, static_directory
-from .api_server import ApiShutdownIncomplete
-from .api_server import serve_api as waitress_serve
-from .artifacts import ArtifactService
-from .auth import (
+from .accounts.auth import (
     ALL_SCOPES,
     AuthService,
     BootstrapTokenStore,
     issue_manager_browser_token,
 )
-from .automation_enrollment import AutomationEnrollmentService
-from .bundles import SessionBundleService
-from .database import BACKGROUND_CHECKPOINT_SECONDS, WRITE_WAIT_MS, Database
-from .job_handler_domains import DELIVERY_LANE_JOB_KINDS
-from .job_inputs import artifact_job_ownership
-from .job_registry import JobHandlerRegistry
-from .jobs import JOB_WRITE_WAIT_MS, JobQueue, Worker, noop_handler
-from .legacy_migration import LibraryUpgradeRefusal, import_legacy_data
-from .models import (
+from .accounts.automation_enrollment import AutomationEnrollmentService
+from .api import create_app, static_directory
+from .api_server import ApiShutdownIncomplete
+from .api_server import serve_api as waitress_serve
+from .artifacts.artifacts import ArtifactService
+from .db.compaction import compact_if_asked
+from .db.database import BACKGROUND_CHECKPOINT_SECONDS, WRITE_WAIT_MS, Database
+from .db.models import (
     Artifact,
     Provider,
     ProviderModel,
@@ -57,22 +52,30 @@ from .models import (
     VoiceSample,
     utcnow,
 )
+from .jobs.job_inputs import artifact_job_ownership
+from .jobs.job_registry import JobHandlerRegistry
+from .jobs.jobs import JOB_WRITE_WAIT_MS, JobQueue, Worker, noop_handler
+from .jobs.process_guard import another_live_worker, worker_liveness_dir
+from .jobs.worker_shutdown import worker_termination
+from .legacy_migration import LibraryUpgradeRefusal, import_legacy_data
+from .library.backup import back_up_library
+from .library.restore import is_open, prepare_restore, put_in_place, settle_restored_library
 from .openapi import build_openapi_document
-from .process_guard import another_live_worker, worker_liveness_dir
-from .sessions import SessionService
-from .sound_project_service import ProjectSoundService
-from .sound_registration import register_sound_jobs
-from .sound_resolution_service import SoundResolutionService
-from .sound_service import SoundService
+from .providers.tts_providers import TtsProviderRegistry
+from .sessions.bundles import SessionBundleService
+from .sessions.sessions import SessionService
+from .settings.workflow_stage_types import stage_key_from_input
+from .settings.workspace_settings import WorkspaceSettingsService
+from .sounds.sound_project_service import ProjectSoundService
+from .sounds.sound_registration import register_sound_jobs
+from .sounds.sound_resolution_service import SoundResolutionService
+from .sounds.sound_service import SoundService
 from .startup_gate import StartupGate
-from .subtitle_review import SubtitleReviewService
-from .tts_providers import TtsProviderRegistry
-from .worker_shutdown import worker_termination
-from .workflow_handlers import WorkflowHandlers
-from .workflow_prerequisites import WorkflowPrerequisiteService
-from .workflow_stage_types import stage_key_from_input
-from .workflows import WorkflowService
-from .workspace_settings import WorkspaceSettingsService
+from .subtitles.subtitle_review import SubtitleReviewService
+from .workflow.job_handler_domains import DELIVERY_LANE_JOB_KINDS
+from .workflow.workflow_handlers import WorkflowHandlers
+from .workflow.workflow_prerequisites import WorkflowPrerequisiteService
+from .workflow.workflows import WorkflowService
 
 
 def _emit(value: Any, json_output: bool = False) -> None:
@@ -82,7 +85,9 @@ def _emit(value: Any, json_output: bool = False) -> None:
         print(value)
     elif isinstance(value, list):
         for item in value:
-            print(item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, default=str))
+            print(
+                item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, default=str)
+            )
     else:
         print(json.dumps(value, indent=2, ensure_ascii=False, default=str))
 
@@ -94,9 +99,7 @@ def _paths(args) -> DataPaths:
 def _warn_before_creating_data_root(args) -> None:
     # Resolve without creating anything: creating the data folders can itself
     # fail on a root too long for Windows paths.
-    warn_if_data_root_too_long(
-        DataPaths.from_value(getattr(args, "data_dir", None)).root
-    )
+    warn_if_data_root_too_long(DataPaths.from_value(getattr(args, "data_dir", None)).root)
 
 
 def _database(
@@ -136,11 +139,22 @@ def _remote_api(args, method: str, path: str, *, payload: Any = None, files: Any
         raise RuntimeError("API-client mode requires --token or PANDRATOR_API_TOKEN.")
     headers = {"Authorization": f"Bearer {token}", "X-Request-ID": str(uuid.uuid4())}
     try:
-        response = requests.request(method, f"{base}/api/v1{path}", headers=headers, json=payload if files is None else None, files=files, timeout=300)
+        response = requests.request(
+            method,
+            f"{base}/api/v1{path}",
+            headers=headers,
+            json=payload if files is None else None,
+            files=files,
+            timeout=300,
+        )
     except requests.RequestException as error:
         raise RuntimeError(f"Could not reach Pandrator API: {error}") from error
     if not response.ok:
-        body = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+        body = (
+            response.json()
+            if response.headers.get("content-type", "").startswith("application/json")
+            else {}
+        )
         message = body.get("error", {}).get("message") if isinstance(body, dict) else None
         raise RuntimeError(message or f"Pandrator API returned HTTP {response.status_code}.")
     if response.status_code == 204:
@@ -165,9 +179,23 @@ def command_remote(args) -> int:
         elif args.session_command == "show":
             result = _remote_api(args, "GET", f"/sessions/{args.session_id}")
         elif args.session_command == "create":
-            result = _remote_api(args, "POST", "/sessions", payload={"name": args.name, "workflow_kind": args.kind, "source_language": args.source_language, "target_language": args.target_language, "workflow_preset": args.preset, "included_stages": args.include or []})
+            result = _remote_api(
+                args,
+                "POST",
+                "/sessions",
+                payload={
+                    "name": args.name,
+                    "workflow_kind": args.kind,
+                    "source_language": args.source_language,
+                    "target_language": args.target_language,
+                    "workflow_preset": args.preset,
+                    "included_stages": args.include or [],
+                },
+            )
         else:
-            raise RuntimeError("Remote session bundle transfer is not supported by this command; use managed artifact upload/download endpoints.")
+            raise RuntimeError(
+                "Remote session bundle transfer is not supported by this command; use managed artifact upload/download endpoints."
+            )
     elif command == "job":
         if args.job_command == "list":
             result = _remote_api(args, "GET", f"/jobs?limit={args.limit}")
@@ -176,12 +204,31 @@ def command_remote(args) -> int:
         elif args.job_command == "cancel":
             result = _remote_api(args, "POST", f"/jobs/{args.job_id}/cancel")
         else:
-            result = _remote_api(args, "POST", "/jobs", payload={"kind": args.kind, "session_id": args.session_id, "payload": json.loads(args.payload), "max_attempts": args.max_attempts})
+            result = _remote_api(
+                args,
+                "POST",
+                "/jobs",
+                payload={
+                    "kind": args.kind,
+                    "session_id": args.session_id,
+                    "payload": json.loads(args.payload),
+                    "max_attempts": args.max_attempts,
+                },
+            )
     elif command == "source":
         snapshot = _remote_api(args, "GET", f"/sessions/{args.session_id}/workflow")
         result = {"items": snapshot.get("sources", [])}
     elif command == "workflow":
-        result = _remote_api(args, "GET", f"/sessions/{args.session_id}/workflow") if args.workflow_command == "show" else _remote_api(args, "POST", f"/sessions/{args.session_id}/stages/{args.stage}/run", payload=json.loads(args.settings))
+        result = (
+            _remote_api(args, "GET", f"/sessions/{args.session_id}/workflow")
+            if args.workflow_command == "show"
+            else _remote_api(
+                args,
+                "POST",
+                f"/sessions/{args.session_id}/stages/{args.stage}/run",
+                payload=json.loads(args.settings),
+            )
+        )
     elif command == "artifact":
         query = f"?session_id={args.session_id}" if args.session_id else ""
         result = _remote_api(args, "GET", f"/artifacts{query}")
@@ -192,16 +239,38 @@ def command_remote(args) -> int:
     elif command == "voice":
         result = _remote_api(args, "GET", "/voices")
     elif command == "export":
-        result = _remote_api(args, "POST", f"/sessions/{args.session_id}/stages/export/run", payload=json.loads(args.options))
+        result = _remote_api(
+            args,
+            "POST",
+            f"/sessions/{args.session_id}/stages/export/run",
+            payload=json.loads(args.options),
+        )
     elif command == "rvc":
         if args.rvc_command == "list":
             result = _remote_api(args, "GET", "/rvc/models")
         elif args.rvc_command == "upload":
-            result = _remote_api(args, "POST", "/rvc/models", payload={"pth_artifact_id": _remote_upload(args, args.weights), "index_artifact_id": _remote_upload(args, args.index)})
+            result = _remote_api(
+                args,
+                "POST",
+                "/rvc/models",
+                payload={
+                    "pth_artifact_id": _remote_upload(args, args.weights),
+                    "index_artifact_id": _remote_upload(args, args.index),
+                },
+            )
         else:
             settings = json.loads(args.settings)
             settings["rvc_model"] = args.model
-            result = _remote_api(args, "POST", "/rvc/convert", payload={"source_artifact_id": args.artifact_id, "session_id": args.session_id, "settings": settings})
+            result = _remote_api(
+                args,
+                "POST",
+                "/rvc/convert",
+                payload={
+                    "source_artifact_id": args.artifact_id,
+                    "session_id": args.session_id,
+                    "settings": settings,
+                },
+            )
     elif command == "auth":
         if args.auth_command != "automation-client":
             raise RuntimeError(
@@ -216,22 +285,19 @@ def command_remote(args) -> int:
             )
         else:
             if not args.yes:
-                raise RuntimeError(
-                    "Automation-client revocation requires --yes."
-                )
+                raise RuntimeError("Automation-client revocation requires --yes.")
             _remote_api(
                 args,
                 "DELETE",
-                (
-                    "/auth/automation-clients/"
-                    f"{args.client_id}"
-                ),
+                (f"/auth/automation-clients/{args.client_id}"),
             )
             result = {"revoked": args.client_id}
     elif command == "openapi":
         result = _remote_api(args, "GET", "/openapi.json")
     else:
-        raise RuntimeError(f"'{command}' is a standalone or server-management command and cannot use --server.")
+        raise RuntimeError(
+            f"'{command}' is a standalone or server-management command and cannot use --server."
+        )
     _emit(result, args.json)
     return 0
 
@@ -305,19 +371,13 @@ def _exact_trusted_host(value: str) -> str:
     try:
         address = ipaddress.ip_address(candidate.split("%", 1)[0])
     except ValueError:
-        if (
-            len(candidate) > 253
-            or any(
-                not label
-                or len(label) > 63
-                or label.startswith("-")
-                or label.endswith("-")
-                or not all(
-                    character.isalnum() or character == "-"
-                    for character in label
-                )
-                for label in candidate.split(".")
-            )
+        if len(candidate) > 253 or any(
+            not label
+            or len(label) > 63
+            or label.startswith("-")
+            or label.endswith("-")
+            or not all(character.isalnum() or character == "-" for character in label)
+            for label in candidate.split(".")
         ):
             raise ValueError("Trusted host is not a valid hostname.") from None
         return candidate
@@ -342,10 +402,7 @@ def serve_network_profile(args) -> ServeNetworkProfile:
                 or parsed_public.path not in {"", "/"}
                 or parsed_public.query
                 or parsed_public.fragment
-                or (
-                    parsed_public.port is not None
-                    and not 1 <= parsed_public.port <= 65535
-                )
+                or (parsed_public.port is not None and not 1 <= parsed_public.port <= 65535)
             )
         except ValueError:
             invalid_public_url = True
@@ -369,9 +426,7 @@ def serve_network_profile(args) -> ServeNetworkProfile:
 
     remote = not _loopback_bind_host(args.host) or bool(public_url)
     if remote and not public_url:
-        raise ValueError(
-            "Remote mode requires the exact workstation-facing --public-url."
-        )
+        raise ValueError("Remote mode requires the exact workstation-facing --public-url.")
     if remote and public_scheme == "https":
         if args.proxy_hops < 1:
             raise ValueError(
@@ -379,10 +434,7 @@ def serve_network_profile(args) -> ServeNetworkProfile:
                 "trusted reverse proxy."
             )
         if args.allow_insecure_remote:
-            raise ValueError(
-                "--allow-insecure-remote cannot be combined with an HTTPS "
-                "public URL."
-            )
+            raise ValueError("--allow-insecure-remote cannot be combined with an HTTPS public URL.")
     elif remote:
         if not args.allow_insecure_remote:
             raise ValueError(
@@ -390,9 +442,7 @@ def serve_network_profile(args) -> ServeNetworkProfile:
                 "Prefer an HTTPS reverse proxy or pod ingress."
             )
         if args.proxy_hops:
-            raise ValueError(
-                "Private-network HTTP cannot trust forwarded proxy headers."
-            )
+            raise ValueError("Private-network HTTP cannot trust forwarded proxy headers.")
         if (public_port or 80) != args.port:
             raise ValueError(
                 "A private-network public URL port must match --port because "
@@ -403,9 +453,7 @@ def serve_network_profile(args) -> ServeNetworkProfile:
     if public_hostname:
         trusted.append(public_hostname)
     trusted.extend(args.trusted_host or ())
-    trusted_hosts = tuple(
-        dict.fromkeys(_exact_trusted_host(value) for value in trusted)
-    )
+    trusted_hosts = tuple(dict.fromkeys(_exact_trusted_host(value) for value in trusted))
     url_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
     if ":" in url_host and not url_host.startswith("["):
         url_host = f"[{url_host}]"
@@ -455,9 +503,7 @@ def grant_pending_browser_tokens(
 
 
 def command_serve(args) -> int:
-    owner_password = str(
-        os.environ.pop("PANDRATOR_OWNER_PASSWORD", "") or ""
-    )
+    owner_password = str(os.environ.pop("PANDRATOR_OWNER_PASSWORD", "") or "")
     try:
         network = serve_network_profile(args)
     except ValueError as error:
@@ -500,7 +546,10 @@ def command_serve(args) -> int:
         nonlocal exit_code, owner_password
         try:
             # The paths were made already, before the port was bound.
+            put_in_place(paths)
             _, database = _database(args)
+            settle_restored_library(database, paths)
+            compact_if_asked(paths)
             startup_status.report(startup_status.STARTING)
             initialized = False
             try:
@@ -547,9 +596,7 @@ def command_serve(args) -> int:
         startup_status.finish()
         gate.open(
             app,
-            grant_pending=lambda tokens: grant_pending_browser_tokens(
-                app, bootstrap, tokens
-            ),
+            grant_pending=lambda tokens: grant_pending_browser_tokens(app, bootstrap, tokens),
         )
 
     def on_listening() -> None:
@@ -557,11 +604,7 @@ def command_serve(args) -> int:
         listening_at = time.monotonic()
         print(
             f"Pandrator API listening on http://{args.host}:{args.port}"
-            + (
-                f" (public URL: {network.browser_url})"
-                if network.public_url
-                else ""
-            )
+            + (f" (public URL: {network.browser_url})" if network.public_url else "")
             + " (getting ready)"
         )
         if args.open_browser:
@@ -612,8 +655,11 @@ def command_serve(args) -> int:
 
 
 def _delivery_lane(
-    database: Database, paths: DataPaths, queue: JobQueue,
-    tts_providers: TtsProviderRegistry, worker_id: str,
+    database: Database,
+    paths: DataPaths,
+    queue: JobQueue,
+    tts_providers: TtsProviderRegistry,
+    worker_id: str,
 ) -> Worker | None:
     """Claim only delivery jobs beside the main worker loop, if any are registered.
 
@@ -670,7 +716,9 @@ def command_worker(args) -> int:
         handler_registry = JobHandlerRegistry()
         handler_registry.register("noop", noop_handler, domain="system")
         tts_providers = TtsProviderRegistry()
-        workflow_handlers = WorkflowHandlers(database, paths, tts_providers=tts_providers, jobs=queue)
+        workflow_handlers = WorkflowHandlers(
+            database, paths, tts_providers=tts_providers, jobs=queue
+        )
         for registration in workflow_handlers.handler_registry.registrations():
             handler_registry.register(
                 registration.kind,
@@ -684,8 +732,12 @@ def command_worker(args) -> int:
             SoundService(database, paths, artifacts, queue),
             workflow_handlers.sound_mixes,
             SoundResolutionService(
-                database, paths, artifacts, queue,
-                WorkspaceSettingsService(database), project_sounds,
+                database,
+                paths,
+                artifacts,
+                queue,
+                WorkspaceSettingsService(database),
+                project_sounds,
             ),
         )
         worker = Worker(queue, worker_id, handler_registry, data_root=paths.root)
@@ -739,6 +791,50 @@ def command_worker(args) -> int:
         finally:
             database.dispose()
     return exit_code
+
+
+def _say_progress() -> Callable[[str, int, int], None]:
+    said = -1
+
+    def report(stage: str, done: int, total: int) -> None:
+        nonlocal said
+        percent = 100 * done // total if total else 0
+        if percent != said:
+            said = percent
+            print(f"{stage}: {percent} % of {total / 1024**3:.1f} GB", file=sys.stderr)
+
+    return report
+
+
+def command_library_backup(args) -> int:
+    with _command_database(args) as (paths, database):
+        result = back_up_library(
+            database,
+            paths,
+            args.folder,
+            work_only=args.work_only,
+            keys=args.keys,
+            report=_say_progress(),
+        )
+    _emit(result, args.json)
+    return 0
+
+
+def command_library_restore(args) -> int:
+    # The present library may be damaged, so it is not opened.
+    paths = _paths(args)
+    result = prepare_restore(paths, args.folder, report=_say_progress())
+    in_place = not is_open(paths.database) and put_in_place(paths)
+    if in_place:
+        _, database = _database(args)
+        try:
+            settle_restored_library(database, paths)
+        finally:
+            database.dispose()
+    else:
+        print("Pandrator is running. Its next start puts the library in place.", file=sys.stderr)
+    _emit({**result, "in_place": in_place}, args.json)
+    return 0
 
 
 def command_auth_init(args) -> int:
@@ -824,9 +920,7 @@ def command_auth_automation_client_list(args) -> int:
 
 def command_auth_automation_client_revoke(args) -> int:
     if not args.yes:
-        raise RuntimeError(
-            "Automation-client revocation requires --yes."
-        )
+        raise RuntimeError("Automation-client revocation requires --yes.")
     _, database = _database(args)
     auth = AuthService(database)
     try:
@@ -873,7 +967,9 @@ def command_session_export(args) -> int:
     paths, database = _database(args)
     try:
         destination = Path(args.output).expanduser().resolve()
-        result = SessionBundleService(database, paths).export_bundle(args.session_id, destination, include_sources=not args.exclude_sources)
+        result = SessionBundleService(database, paths).export_bundle(
+            args.session_id, destination, include_sources=not args.exclude_sources
+        )
         result = {
             **result,
             "contents": "files only",
@@ -893,7 +989,9 @@ def command_session_export(args) -> int:
 def command_session_import(args) -> int:
     paths, database = _database(args)
     try:
-        result = SessionBundleService(database, paths).import_bundle(Path(args.bundle), name=args.name)
+        result = SessionBundleService(database, paths).import_bundle(
+            Path(args.bundle), name=args.name
+        )
         _emit(result, args.json)
         return 0
     finally:
@@ -914,7 +1012,9 @@ def command_job_enqueue(args) -> int:
         except json.JSONDecodeError as error:
             print(f"Invalid --payload JSON: {error}", file=sys.stderr)
             return 2
-        record = JobQueue(database).enqueue(args.kind, payload, session_id=args.session_id, max_attempts=args.max_attempts)
+        record = JobQueue(database).enqueue(
+            args.kind, payload, session_id=args.session_id, max_attempts=args.max_attempts
+        )
     _emit(_job_dict(record), args.json)
     return 0
 
@@ -937,8 +1037,26 @@ def command_source_list(args) -> int:
     _, database = _database(args)
     try:
         with database.session() as session:
-            records = list(session.scalars(select(SourceRecord).where(SourceRecord.session_id == args.session_id).order_by(SourceRecord.created_at)).all())
-            _emit([{"id": item.id, "kind": item.kind, "name": item.display_name, "artifact_id": item.artifact_id, "content_hash": item.content_hash} for item in records], args.json)
+            records = list(
+                session.scalars(
+                    select(SourceRecord)
+                    .where(SourceRecord.session_id == args.session_id)
+                    .order_by(SourceRecord.created_at)
+                ).all()
+            )
+            _emit(
+                [
+                    {
+                        "id": item.id,
+                        "kind": item.kind,
+                        "name": item.display_name,
+                        "artifact_id": item.artifact_id,
+                        "content_hash": item.content_hash,
+                    }
+                    for item in records
+                ],
+                args.json,
+            )
         return 0
     finally:
         database.dispose()
@@ -960,7 +1078,9 @@ def command_workflow_run(args) -> int:
         if not isinstance(settings, dict):
             raise TypeError("--settings must be a JSON object.")
         if args.stage == "generate_audio" and not args.rerun_changed_prerequisites:
-            mismatches = WorkflowPrerequisiteService(database, paths).settings_mismatches(args.session_id, args.stage)
+            mismatches = WorkflowPrerequisiteService(database, paths).settings_mismatches(
+                args.session_id, args.stage
+            )
             if mismatches:
                 settings["reuse_stages"] = [item["stage"] for item in mismatches]
                 for item in mismatches:
@@ -970,7 +1090,9 @@ def command_workflow_run(args) -> int:
                         "pass --rerun-changed-prerequisites to recreate it.",
                         file=sys.stderr,
                     )
-        job = WorkflowService(database, JobQueue(database)).run_stage(args.session_id, args.stage, settings)
+        job = WorkflowService(database, JobQueue(database)).run_stage(
+            args.session_id, args.stage, settings
+        )
         _emit(_job_dict(job), args.json)
         return 0
     finally:
@@ -985,7 +1107,21 @@ def command_artifact_list(args) -> int:
             if args.session_id:
                 statement = statement.where(Artifact.session_id == args.session_id)
             records = list(session.scalars(statement).all())
-            _emit([{"id": item.id, "session_id": item.session_id, "role": item.role, "kind": item.kind, "path": item.relative_path, "state": item.state, "sha256": item.content_hash} for item in records], args.json)
+            _emit(
+                [
+                    {
+                        "id": item.id,
+                        "session_id": item.session_id,
+                        "role": item.role,
+                        "kind": item.kind,
+                        "path": item.relative_path,
+                        "state": item.state,
+                        "sha256": item.content_hash,
+                    }
+                    for item in records
+                ],
+                args.json,
+            )
         return 0
     finally:
         database.dispose()
@@ -994,12 +1130,14 @@ def command_artifact_list(args) -> int:
 def command_document_show(args) -> int:
     paths, database = _database(args)
     try:
+
         def session_dir(session_id):
             with database.session() as session:
                 record = session.get(SessionRecord, session_id)
                 if record is None:
                     raise KeyError(session_id)
                 return paths.sessions / record.storage_key
+
         review = SubtitleReviewService(database, ArtifactService(database, paths), session_dir)
         _emit(review.documents(args.session_id), args.json)
         return 0
@@ -1011,18 +1149,43 @@ def command_provider_list(args) -> int:
     _, database = _database(args)
     try:
         with database.session() as session:
-            from .provider_identity import provider_namespace
+            from .ownership.provider_identity import provider_namespace
 
             namespace = provider_namespace(session)
-            providers = list(session.scalars(
-                select(Provider)
-                .where(Provider.workspace_id == namespace.workspace_id)
-                .order_by(Provider.label)
-            ).all())
+            providers = list(
+                session.scalars(
+                    select(Provider)
+                    .where(Provider.workspace_id == namespace.workspace_id)
+                    .order_by(Provider.label)
+                ).all()
+            )
             payload = []
             for provider in providers:
-                models = list(session.scalars(select(ProviderModel).where(ProviderModel.provider_id == provider.id).order_by(ProviderModel.model_id)).all())
-                payload.append({"id": provider.id, "key": provider.provider_key, "label": provider.label, "base_url": provider.base_url, "models": [{"id": item.model_id, "active": item.is_active, "default": item.is_default, "temperature": item.default_temperature, "reasoning": item.default_reasoning_effort} for item in models]})
+                models = list(
+                    session.scalars(
+                        select(ProviderModel)
+                        .where(ProviderModel.provider_id == provider.id)
+                        .order_by(ProviderModel.model_id)
+                    ).all()
+                )
+                payload.append(
+                    {
+                        "id": provider.id,
+                        "key": provider.provider_key,
+                        "label": provider.label,
+                        "base_url": provider.base_url,
+                        "models": [
+                            {
+                                "id": item.model_id,
+                                "active": item.is_active,
+                                "default": item.is_default,
+                                "temperature": item.default_temperature,
+                                "reasoning": item.default_reasoning_effort,
+                            }
+                            for item in models
+                        ],
+                    }
+                )
             _emit(payload, args.json)
         return 0
     finally:
@@ -1033,12 +1196,25 @@ def command_voice_list(args) -> int:
     _, database = _database(args)
     try:
         with database.session() as session:
-            from .voice_queries import voices_in_workspace
+            from .ownership.voice_queries import voices_in_workspace
+
             voices = voices_in_workspace(session)
             payload = []
             for voice in voices:
-                samples = list(session.scalars(select(VoiceSample).where(VoiceSample.voice_id == voice.id)).all())
-                payload.append({"id": voice.id, "name": voice.name, "language": voice.language, "samples": len(samples), "reviewed_transcripts": sum(item.transcript_reviewed for item in samples)})
+                samples = list(
+                    session.scalars(
+                        select(VoiceSample).where(VoiceSample.voice_id == voice.id)
+                    ).all()
+                )
+                payload.append(
+                    {
+                        "id": voice.id,
+                        "name": voice.name,
+                        "language": voice.language,
+                        "samples": len(samples),
+                        "reviewed_transcripts": sum(item.transcript_reviewed for item in samples),
+                    }
+                )
             _emit(payload, args.json)
         return 0
     finally:
@@ -1050,7 +1226,10 @@ def command_rvc_list(args) -> int:
 
     _paths(args)
     available = rvc_handler.is_rvc_available()
-    _emit({"available": available, "items": rvc_handler.get_rvc_models() if available else []}, args.json)
+    _emit(
+        {"available": available, "items": rvc_handler.get_rvc_models() if available else []},
+        args.json,
+    )
     return 0
 
 
@@ -1058,7 +1237,9 @@ def _import_cli_artifact(paths: DataPaths, database: Database, source: str, role
     source_path = Path(source).expanduser().resolve(strict=True)
     destination = paths.uploads / f"{uuid.uuid4()}-{source_path.name}"
     shutil.copy2(source_path, destination)
-    return ArtifactService(database, paths).register(destination, kind="source", role=role, metadata={"original_filename": source_path.name})
+    return ArtifactService(database, paths).register(
+        destination, kind="source", role=role, metadata={"original_filename": source_path.name}
+    )
 
 
 def command_rvc_upload(args) -> int:
@@ -1069,7 +1250,9 @@ def command_rvc_upload(args) -> int:
         with database.immediate_session() as session:
             owner = artifact_job_ownership(session, [weights.id, index.id], project_scoped=False)
             job = JobQueue(database).enqueue_in_session(
-                session, "rvc.model.upload", {"pth_artifact_id": weights.id, "index_artifact_id": index.id},
+                session,
+                "rvc.model.upload",
+                {"pth_artifact_id": weights.id, "index_artifact_id": index.id},
                 workspace_id=owner.workspace_id,
                 resource_keys=["service:rvc"],
             )
@@ -1087,8 +1270,16 @@ def command_rvc_convert(args) -> int:
         with database.immediate_session() as session:
             owner = artifact_job_ownership(session, [args.artifact_id], session_id=args.session_id)
             job = JobQueue(database).enqueue_in_session(
-                session, "rvc.convert", {"source_artifact_id": args.artifact_id, "session_id": args.session_id, "settings": settings},
-                session_id=args.session_id, workspace_id=owner.workspace_id, project_id=owner.project_id,
+                session,
+                "rvc.convert",
+                {
+                    "source_artifact_id": args.artifact_id,
+                    "session_id": args.session_id,
+                    "settings": settings,
+                },
+                session_id=args.session_id,
+                workspace_id=owner.workspace_id,
+                project_id=owner.project_id,
             )
         _emit(_job_dict(job), args.json)
         return 0
@@ -1099,7 +1290,9 @@ def command_rvc_convert(args) -> int:
 def command_export_create(args) -> int:
     _, database = _database(args)
     try:
-        job = WorkflowService(database, JobQueue(database)).run_stage(args.session_id, "export", json.loads(args.options))
+        job = WorkflowService(database, JobQueue(database)).run_stage(
+            args.session_id, "export", json.loads(args.options)
+        )
         _emit(_job_dict(job), args.json)
         return 0
     finally:
@@ -1125,17 +1318,25 @@ def command_openapi(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="pandrator", description="Pandrator browser server and automation CLI")
+    parser = argparse.ArgumentParser(
+        prog="pandrator", description="Pandrator browser server and automation CLI"
+    )
     parser.add_argument("--data-dir", help="Pandrator data root (or PANDRATOR_DATA_DIR).")
-    parser.add_argument("--server", help="Use a running Pandrator API instead of standalone data-root access.")
+    parser.add_argument(
+        "--server", help="Use a running Pandrator API instead of standalone data-root access."
+    )
     parser.add_argument("--token", help="API token for --server (or PANDRATOR_API_TOKEN).")
     parser.add_argument("--json", action="store_true", help="Emit stable machine-readable JSON.")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    migrate = commands.add_parser("migrate", help="Import legacy Qt metadata into the web database.")
+    migrate = commands.add_parser(
+        "migrate", help="Import legacy Qt metadata into the web database."
+    )
     migrate.set_defaults(handler=command_migrate)
 
-    serve = commands.add_parser("serve", help="Run the Flask API and Svelte application with Waitress.")
+    serve = commands.add_parser(
+        "serve", help="Run the Flask API and Svelte application with Waitress."
+    )
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8097)
     serve.add_argument("--threads", type=int, default=12)
@@ -1161,11 +1362,31 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--poll-interval", type=float, default=0.5)
     worker.set_defaults(handler=command_worker)
 
+    library = commands.add_parser("library", help="Back up the whole library, or restore it.")
+    library_commands = library.add_subparsers(dest="library_command", required=True)
+    library_backup = library_commands.add_parser(
+        "backup", help="Copy the library into a folder. A second copy takes only what is new."
+    )
+    library_backup.add_argument("folder", help="A new or empty folder, or one with a backup.")
+    library_backup.add_argument(
+        "--work-only",
+        action="store_true",
+        help="Leave out what can be made again: exports, joined narration, soundtracks, previews.",
+    )
+    library_backup.add_argument(
+        "--keys", action="store_true", help="Take the file with the keys of the services along."
+    )
+    library_backup.set_defaults(handler=command_library_backup)
+    library_restore = library_commands.add_parser(
+        "restore",
+        help="Put a backup in place of the library, which is kept beside it.",
+    )
+    library_restore.add_argument("folder", help="The folder with the backup.")
+    library_restore.set_defaults(handler=command_library_restore)
+
     auth = commands.add_parser(
         "auth",
-        help=(
-            "Initialize the owner and manage API tokens or automation clients."
-        ),
+        help=("Initialize the owner and manage API tokens or automation clients."),
     )
     auth_commands = auth.add_subparsers(dest="auth_command", required=True)
     auth_init = auth_commands.add_parser("init")
@@ -1202,24 +1423,16 @@ def build_parser() -> argparse.ArgumentParser:
         dest="automation_client_command",
         required=True,
     )
-    automation_client_list = automation_client_commands.add_parser(
-        "list"
-    )
-    automation_client_list.set_defaults(
-        handler=command_auth_automation_client_list
-    )
-    automation_client_revoke = automation_client_commands.add_parser(
-        "revoke"
-    )
+    automation_client_list = automation_client_commands.add_parser("list")
+    automation_client_list.set_defaults(handler=command_auth_automation_client_list)
+    automation_client_revoke = automation_client_commands.add_parser("revoke")
     automation_client_revoke.add_argument("client_id", type=uuid.UUID)
     automation_client_revoke.add_argument(
         "--yes",
         action="store_true",
         help="Confirm revocation of the client and all of its tokens.",
     )
-    automation_client_revoke.set_defaults(
-        handler=command_auth_automation_client_revoke
-    )
+    automation_client_revoke.set_defaults(handler=command_auth_automation_client_revoke)
 
     session = commands.add_parser("session", help="Manage sessions.")
     session_commands = session.add_subparsers(dest="session_command", required=True)
@@ -1319,13 +1532,17 @@ def build_parser() -> argparse.ArgumentParser:
     artifact_list.add_argument("--limit", type=int, default=100)
     artifact_list.set_defaults(handler=command_artifact_list)
 
-    document = commands.add_parser("document", help="Inspect subtitle revisions and comparison lineage.")
+    document = commands.add_parser(
+        "document", help="Inspect subtitle revisions and comparison lineage."
+    )
     document_commands = document.add_subparsers(dest="document_command", required=True)
     document_show = document_commands.add_parser("show")
     document_show.add_argument("session_id")
     document_show.set_defaults(handler=command_document_show)
 
-    provider = commands.add_parser("provider", help="Inspect configured providers and model defaults.")
+    provider = commands.add_parser(
+        "provider", help="Inspect configured providers and model defaults."
+    )
     provider_commands = provider.add_subparsers(dest="provider_command", required=True)
     provider_list = provider_commands.add_parser("list")
     provider_list.set_defaults(handler=command_provider_list)

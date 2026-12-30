@@ -20,8 +20,8 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from pydantic import ValidationError
 
-from pandrator.web.scene_break_marks import CHANGED_MESSAGE
-from pandrator.web.scene_break_proposals import PROPOSALS_CHANGED_MESSAGE
+from pandrator.web.plans.scene_break_marks import CHANGED_MESSAGE
+from pandrator.web.plans.scene_break_proposals import PROPOSALS_CHANGED_MESSAGE
 from pandrator_mcp.clients.application import _raise_for_response
 from pandrator_mcp.errors import PandratorMcpError
 from pandrator_mcp.schemas.generation import (
@@ -96,7 +96,9 @@ class SceneApplication(FlaskApplication):
         assert session_id == self.book["session_id"]
         body: dict[str, Any] = {"detection_hash": detection_hash}
         if accepted_proposals:
-            body.update(proposal_job_id=proposal_job_id, accepted_proposals=list(accepted_proposals))
+            body.update(
+                proposal_job_id=proposal_job_id, accepted_proposals=list(accepted_proposals)
+            )
         if skip_openings:
             body["skip_openings"] = list(skip_openings)
         return self._post("apply", body, idempotency_key)
@@ -146,7 +148,9 @@ def _runtime(application: Any) -> SimpleNamespace:
 def test_tools_preview_and_mark_as_the_routes_do_and_the_segment_tools_clear(book):
     runtime = _runtime(SceneApplication(book))
     before = _state(book)
-    previewed = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    previewed = preview_scene_breaks(
+        runtime, PreviewSceneBreaksInput(session_id=book["session_id"])
+    )
     route = preview(book)
     assert previewed.result == {"schema_version": "1", **route}
     assert [action.tool for action in previewed.next_actions] == ["pandrator_mark_scene_breaks"]
@@ -172,7 +176,9 @@ def test_tools_preview_and_mark_as_the_routes_do_and_the_segment_tools_clear(boo
         (item["segment_id"], item["mark"]) for item in marked.result["marks"]
     ]
     assert again["already_set_count"] == 4
-    after_preview = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    after_preview = preview_scene_breaks(
+        runtime, PreviewSceneBreaksInput(session_id=book["session_id"])
+    )
     assert after_preview.result["counts"]["to_mark"] == 0
     assert after_preview.next_actions == []
 
@@ -259,7 +265,9 @@ def test_tools_propose_follow_the_job_and_mark_only_the_accepted_proposals(book)
         assert queued.next_actions[0].arguments == {"work_id": job_id}
         assert _state(book) == before
         # While it runs, the preview points to the work; a second request is refused.
-        running = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+        running = preview_scene_breaks(
+            runtime, PreviewSceneBreaksInput(session_id=book["session_id"])
+        )
         assert running.result["proposal_set"]["status"] == "running"
         assert running.next_actions[0].tool == "pandrator_get_work"
         assert running.next_actions[0].arguments == {"work_id": job_id}
@@ -278,7 +286,9 @@ def test_tools_propose_follow_the_job_and_mark_only_the_accepted_proposals(book)
         ]
         run_job(book)
 
-    previewed = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    previewed = preview_scene_breaks(
+        runtime, PreviewSceneBreaksInput(session_id=book["session_id"])
+    )
     route = preview(book)
     assert previewed.result == {"schema_version": "1", **route}
     assert previewed.result["proposal_set"]["status"] == "succeeded"
@@ -344,10 +354,13 @@ def test_proposing_without_a_provider_names_the_remedy(book):
     from unittest.mock import patch
 
     runtime = _runtime(SceneApplication(book))
-    with patch(
-        "pandrator.web.provider_settings.build_llm_settings",
-        side_effect=ValueError("Configure an enabled LLM provider."),
-    ), pytest.raises(PandratorMcpError) as refused:
+    with (
+        patch(
+            "pandrator.web.providers.provider_settings.build_llm_settings",
+            side_effect=ValueError("Configure an enabled LLM provider."),
+        ),
+        pytest.raises(PandratorMcpError) as refused,
+    ):
         propose_scene_breaks(
             runtime,
             ProposeSceneBreaksInput(
@@ -473,8 +486,11 @@ def test_tools_send_the_marks():
                 "idempotency_key": "scene-batch:1",
                 "updates": [
                     {"id": "a", "revision": 1, "changes": {"scene_break_after": False}},
-                    {"id": "b", "revision": 1, "changes": {"scene_heading": True,
-                                                           "silence_after_ms": 0}},
+                    {
+                        "id": "b",
+                        "revision": 1,
+                        "changes": {"scene_heading": True, "silence_after_ms": 0},
+                    },
                 ],
             }
         ),
@@ -486,8 +502,11 @@ def test_tools_send_the_marks():
             "batch",
             [
                 {"id": "a", "revision": 1, "changes": {"scene_break_after": False}},
-                {"id": "b", "revision": 1,
-                 "changes": {"scene_heading": True, "silence_after_ms": 0}},
+                {
+                    "id": "b",
+                    "revision": 1,
+                    "changes": {"scene_heading": True, "silence_after_ms": 0},
+                },
             ],
         ),
     ]
@@ -512,7 +531,9 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
                     configuration_path=Path(directory) / "missing-targets.json",
                 )
             )
-            async with mcp.Client(build_server(runtime), mode="auto", raise_exceptions=True) as client:
+            async with mcp.Client(
+                build_server(runtime), mode="auto", raise_exceptions=True
+            ) as client:
                 return await client.list_tools()
 
     tools = {tool.name: tool for tool in asyncio.run(listed()).tools}
@@ -527,7 +548,9 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
     assert set(propose_tool.input_schema["required"]) == {"session_id", "idempotency_key"}
     assert {"first_chapter", "last_chapter"} <= set(propose_tool.input_schema["properties"])
     assert set(mark_tool.input_schema["required"]) == {
-        "session_id", "detection_hash", "idempotency_key"
+        "session_id",
+        "detection_hash",
+        "idempotency_key",
     }
     assert {"proposal_job_id", "accepted_proposals", "skip_openings"} <= set(
         mark_tool.input_schema["properties"]
@@ -538,7 +561,11 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
     single = tools["pandrator_update_generation_segment"].input_schema
     batch = tools["pandrator_update_generation_segments"].input_schema
     for schema in (
-        preview_tool.input_schema, propose_tool.input_schema, mark_tool.input_schema, single, batch
+        preview_tool.input_schema,
+        propose_tool.input_schema,
+        mark_tool.input_schema,
+        single,
+        batch,
     ):
         Draft202012Validator.check_schema(schema)
     assert {"scene_break_after", "scene_heading"} <= set(single["properties"])
@@ -666,7 +693,9 @@ def test_mark_skip_openings_leaves_a_cleared_opening_alone_and_a_non_opening_is_
     for block_id, key in ((break_id, "scene_break_after"), (heading_id, "scene_heading")):
         assert _patch_block(book, block_id, {key: False}).status_code == 200
 
-    previewed = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    previewed = preview_scene_breaks(
+        runtime, PreviewSceneBreaksInput(session_id=book["session_id"])
+    )
     assert previewed.result["counts"]["cleared"] == 2
     # The mark action says what a cleared item needs, and skips the cleared opening as the
     # web dialog does.
@@ -722,7 +751,9 @@ def test_the_preview_names_a_manual_pause_that_wins_over_a_scene_mark(book):
     runtime = _runtime(SceneApplication(book))
     break_id = book["segment_ids"][4]
     assert _patch_block(book, break_id, {"silence_after_ms": 900}).status_code == 200
-    previewed = preview_scene_breaks(runtime, PreviewSceneBreaksInput(session_id=book["session_id"]))
+    previewed = preview_scene_breaks(
+        runtime, PreviewSceneBreaksInput(session_id=book["session_id"])
+    )
     pause = [
         action
         for action in previewed.next_actions

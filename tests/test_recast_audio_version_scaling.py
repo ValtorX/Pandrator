@@ -32,15 +32,29 @@ from alembic.operations import Operations
 from sqlalchemy import event, select, text
 
 from pandrator.runtime import DataPaths
-from pandrator.web import plan_blocks
-from pandrator.web.artifacts import sha256_file
-from pandrator.web.comparison_exports import (
+from pandrator.web.artifacts.artifacts import sha256_file
+from pandrator.web.cast import plan_blocks
+from pandrator.web.db.database import Database, sqlite_url, upgrade_database
+from pandrator.web.db.models import (
+    Artifact,
+    AudioTake,
+    GenerationPlan,
+    GenerationPlanRevision,
+    GenerationRun,
+    GenerationSegment,
+    Job,
+    SessionRecord,
+    generation_audio_version_segments_table,
+    new_id,
+)
+from pandrator.web.exports.comparison_exports import (
     prepare_comparison_export,
     revalidate_comparison_export_in_session,
 )
-from pandrator.web.database import Database, sqlite_url, upgrade_database
-from pandrator.web.generation_audio_version_assembly import audio_version_assembly_selection
-from pandrator.web.generation_audio_versions import (
+from pandrator.web.generation.generation_audio_version_assembly import (
+    audio_version_assembly_selection,
+)
+from pandrator.web.generation.generation_audio_versions import (
     audio_version_applied_take_ids,
     audio_version_generated_take_ids,
     audio_version_summary,
@@ -54,26 +68,15 @@ from pandrator.web.generation_audio_versions import (
     preview_audio_version_undo,
     record_audio_version_take,
 )
-from pandrator.web.generation_operations import get_generation_run_coverage
-from pandrator.web.job_identity import job_creation_ownership
-from pandrator.web.jobs import JobQueue
-from pandrator.web.models import (
-    Artifact,
-    AudioTake,
-    GenerationPlan,
-    GenerationPlanRevision,
-    GenerationRun,
-    GenerationSegment,
-    Job,
-    SessionRecord,
-    generation_audio_version_segments_table,
-    new_id,
-)
+from pandrator.web.generation.generation_operations import get_generation_run_coverage
+from pandrator.web.generation.generation_service import GenerationService
+from pandrator.web.generation.workflow_generation_finalization import finalize_generation_run
+from pandrator.web.jobs.jobs import JobQueue
+from pandrator.web.ownership.job_identity import job_creation_ownership
 from pandrator.web.projects.artifact_identity import resolve_artifact_ownership
 from pandrator.web.projects.identity import create_session_project
-from pandrator.web.settings_policy import RevisionConflict, stable_hash
-from pandrator.web.workflow_generation_finalization import finalize_generation_run
-from pandrator.web.workspace import GenerationService, WorkspaceSettingsService
+from pandrator.web.settings.settings_policy import RevisionConflict, stable_hash
+from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 from tests.test_generation_recast import case as case
 from tests.test_generation_recast import recast_case as recast_case
 
@@ -709,7 +712,9 @@ def test_r9_constant_work_record_audio_version_take_and_error_guards(tmp_path: P
             non_target_take = _create_take(
                 session, env, non_targets[0], applied=False, suffix="-nontarget"
             )
-            with pytest.raises(ValueError, match="The produced take is outside the recast targets."):
+            with pytest.raises(
+                ValueError, match="The produced take is outside the recast targets."
+            ):
                 record_audio_version_take(session, env["run_id"], non_target_take, applied=False)
 
             # Error: non-completed take.
@@ -791,7 +796,9 @@ def test_r8_batched_undo_preview_query_bounds_v2_and_v1(tmp_path: Path) -> None:
             assert preview_v2["blocked_reason"] is None
             assert preview_v2["restore_count"] == 520
             # 520 applied -> ceil(520/500)=2 chunks per batch (< 20 SQL statements total!).
-            assert len(rec_v2.statements) <= 20, f"Too many SQL statements: {len(rec_v2.statements)}"
+            assert len(rec_v2.statements) <= 20, (
+                f"Too many SQL statements: {len(rec_v2.statements)}"
+            )
             assert all("settings_snapshot_json" not in stmt for stmt in rec_v2.statements)
             updates = audio_version_undo_updates(
                 session, env["run_id"], preview_v2["selection_hash"]
@@ -824,12 +831,12 @@ def test_r8_batched_undo_preview_query_bounds_v2_and_v1(tmp_path: Path) -> None:
                 "after_take_ids": {
                     str(s): str(g or b) for s, b, g, _a, _r in rows if (g or b) is not None
                 },
-                "generated_take_ids": {str(s): str(g) for s, _b, g, _a, _r in rows if g is not None},
+                "generated_take_ids": {
+                    str(s): str(g) for s, _b, g, _a, _r in rows if g is not None
+                },
                 "applied_take_ids": {str(s): str(a) for s, _b, _g, a, _r in rows if a is not None},
                 "applied_take_revisions": {
-                    str(s): int(r)
-                    for s, _b, _g, a, r in rows
-                    if a is not None and r is not None
+                    str(s): int(r) for s, _b, _g, a, r in rows if a is not None and r is not None
                 },
                 "undone": False,
             }
@@ -841,7 +848,9 @@ def test_r8_batched_undo_preview_query_bounds_v2_and_v1(tmp_path: Path) -> None:
                 preview_v1 = preview_audio_version_undo(session, env["run_id"])
             assert preview_v1["blocked_reason"] is None
             assert preview_v1["restore_count"] == 520
-            assert len(rec_v1.statements) <= 20, f"Too many SQL statements: {len(rec_v1.statements)}"
+            assert len(rec_v1.statements) <= 20, (
+                f"Too many SQL statements: {len(rec_v1.statements)}"
+            )
             assert all("settings_snapshot_json" not in stmt for stmt in rec_v1.statements)
     finally:
         env["database"].dispose()
@@ -1007,8 +1016,8 @@ def test_r10_legacy_v1_run_generation_pause_resume_reuse_and_manual_override(
     """Exercise run_generation pause/resume, v1 generated-take reuse, and manual override."""
     from pydub import AudioSegment
 
-    from pandrator.web.generation_recast_workspace import start_recast_in_session
-    from pandrator.web.tts_providers import TtsCapabilities
+    from pandrator.web.generation.generation_recast_workspace import start_recast_in_session
+    from pandrator.web.providers.tts_providers import TtsCapabilities
     from tests.test_generation_recast import prepare, record
 
     case = recast_case
@@ -1236,7 +1245,9 @@ def test_r9_r10_v2_and_legacy_v1_end_to_end_readers_exports_undo_and_delete(
             assert after_sel is not None and len(after_rows) == 3
             assert after_sel["audio_version_take_ids"][s0] == t0.id
             assert after_sel["audio_version_take_ids"][s1] == t1.id
-            assert after_sel["audio_version_take_ids"][s2] == before_sel["audio_version_take_ids"][s2]
+            assert (
+                after_sel["audio_version_take_ids"][s2] == before_sel["audio_version_take_ids"][s2]
+            )
 
             # Coverage (before & after).
             cov_before = get_generation_run_coverage(
@@ -1709,7 +1720,11 @@ def test_migration_0097_downgrade_refuses_orphaned_rows_without_valid_v2_header(
     env["database"].dispose()
 
     cfg = _alembic_config(db_path)
-    for bad_header in (None, json.dumps({"version": 1, "kind": "recast"}), json.dumps({"version": 2.0, "kind": "recast"})):
+    for bad_header in (
+        None,
+        json.dumps({"version": 1, "kind": "recast"}),
+        json.dumps({"version": 2.0, "kind": "recast"}),
+    ):
         with closing(sqlite3.connect(db_path)) as conn:
             conn.execute(
                 "UPDATE generation_runs SET audio_version_json = ? WHERE id = ?",
@@ -1728,12 +1743,12 @@ def test_migration_0097_downgrade_refuses_orphaned_rows_without_valid_v2_header(
 def test_f1_record_and_undo_never_load_job_payload_json_under_publish_generation_take(
     tmp_path: Path,
 ) -> None:
-    from pandrator.web.generation_edit_audio import selection_guard
-    from pandrator.web.output_assembly_lifecycle import mark_output_assemblies_stale
-    from pandrator.web.workflow_generation_publication import (
+    from pandrator.web.artifacts.output_assembly_lifecycle import mark_output_assemblies_stale
+    from pandrator.web.generation.workflow_generation_publication import (
         GenerationTakePublication,
         publish_generation_take,
     )
+    from pandrator.web.plans.generation_edit_audio import selection_guard
 
     env = _seed_recast_fixture(tmp_path, segment_count=60)
     try:
@@ -1835,7 +1850,9 @@ def test_f1_record_and_undo_never_load_job_payload_json_under_publish_generation
         env["database"].dispose()
 
 
-@pytest.mark.parametrize("case_kind", ["missing_take", "failed_status", "null_artifact", "empty_path"])
+@pytest.mark.parametrize(
+    "case_kind", ["missing_take", "failed_status", "null_artifact", "empty_path"]
+)
 def test_f9_negative_baseline_availability_on_init_and_undo_v2_and_v1(
     tmp_path: Path, case_kind: str
 ) -> None:
@@ -1973,8 +1990,8 @@ def test_f9_applied_false_preserves_applied_take_revision_and_undo_succeeds(
 def test_f2_f5_f6_strict_manifest_validation_selectors_atomicity_and_fail_closed_readers(
     tmp_path: Path,
 ) -> None:
-    from pandrator.web.generation_segment_reads import GenerationSegmentReader
-    from pandrator.web.workflow_handlers import WorkflowHandlers
+    from pandrator.web.generation.generation_segment_reads import GenerationSegmentReader
+    from pandrator.web.workflow.workflow_handlers import WorkflowHandlers
 
     env = _seed_recast_fixture(tmp_path, segment_count=2)
     try:
@@ -2032,7 +2049,11 @@ def test_f2_f5_f6_strict_manifest_validation_selectors_atomicity_and_fail_closed
             match="The selected generation run has an invalid audio-version selection.",
         ):
             handlers.run_generation(
-                {"generation_run_id": env["run_id"], "segment_ids": [s0], "operation": "regenerate"},
+                {
+                    "generation_run_id": env["run_id"],
+                    "segment_ids": [s0],
+                    "operation": "regenerate",
+                },
                 lambda *_args: None,
                 threading.Event(),
             )
@@ -2066,8 +2087,8 @@ def test_f2_f5_f6_strict_manifest_validation_selectors_atomicity_and_fail_closed
 
 
 def test_f3_f4_batched_history_summaries_and_page_scoped_segment_reads(tmp_path: Path) -> None:
-    from pandrator.web.generation_history_reads import GenerationHistoryReader
-    from pandrator.web.generation_segment_reads import GenerationSegmentReader
+    from pandrator.web.generation.generation_history_reads import GenerationHistoryReader
+    from pandrator.web.generation.generation_segment_reads import GenerationSegmentReader
 
     env = _seed_recast_fixture(tmp_path, segment_count=25)
     try:
@@ -2097,7 +2118,12 @@ def test_f3_f4_batched_history_summaries_and_page_scoped_segment_reads(tmp_path:
                     [{"key": f"speaker:s{seq}", "label": f"Speaker {seq}"}],
                 )
                 take = _create_take(
-                    session, env, env["segment_ids"][0], run_id=run.id, applied=False, suffix=f"-h{seq}"
+                    session,
+                    env,
+                    env["segment_ids"][0],
+                    run_id=run.id,
+                    applied=False,
+                    suffix=f"-h{seq}",
                 )
                 record_audio_version_take(session, run.id, take, applied=False)
                 run.status = "completed"
@@ -2159,13 +2185,13 @@ def test_f10_detached_run_null_ordinal_parity_and_over_500_resume_chunking(
 ) -> None:
     from pydub import AudioSegment
 
-    from pandrator.web.generation_audio_identity import (
+    from pandrator.web.plans.generation_audio_identity import (
         IDENTITY_KEY,
         plan_audio_identities,
     )
-    from pandrator.web.speech_plan_context import plan_signature
-    from pandrator.web.tts_providers import TtsCapabilities
-    from pandrator.web.workflow_handlers import WorkflowHandlers
+    from pandrator.web.plans.speech_plan_context import plan_signature
+    from pandrator.web.providers.tts_providers import TtsCapabilities
+    from pandrator.web.workflow.workflow_handlers import WorkflowHandlers
 
     env = _seed_recast_fixture(tmp_path, segment_count=505)
     try:
@@ -2174,9 +2200,7 @@ def test_f10_detached_run_null_ordinal_parity_and_over_500_resume_chunking(
         with env["database"].immediate_session() as session:
             run = session.get(GenerationRun, env["run_id"])
             assert run is not None
-            initialize_audio_version(
-                session, run, env["baseline_take_ids"], env["segment_ids"], []
-            )
+            initialize_audio_version(session, run, env["baseline_take_ids"], env["segment_ids"], [])
             # Set two rows to target_ordinal=None to verify NULL-last ordering parity.
             seg_table = generation_audio_version_segments_table
             session.execute(
@@ -2412,9 +2436,7 @@ def test_r10_legacy_v1_http_undo_routes_and_manual_override_blocking(
         baseline_id = before_map[seg_id]
 
     undo_base = f"/api/v1/generation-runs/{run_id}/audio-version"
-    preview_res = case["client"].post(
-        undo_base + "/undo-preview", json={}, headers=case["headers"]
-    )
+    preview_res = case["client"].post(undo_base + "/undo-preview", json={}, headers=case["headers"])
     assert preview_res.status_code == 200, preview_res.json
     assert preview_res.json["restore_count"] == 1
     assert preview_res.json["blocked_reason"] is None
@@ -2469,4 +2491,3 @@ def test_r10_legacy_v1_http_undo_routes_and_manual_override_blocking(
         assert stored is not None and stored.audio_version_json is not None
         assert stored.audio_version_json["version"] == 1
         assert stored.audio_version_json["undone"] is True
-

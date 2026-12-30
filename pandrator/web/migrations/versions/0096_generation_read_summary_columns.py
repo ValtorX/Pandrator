@@ -22,7 +22,7 @@ import logging
 import sqlalchemy as sa
 from alembic import op
 
-from pandrator.web.generation_run_summary import extract_generation_run_summary
+from pandrator.web.db.generation_run_summary import extract_generation_run_summary
 
 revision = "0096_generation_read_summary_columns"
 down_revision = "0095_foreign_key_indexes"
@@ -103,9 +103,7 @@ def _ensure_index(
     columns: list[str],
 ) -> None:
     existing = {
-        index["name"]: index
-        for index in inspector.get_indexes(table_name)
-        if index.get("name")
+        index["name"]: index for index in inspector.get_indexes(table_name) if index.get("name")
     }.get(index_name)
     if existing is not None:
         if existing["column_names"] != columns or bool(existing.get("unique")):
@@ -122,15 +120,11 @@ def _normalize_sqlite_ddl(sql: str) -> str:
 
 def _ensure_boundary_flags_index(bind: sa.Connection) -> None:
     existing_sql = bind.execute(
-        sa.text(
-            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :name"
-        ),
+        sa.text("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :name"),
         {"name": _BOUNDARY_FLAGS_INDEX},
     ).scalar_one_or_none()
     if existing_sql is not None:
-        if _normalize_sqlite_ddl(str(existing_sql)) != _normalize_sqlite_ddl(
-            _BOUNDARY_FLAGS_DDL
-        ):
+        if _normalize_sqlite_ddl(str(existing_sql)) != _normalize_sqlite_ddl(_BOUNDARY_FLAGS_DDL):
             raise RuntimeError(
                 f"Existing {_BOUNDARY_FLAGS_INDEX} index on generation_segments "
                 "does not match the migration schema."
@@ -145,12 +139,10 @@ def _backfill_generation_runs() -> int:
     runs = _runs_table()
     bind = op.get_bind()
     audio_version_non_null = runs.c.audio_version_json.is_not(None) & (
-        sa.func.trim(sa.cast(runs.c.audio_version_json, sa.Text()), _JSON_WHITESPACE)
-        != "null"
+        sa.func.trim(sa.cast(runs.c.audio_version_json, sa.Text()), _JSON_WHITESPACE) != "null"
     )
     summary_missing = runs.c.run_summary_json.is_(None) | (
-        sa.func.trim(sa.cast(runs.c.run_summary_json, sa.Text()), _JSON_WHITESPACE)
-        == "null"
+        sa.func.trim(sa.cast(runs.c.run_summary_json, sa.Text()), _JSON_WHITESPACE) == "null"
     )
     filled = 0
     last_id: str | None = None
@@ -248,7 +240,9 @@ def downgrade() -> None:
 
     inspector = sa.inspect(bind)
     grb_indexes = {
-        idx["name"] for idx in inspector.get_indexes("generation_revision_blocks") if idx.get("name")
+        idx["name"]
+        for idx in inspector.get_indexes("generation_revision_blocks")
+        if idx.get("name")
     }
     if _REV_REMOVED_ORDINAL_INDEX in grb_indexes:
         op.drop_index(_REV_REMOVED_ORDINAL_INDEX, table_name="generation_revision_blocks")
