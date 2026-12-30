@@ -284,7 +284,7 @@ def _install(workspace, upload_ids):
 
     with (
         mock.patch.object(catalogue, "snapshot", return_value=({"services": services}, 0)),
-        mock.patch("pandrator.web.service_routes.requests.post", side_effect=post),
+        mock.patch("requests.Session.post", side_effect=post),
     ):
         response = client.post(
             "/api/v1/services/tts/xtts/models",

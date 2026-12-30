@@ -22,7 +22,7 @@ from pydantic import ValidationError
 
 from pandrator.web.scene_break_marks import CHANGED_MESSAGE
 from pandrator.web.scene_break_proposals import PROPOSALS_CHANGED_MESSAGE
-from pandrator_mcp.clients.application import _unmodelled_conflict
+from pandrator_mcp.clients.application import _raise_for_response
 from pandrator_mcp.errors import PandratorMcpError
 from pandrator_mcp.schemas.generation import (
     ListGenerationSegmentsInput,
@@ -75,16 +75,9 @@ class SceneApplication(FlaskApplication):
             json=body,
             headers=headers,
         )
-        error = (response.get_json() or {}).get("error") or {}
-        if response.status_code == 409:
-            raise _unmodelled_conflict(error, 409)
-        if response.status_code == 422 and error.get("code") == "llm_provider_required":
-            raise PandratorMcpError(
-                "llm_provider_required", str(error.get("message")), details={"status": 422}
-            )
-        if response.status_code not in {200, 202}:
-            raise PandratorMcpError("validation_error", str(error), details={"status": 422})
-        return response.get_json()
+        payload = response.get_json() or {}
+        _raise_for_response(response.status_code, payload, "inspect_state", {})
+        return payload
 
     def preview_scene_breaks(self, session_id: str) -> dict[str, Any]:
         assert session_id == self.book["session_id"]
@@ -468,7 +461,7 @@ def test_tools_send_the_marks():
         "session_id": "session-1",
         "segment_id": "segment-1",
         "expected_revision": 1,
-        "idempotency_key": "scene:1",
+        "idempotency_key": "scene-mark:1",
     }
     update_generation_segment(runtime, UpdateGenerationSegmentInput(**base, scene_break_after=True))
     update_generation_segment(runtime, UpdateGenerationSegmentInput(**base, scene_heading=False))
@@ -553,7 +546,7 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
         "session_id": "session-1",
         "segment_id": "segment-1",
         "expected_revision": 1,
-        "idempotency_key": "scene:1",
+        "idempotency_key": "scene-mark:1",
     }
     Draft202012Validator(single).validate({**base, "scene_break_after": False})
     with pytest.raises(JsonSchemaValidationError):

@@ -792,6 +792,11 @@ _REFUSED_TO_GUESTS = {
     # The raw store of glossary, cast and pronunciations; the pages use their own routes.
     ("/knowledge/<kind>", "GET"),
     ("/knowledge/<kind>", "POST"),
+    # Scene breaks were closed to a guest before this list; the marks themselves are
+    # set with the passages.
+    ("/scene-breaks/apply", "POST"),
+    ("/scene-breaks/preview", "POST"),
+    ("/scene-breaks/proposals", "POST"),
 }
 
 

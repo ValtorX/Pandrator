@@ -71,8 +71,8 @@ def services(case):
             "synthesis_capabilities",
             return_value=TtsCapabilities(batch_synthesis=False, streaming_batch=False),
         ),
-        patch.object(rvc_handler.requests, "get", side_effect=value.get),
-        patch.object(rvc_handler.requests, "post", side_effect=value.post),
+        patch.object(requests.Session, "get", side_effect=value.get),
+        patch.object(requests.Session, "post", side_effect=value.post),
     ):
         yield value
 
@@ -262,13 +262,13 @@ def test_the_projects_switch_converts_every_new_recording(case, services):
 
 def test_a_busy_service_is_there_and_lists_the_models_it_had():
     answer = Mock(json=lambda: {"ready": True, "models": ["narrator"]})
-    with patch.object(rvc_handler.requests, "get", return_value=answer):
+    with patch.object(requests.Session, "get", return_value=answer):
         assert rvc_handler.is_rvc_available()
         assert rvc_handler.get_rvc_models() == ["narrator"]
-    with patch.object(rvc_handler.requests, "get", side_effect=requests.ReadTimeout()):
+    with patch.object(requests.Session, "get", side_effect=requests.ReadTimeout()):
         assert rvc_handler.is_rvc_available()
         assert rvc_handler.get_rvc_models() == ["narrator"]
-    with patch.object(rvc_handler.requests, "get", side_effect=requests.ConnectTimeout()):
+    with patch.object(requests.Session, "get", side_effect=requests.ConnectTimeout()):
         assert not rvc_handler.is_rvc_available()
         assert rvc_handler.get_rvc_models() == []
 
@@ -282,7 +282,7 @@ def test_a_busy_service_is_there_and_lists_the_models_it_had():
 )
 def test_a_conversion_that_fails_never_returns_the_recording(answer, sentence):
     with (
-        patch.object(rvc_handler.requests, "post", return_value=answer),
+        patch.object(requests.Session, "post", return_value=answer),
         pytest.raises(RuntimeError, match=sentence),
     ):
         rvc_handler.process_with_rvc(AudioSegment.silent(duration=50), {"rvc_model": "x"})
