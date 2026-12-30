@@ -1779,6 +1779,8 @@ export type ExportAudioDescription = {
   status: 'named' | 'ambiguous' | 'none';
   version: ExportAudioVersion | null;
   candidates: ExportAudioVersion[];
+  /** Passages of the active speech plan, and how many have no recording chosen. */
+  current_recordings?: { passages: number; without_recording: number };
 };
 
 export type UsageSummary = {

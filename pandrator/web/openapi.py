@@ -1382,6 +1382,30 @@ def build_openapi_document() -> dict:
             "/api/v1/sessions/{sessionId}/subtitles": {
                 "get": {
                     "operationId": "getSubtitleComparison",
+                    "parameters": [
+                        {
+                            "name": "stage",
+                            "in": "query",
+                            "required": False,
+                            "description": "Only this stage; available_stages names the others.",
+                            "schema": {
+                                "type": "string",
+                                "enum": [
+                                    "transcription",
+                                    "correction",
+                                    "translation",
+                                    "tts_optimization",
+                                ],
+                            },
+                        },
+                        {
+                            "name": "rows",
+                            "in": "query",
+                            "required": False,
+                            "description": "false leaves the comparison rows out.",
+                            "schema": {"type": "boolean", "default": True},
+                        },
+                    ],
                     "responses": {"200": {"description": "Aligned subtitle revisions"}},
                 }
             },
@@ -3029,9 +3053,17 @@ def build_openapi_document() -> dict:
                 },
                 "post": {
                     "operationId": "uploadXttsModel",
+                    "description": (
+                        "Install an XTTS model. A model is usually larger than one request "
+                        "may be: send each file with the chunked upload, leave it "
+                        "uncompleted and give the four upload IDs."
+                    ),
                     "requestBody": {
                         "required": True,
                         "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/XttsModelFromUploads"}
+                            },
                             "multipart/form-data": {
                                 "schema": {
                                     "type": "object",

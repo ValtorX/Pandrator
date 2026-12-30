@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StrictInt, field_validator, model_validator
 
-from .common import ToolInput
+from .common import IdempotencyKey, ToolInput
 from .generation_fields import GenerationSegmentField
 
 # The longest manual pause an assistant can set after a block, in milliseconds.
@@ -41,10 +41,10 @@ SCENE_HEADING_MARK_DESCRIPTION = (
 class ListGenerationSegmentsInput(ToolInput):
     session_id: str = Field(min_length=1, max_length=80)
     cursor: int = Field(default=0, ge=0)
-    limit: int = Field(default=50, ge=1, le=200)
+    limit: int = Field(default=25, ge=1, le=200)
     generation_run_id: str | None = Field(default=None, max_length=80)
     plan_revision_id: str | None = Field(default=None, max_length=80)
-    view: Literal["full", "compact", "provenance", "review"] = "full"
+    view: Literal["full", "compact", "provenance", "review"] = "compact"
     doubtful_only: bool = False
     fields: list[GenerationSegmentField] | None = Field(default=None, min_length=1, max_length=40)
     segment_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
@@ -57,8 +57,10 @@ class ListGenerationSegmentsInput(ToolInput):
 
     @model_validator(mode="after")
     def validate_projection(self):
-        if self.view != "review" and self.limit > 100:
-            raise ValueError("limit is at most 100, except with view=review.")
+        # Only the review view pages by more than 100; another view gets a page
+        # of 100 and the cursor of the next one.
+        if self.view != "review":
+            self.limit = min(self.limit, 100)
         if self.view != "review" and self.doubtful_only:
             raise ValueError("doubtful_only needs view=review.")
         if self.view == "review" and self.fields is not None:
@@ -104,7 +106,7 @@ class UpdateGenerationSegmentInput(GenerationSegmentChangesInput):
     session_id: str = Field(min_length=1, max_length=80)
     segment_id: str = Field(min_length=1, max_length=80)
     expected_revision: int = Field(ge=0)
-    idempotency_key: str = Field(min_length=1, max_length=120)
+    idempotency_key: IdempotencyKey
     clear_voice_override: bool = Field(
         default=False,
         description="Set true to inherit the project voice. Leave voice and voice_id unset; null by itself keeps the existing value.",
@@ -216,7 +218,7 @@ class UpdateGenerationSegmentBatchItem(ToolInput):
 
 class UpdateGenerationSegmentsInput(ToolInput):
     session_id: str = Field(min_length=1, max_length=80)
-    idempotency_key: str = Field(min_length=8, max_length=120)
+    idempotency_key: IdempotencyKey
     updates: list[UpdateGenerationSegmentBatchItem] = Field(min_length=1, max_length=100)
 
     @model_validator(mode="after")
@@ -231,13 +233,13 @@ class SelectTakeInput(ToolInput):
     segment_id: str = Field(min_length=1, max_length=80)
     take_id: str = Field(min_length=1, max_length=80)
     expected_revision: int = Field(ge=0)
-    idempotency_key: str = Field(min_length=1, max_length=120)
+    idempotency_key: IdempotencyKey
 
 
 class RegenerateSegmentsInput(ToolInput):
     session_id: str = Field(min_length=1, max_length=80)
     segment_ids: list[str] = Field(min_length=1, max_length=100)
-    idempotency_key: str = Field(min_length=1, max_length=120)
+    idempotency_key: IdempotencyKey
     generation_run_id: str | None = Field(default=None, max_length=80)
     settings_source: Literal["current", "matching_run", "run"] = "current"
     settings_source_run_id: str | None = Field(default=None, min_length=1, max_length=80)
@@ -265,7 +267,7 @@ class RegenerateSegmentsInput(ToolInput):
 class AssembleGenerationRunInput(ToolInput):
     session_id: str = Field(min_length=1, max_length=80)
     generation_run_id: str | None = Field(default=None, max_length=80)
-    idempotency_key: str = Field(min_length=1, max_length=120)
+    idempotency_key: IdempotencyKey
     audio_version_side: Literal["before", "after"] = "after"
 
 
@@ -274,7 +276,7 @@ class RepairGenerationTimingInput(ToolInput):
 
     generation_run_id: str = Field(min_length=1, max_length=80)
     preview: bool = True
-    idempotency_key: str | None = Field(default=None, min_length=1, max_length=120)
+    idempotency_key: IdempotencyKey | None = None
 
     @model_validator(mode="after")
     def validate_queue_identity(self) -> "RepairGenerationTimingInput":
@@ -299,11 +301,7 @@ class ReviseSpeechBlockPlanInput(ToolInput):
     right_segment_id: str | None = Field(default=None, min_length=1, max_length=80)
     target_revision_id: str | None = Field(default=None, min_length=1, max_length=80)
     view: Literal["summary", "full"] = "summary"
-    idempotency_key: str = Field(
-        min_length=8,
-        max_length=200,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$",
-    )
+    idempotency_key: IdempotencyKey
 
     segment_ids: list[Annotated[str, Field(min_length=1, max_length=80)]] | None = Field(default=None, min_length=1, max_length=100)
     boundaries: list[StrictInt] | None = Field(default=None, max_length=199)
@@ -410,7 +408,7 @@ class GenerationPlanBatchRequest(ToolInput):
 class ReviseSpeechBlockPlanBatchInput(GenerationPlanBatchRequest):
     session_id: str = Field(min_length=1, max_length=80)
     view: Literal["summary", "full"] = "summary"
-    idempotency_key: str = Field(min_length=8, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$")
+    idempotency_key: IdempotencyKey
 
 
 class SpeechPlanStatusInput(ToolInput):
@@ -422,14 +420,14 @@ class PrepareSpeechPlanInput(ToolInput):
     expected_revision: int = Field(ge=1)
     expected_plan_revision_id: str | None = Field(default=None, min_length=1, max_length=80)
     source_artifact_id: str = Field(min_length=1, max_length=80)
-    idempotency_key: str = Field(min_length=8, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$")
+    idempotency_key: IdempotencyKey
 
 
 class ReviewSpeechPlanInput(ToolInput):
     session_id: str = Field(min_length=1, max_length=80)
     revision_id: str = Field(min_length=1, max_length=80)
     content_signature: str = Field(min_length=32, max_length=128)
-    idempotency_key: str = Field(min_length=8, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$")
+    idempotency_key: IdempotencyKey
 
 
 class ListSpeechPlanRevisionsInput(ToolInput):
@@ -444,7 +442,7 @@ class GenerateSpeechPlanInput(ToolInput):
     stale_only: bool = False
     missing_only: bool = False
     view: Literal["compact", "full"] = "compact"
-    idempotency_key: str = Field(min_length=8, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$")
+    idempotency_key: IdempotencyKey
     admission: bool = True
     settings_source: Literal["current", "matching_run", "run"] = "current"
     settings_source_run_id: str | None = Field(default=None, min_length=1, max_length=80)
@@ -474,4 +472,4 @@ class AdoptSubtitleSourceInput(ToolInput):
     session_id: str = Field(min_length=1, max_length=80)
     source_asset_id: str = Field(min_length=1, max_length=80)
     expected_revision: int | None = Field(default=None, ge=0)
-    idempotency_key: str = Field(min_length=8, max_length=120)
+    idempotency_key: IdempotencyKey

@@ -28,6 +28,7 @@ from ..schemas import (
     UpdateGenerationSegmentInput,
     UpdateGenerationSegmentsInput,
 )
+from ..schemas.common import IdempotencyKey
 from ..schemas.generation import (
     CLEAR_SEGMENT_PAUSE_DESCRIPTION,
     MAX_SEGMENT_PAUSE_MS,
@@ -92,16 +93,17 @@ def register_generation_plan_tools(
         run ID to select the original audio.
         """
 
-        return response(_call(
+        return response(_call_with_validated_input(
             list_generation_runs,
             runtime,
-            ListGenerationRunsInput(
-                session_id=session_id,
-                limit=limit,
-                include_repairs=include_repairs,
-                view=view,
-                generation_run_id=generation_run_id,
-            ),
+            ListGenerationRunsInput,
+            {
+                "session_id": session_id,
+                "limit": limit,
+                "include_repairs": include_repairs,
+                "view": view,
+                "generation_run_id": generation_run_id,
+            },
         ), response_mode)
 
     @server.tool(
@@ -112,10 +114,10 @@ def register_generation_plan_tools(
     def generation_segments_tool(
         session_id: Annotated[str, Field(min_length=1, max_length=80)],
         cursor: Annotated[int, Field(ge=0)] = 0,
-        limit: Annotated[int, Field(ge=1, le=200)] = 50,
+        limit: Annotated[int, Field(ge=1, le=200)] = 25,
         generation_run_id: Annotated[NativeNullableString, Field(max_length=80)] = None,
         plan_revision_id: NativeNullableString = None,
-        view: Literal["full", "compact", "provenance", "review"] = "full",
+        view: Literal["full", "compact", "provenance", "review"] = "compact",
         doubtful_only: bool = False,
         fields: list[GenerationSegmentField] | None = None,
         segment_ids: Annotated[list[str] | None, Field(min_length=1, max_length=100)] = None,
@@ -127,7 +129,11 @@ def register_generation_plan_tools(
         operation: Literal["summary", "full"] = "summary",
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
-        """List generation segments, assigned voices, takes, and text.
+        """List generation segments: text, state and the chosen take (effective_take).
+
+        The default view is short. To see every take of a block, for example
+        before pandrator_select_take, give segment_ids with view="full" or
+        fields=["takes"]. view="full" also adds voices and provenance.
 
         view="review" is the short list for reviewing a speech plan: times, text,
         the pauses before, inside and after each block, why it starts there and
@@ -139,26 +145,27 @@ def register_generation_plan_tools(
         operation="full" to get the whole operation.
         """
 
-        return response(_call(
+        return response(_call_with_validated_input(
             list_generation_segments,
             runtime,
-            ListGenerationSegmentsInput(
-                session_id=session_id,
-                cursor=cursor,
-                limit=limit,
-                generation_run_id=generation_run_id,
-                plan_revision_id=plan_revision_id,
-                view=view,
-                doubtful_only=doubtful_only,
-                fields=fields,
-                segment_ids=segment_ids,
-                end_ordinal=end_ordinal,
-                around_ordinal=around_ordinal,
-                source_cue_id=source_cue_id,
-                radius=radius,
-                audio_version_side=audio_version_side,
-                operation=operation,
-            ),
+            ListGenerationSegmentsInput,
+            {
+                "session_id": session_id,
+                "cursor": cursor,
+                "limit": limit,
+                "generation_run_id": generation_run_id,
+                "plan_revision_id": plan_revision_id,
+                "view": view,
+                "doubtful_only": doubtful_only,
+                "fields": fields,
+                "segment_ids": segment_ids,
+                "end_ordinal": end_ordinal,
+                "around_ordinal": around_ordinal,
+                "source_cue_id": source_cue_id,
+                "radius": radius,
+                "audio_version_side": audio_version_side,
+                "operation": operation,
+            },
         ), response_mode)
 
     @server.tool(
@@ -188,7 +195,7 @@ def register_generation_plan_tools(
         session_id: str,
         expected_revision: int,
         source_artifact_id: str,
-        idempotency_key: str,
+        idempotency_key: IdempotencyKey,
         expected_plan_revision_id: NativeNullableString = None,
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
@@ -214,7 +221,7 @@ def register_generation_plan_tools(
         annotations=write_action,
     )
     def review_speech_plan_tool(
-        session_id: str, revision_id: str, content_signature: str, idempotency_key: str
+        session_id: str, revision_id: str, content_signature: str, idempotency_key: IdempotencyKey
     , response_mode: Literal["standard", "structured"] = "standard") -> dict[str, Any]:
         """Record review only when the active plan still has the inspected content signature."""
         return response(_call_with_validated_input(
@@ -259,7 +266,7 @@ def register_generation_plan_tools(
         operations: Annotated[
             list[GenerationTopologyEdit], Field(min_length=1, max_length=50)
         ],
-        idempotency_key: str,
+        idempotency_key: IdempotencyKey,
         view: Literal["summary", "full"] = "summary",
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
@@ -306,7 +313,7 @@ def register_generation_plan_tools(
     def generate_speech_plan_tool(
         session_id: str,
         speech_plan_revision_id: str,
-        idempotency_key: str,
+        idempotency_key: IdempotencyKey,
         stale_only: bool = False,
         missing_only: bool = False,
         view: Literal["compact", "full"] = "compact",
@@ -319,7 +326,7 @@ def register_generation_plan_tools(
         ] = False,
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
-        """Generate the selected speech-plan revision using current project settings by default.
+        """Synthesise audio for a prepared speech-plan revision, with the current project settings by default. It makes no plan: pandrator_prepare_speech_plan does that.
 
         stale_only and missing_only are mutually exclusive. Use settings_source='matching_run'
         to evaluate the selection with the latest compatible non-RVC run's frozen settings,
@@ -359,14 +366,7 @@ def register_generation_execution_tools(
         session_id: Annotated[str, Field(min_length=1, max_length=80)],
         expected_revision_id: Annotated[str, Field(min_length=1, max_length=80)],
         action: Literal["split", "merge", "restore", "resegment"],
-        idempotency_key: Annotated[
-            str,
-            Field(
-                min_length=8,
-                max_length=200,
-                pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$",
-            ),
-        ],
+        idempotency_key: IdempotencyKey,
         segment_id: Annotated[NativeNullableString, Field(min_length=1, max_length=80)] = None,
         cursor: Annotated[int | None, Field(strict=True)] = None,
         text_layer: NativeNullableEnum[Literal["display", "speech"]] = None,
@@ -416,7 +416,7 @@ def register_generation_execution_tools(
         session_id: Annotated[str, Field(min_length=1, max_length=80)],
         segment_id: Annotated[str, Field(min_length=1, max_length=80)],
         expected_revision: Annotated[int, Field(ge=0)],
-        idempotency_key: Annotated[str, Field(min_length=1, max_length=120)],
+        idempotency_key: IdempotencyKey,
         text: Annotated[
             NativeNullableString, Field(min_length=1, max_length=2000, pattern=r"\S")
         ] = None,
@@ -453,26 +453,27 @@ def register_generation_execution_tools(
         voice or another content change is refused.
         """
 
-        return response(_call(
+        return response(_call_with_validated_input(
             update_generation_segment,
             runtime,
-            UpdateGenerationSegmentInput(
-                session_id=session_id,
-                segment_id=segment_id,
-                expected_revision=expected_revision,
-                idempotency_key=idempotency_key,
-                text=text,
-                optimized_text=optimized_text,
-                removed=removed,
-                voice_id=voice_id,
-                voice=voice,
-                language=language,
-                clear_voice_override=clear_voice_override,
-                silence_after_ms=silence_after_ms,
-                clear_silence_after=clear_silence_after,
-                scene_break_after=scene_break_after,
-                scene_heading=scene_heading,
-            ),
+            UpdateGenerationSegmentInput,
+            {
+                "session_id": session_id,
+                "segment_id": segment_id,
+                "expected_revision": expected_revision,
+                "idempotency_key": idempotency_key,
+                "text": text,
+                "optimized_text": optimized_text,
+                "removed": removed,
+                "voice_id": voice_id,
+                "voice": voice,
+                "language": language,
+                "clear_voice_override": clear_voice_override,
+                "silence_after_ms": silence_after_ms,
+                "clear_silence_after": clear_silence_after,
+                "scene_break_after": scene_break_after,
+                "scene_heading": scene_heading,
+            },
         ), response_mode)
 
     @server.tool(
@@ -482,7 +483,7 @@ def register_generation_execution_tools(
     )
     def generation_segments_update_tool(
         session_id: Annotated[str, Field(min_length=1, max_length=80)],
-        idempotency_key: Annotated[str, Field(min_length=8, max_length=120)],
+        idempotency_key: IdempotencyKey,
         updates: Annotated[
             list[UpdateGenerationSegmentBatchItem],
             Field(min_length=1, max_length=100),
@@ -511,20 +512,21 @@ def register_generation_execution_tools(
         segment_id: Annotated[str, Field(min_length=1, max_length=80)],
         take_id: Annotated[str, Field(min_length=1, max_length=80)],
         expected_revision: Annotated[int, Field(ge=0)],
-        idempotency_key: Annotated[str, Field(min_length=1, max_length=120)],
+        idempotency_key: IdempotencyKey,
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
-        """Select an alternative synthesized take for a segment."""
+        """Select another take of a block. The answer is its id, new revision and active_take_id."""
 
-        return response(_call(
+        return response(_call_with_validated_input(
             select_take,
             runtime,
-            SelectTakeInput(
-                segment_id=segment_id,
-                take_id=take_id,
-                expected_revision=expected_revision,
-                idempotency_key=idempotency_key,
-            ),
+            SelectTakeInput,
+            {
+                "segment_id": segment_id,
+                "take_id": take_id,
+                "expected_revision": expected_revision,
+                "idempotency_key": idempotency_key,
+            },
         ), response_mode)
 
     @server.tool(
@@ -535,7 +537,7 @@ def register_generation_execution_tools(
     def generation_regenerate_segments_tool(
         session_id: Annotated[str, Field(min_length=1, max_length=80)],
         segment_ids: Annotated[list[str], Field(min_length=1, max_length=100)],
-        idempotency_key: Annotated[str, Field(min_length=1, max_length=120)],
+        idempotency_key: IdempotencyKey,
         generation_run_id: Annotated[str | None, Field(max_length=80)] = None,
         settings_source: Literal["current", "matching_run", "run"] = "current",
         settings_source_run_id: Annotated[str | None, Field(max_length=80)] = None,
@@ -553,19 +555,20 @@ def register_generation_execution_tools(
         settings snapshot. generation_run_id independently selects the audio/run lineage origin.
         """
 
-        return response(_call(
+        return response(_call_with_validated_input(
             regenerate_segments,
             runtime,
-            RegenerateSegmentsInput(
-                session_id=session_id,
-                segment_ids=segment_ids,
-                idempotency_key=idempotency_key,
-                generation_run_id=generation_run_id,
-                settings_source=settings_source,
-                settings_source_run_id=settings_source_run_id,
-                admission=admission,
-                allow_without_speaker_plan=allow_without_speaker_plan,
-            ),
+            RegenerateSegmentsInput,
+            {
+                "session_id": session_id,
+                "segment_ids": segment_ids,
+                "idempotency_key": idempotency_key,
+                "generation_run_id": generation_run_id,
+                "settings_source": settings_source,
+                "settings_source_run_id": settings_source_run_id,
+                "admission": admission,
+                "allow_without_speaker_plan": allow_without_speaker_plan,
+            },
         ), response_mode)
 
     @server.tool(
@@ -576,9 +579,7 @@ def register_generation_execution_tools(
     def generation_repair_timing_tool(
         generation_run_id: Annotated[str, Field(min_length=1, max_length=80)],
         preview: bool = True,
-        idempotency_key: Annotated[
-            str | None, Field(min_length=1, max_length=120)
-        ] = None,
+        idempotency_key: IdempotencyKey | None = None,
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
         """Find and repair speech blocks that finish well before their subtitles, on a completed voiceover run. preview=true lists the candidates and the estimated synthesis calls; preview=false queues the repair with the current repair thresholds. A pass that accepted a repair and then stopped is continued from where it stopped, with the thresholds it began with; naming its root run or an accepted repair child gives the same job."""
@@ -601,20 +602,21 @@ def register_generation_execution_tools(
     )
     def generation_assemble_tool(
         session_id: Annotated[str, Field(min_length=1, max_length=80)],
-        idempotency_key: Annotated[str, Field(min_length=1, max_length=120)],
+        idempotency_key: IdempotencyKey,
         generation_run_id: Annotated[NativeNullableString, Field(max_length=80)] = None,
         audio_version_side: Literal["before", "after"] = "after",
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
         """Assemble the whole session, using the selected/current takes at that run. For a single review clip, download the generation take artifact exposed by pandrator_list_generation_segments instead."""
 
-        return response(_call(
+        return response(_call_with_validated_input(
             assemble_generation_run,
             runtime,
-            AssembleGenerationRunInput(
-                session_id=session_id,
-                generation_run_id=generation_run_id,
-                idempotency_key=idempotency_key,
-                audio_version_side=audio_version_side,
-            ),
+            AssembleGenerationRunInput,
+            {
+                "session_id": session_id,
+                "generation_run_id": generation_run_id,
+                "idempotency_key": idempotency_key,
+                "audio_version_side": audio_version_side,
+            },
         ), response_mode)
