@@ -7,6 +7,7 @@ services or editorial audio propagation.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import Any, Protocol
 
@@ -14,14 +15,24 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.orm import Session, defer
 
+from ..accounts.execution_actor import (
+    ExecutionActor,
+    actor_from_storage,
+    current_execution_actor,
+    execution_actor_scope,
+)
+from ..accounts.job_authorization import require_execution_actor_in_session
 from ..db.generation_run_summary import (
     has_pending_snapshot_change,
     run_has_audio_version,
     run_request_segment_ids,
     run_tts_resource_keys,
 )
-from ..db.models import GenerationRun, Job, utcnow
+from ..db.job_execution import current_job_lease
+from ..db.models import GenerationRun, Job, JobActorRecord, utcnow
 from .resource_keys import tts_resource_keys
+
+logger = logging.getLogger(__name__)
 
 
 class GenerationJobQueue(Protocol):
@@ -229,8 +240,8 @@ def release_interrupted_run(
     if source is None or source.session_id != child.session_id:
         return None
 
-    clear_regeneration_baton(session, child)
     if source.cancel_requested or not source.pause_requested:
+        clear_regeneration_baton(session, child)
         return None
     # A previously paused replacement can be requeued behind the latest one.
     # Whatever this child's terminal outcome, remaining replacements must
@@ -253,6 +264,7 @@ def release_interrupted_run(
         .order_by(GenerationRun.sequence_number.desc())
     )
     if sibling is not None:
+        clear_regeneration_baton(session, child)
         sibling.resume_source_on_completion = True
         sibling_job = session.get(Job, sibling.job_id) if sibling.job_id else None
         if sibling_job is not None:
@@ -262,6 +274,7 @@ def release_interrupted_run(
             }
         return None
     if source.status == "pausing":
+        clear_regeneration_baton(session, child)
         source_job = session.get(Job, source.job_id) if source.job_id else None
         if source_job is not None and source_job.status in {"running", "queued"}:
             source.pause_requested = False
@@ -269,8 +282,42 @@ def release_interrupted_run(
             source.updated_at = utcnow()
         return None
     if source.status != "paused":
+        clear_regeneration_baton(session, child)
         return None
-    return enqueue_generation_resume(session, jobs, source).id
+    began = run_actor(session, source)
+    lease = current_job_lease.get()
+    if lease is not None and (
+        (began is not None and began != current_execution_actor.get())
+        or session.scalar(select(Job.status).where(Job.id == lease["job_id"])) != "running"
+    ):
+        # A canceled or different actor's lease cannot enqueue the parent. Leave permission
+        # intact for PausedRunReleases to check the parent on the next claim.
+        return None
+
+    clear_regeneration_baton(session, child)
+    # Whoever releases it, the worker, a start of the server or somebody who cancels the
+    # replacement: the rest is the work of the person who began it, with their connections.
+    began = began or current_execution_actor.get()
+    try:
+        # Asked first: a refusal by the queue would undo all of the caller's work as well,
+        # such as the cancellation that releases this run.
+        if began is not None:
+            require_execution_actor_in_session(session, began, allow_host=True)
+    except PermissionError:
+        logger.warning(
+            "Generation run %s stays paused: who began it may not run it any more.", source.id
+        )
+        return None
+    with execution_actor_scope(began):
+        return enqueue_generation_resume(session, jobs, source).id
+
+
+def run_actor(session: Session, run: GenerationRun) -> ExecutionActor | None:
+    """The person or program whose job made this run last, if that was recorded."""
+    record = session.get(JobActorRecord, run.job_id) if run.job_id else None
+    if record is None:
+        return None
+    return actor_from_storage(record.user_id, record.auth_revision, record.context_json)
 
 
 def enqueue_generation_resume(
@@ -287,11 +334,8 @@ def enqueue_generation_resume(
     source_id = interrupted_run_id(run)
     if run.resume_source_on_completion and source_id:
         payload["auto_resume_source_generation_run_id"] = source_id
-    run.pause_requested = False
-    run.cancel_requested = False
-    run.status = "queued"
-    run.updated_at = utcnow()
     previous = session.get(Job, run.job_id) if run.job_id else None
+    # First of all, since the queue refuses who may not run it: then the run stays paused.
     job = jobs.enqueue_in_session(
         session,
         "generation.run",
@@ -301,6 +345,10 @@ def enqueue_generation_resume(
     )
     job.quick = bool(previous and previous.quick)
     run.job_id = job.id
+    run.pause_requested = False
+    run.cancel_requested = False
+    run.status = "queued"
+    run.updated_at = utcnow()
     return job
 
 

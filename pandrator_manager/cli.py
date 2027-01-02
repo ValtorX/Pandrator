@@ -19,6 +19,7 @@ import requests
 from pydantic import ValidationError
 
 from .application_work import concerns_pandrator, in_words
+from .assistant_bridge import environment_problem, stdio_entry, stdio_unavailable
 from .audio_cpp_inventory import CATALOGUE_ONLY_PACKAGES
 from .autostart import autostart_adapter
 from .cli_plan import describe_plan
@@ -41,7 +42,6 @@ from .context import (
 from .daemon import run_daemon
 from .desktop import host_process_environment, open_desktop_url
 from .errors import ManagerError
-from .launcher_runtime import stable_launcher_path
 from .models import (
     TERMINAL_OPERATION_STATES,
     ComputeVariant,
@@ -69,6 +69,9 @@ MCP_CONFIG_HOSTS = (
     "cursor",
     "vscode",
 )
+
+# How long a command that waits goes on without hearing from the Manager.
+_NO_CONTACT_SECONDS = 5 * 60
 
 # Only these commands may create an installation in an empty folder.  All
 # others stop and say that nothing is installed there.
@@ -149,8 +152,8 @@ def _parser() -> argparse.ArgumentParser:
         "--include-credential",
         action="store_true",
         help=(
-            "Acknowledge that the generated fragment contains a secret and "
-            "must be stored in a private user configuration."
+            "Print the address of the running service with its secret instead; store it "
+            "in a private user configuration. Without this the entry holds no key."
         ),
     )
 
@@ -305,6 +308,12 @@ def _parser() -> argparse.ArgumentParser:
         )
         plan.add_argument("--wait", action="store_true")
         plan.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if command == "update":
+            plan.add_argument(
+                "--no-restart",
+                action="store_true",
+                help="Leave a running Pandrator on the old version until you restart it.",
+            )
         plan.set_defaults(operation_kind=kind)
 
     for action in ("start", "stop", "restart"):
@@ -407,8 +416,11 @@ def _desired(
             and listed_components_present
             and kind in {OperationKind.INSTALL, OperationKind.UPDATE, OperationKind.REPAIR}
         ):
-            # The page starts Pandrator after installing, updating or repairing it.
-            options["start_after_install"] = True
+            # An update leaves Pandrator as it was, running or stopped. What was
+            # installed or repaired is started, as the page does.
+            options["start_after_install"] = kind != OperationKind.UPDATE
+            if getattr(args, "no_restart", False):
+                options["restart_if_running"] = False
         desired[component_id] = DesiredComponentState(
             present=listed_components_present,
             compute=compute,
@@ -589,13 +601,52 @@ def _may_interrupt(client: ManagerClient, args: argparse.Namespace) -> bool:
     return sys.stdin.readline().strip().casefold() in {"y", "yes"}
 
 
+def _command_line(workspace: str | Path, *words: str) -> str:
+    """The command a person types for this installation."""
+
+    command = ["pandrator-manager"]
+    if str(workspace) != str(default_workspace()):
+        command += ["--workspace", str(workspace)]
+    return shlex.join((*command, *words))
+
+
+def _no_answer(args: argparse.Namespace, error: Exception) -> int:
+    """Say that an answer is late or lost, and how to see what came of it."""
+
+    late = isinstance(error, (requests.Timeout, TimeoutError))
+    message = (
+        "The Manager did not answer in time." if late else "The connection to the Manager was lost."
+    )
+    if args.command in {"install", "update", "repair", "remove", "uninstall", "release-update"}:
+        words = ("operations", "--active")
+    elif args.command.startswith("runtime-") or args.command == "doctor":
+        words = ("doctor",)
+    else:
+        words = ("status",)
+    if _command_changes_something(args):
+        message += " What you asked for may still be going on."
+    message += f" See with: {_command_line(args.workspace, *words)}"
+    if args.json:
+        print(
+            json.dumps(
+                {"error": {"code": "manager_no_answer", "message": message}}, ensure_ascii=False
+            ),
+            file=sys.stderr,
+        )
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+    return 2
+
+
 def _wait_for_operation(
     client: ManagerClient,
     operation: OperationRecord,
 ) -> OperationRecord | dict[str, Any]:
     uninstall_resume: subprocess.Popen | None = None
     said: str | None = None
+    answered = time.monotonic()
     while operation.state not in TERMINAL_OPERATION_STATES:
+        status = None
         # What it is doing, beside the result on stdout.
         if operation.detail and operation.detail != said:
             said = operation.detail
@@ -629,7 +680,15 @@ def _wait_for_operation(
                     f"/v1/operations/{operation.id}",
                 ).json(),
             )
+            answered = time.monotonic()
         except (ManagerApiError, ManagerUnavailable, requests.RequestException):
+            # An uninstallation takes the Manager away and reports in a file.
+            if status is None and time.monotonic() - answered > _NO_CONTACT_SECONDS:
+                raise ManagerUnavailable(
+                    f"The Manager has not answered for {_NO_CONTACT_SECONDS // 60} minutes. "
+                    f"Operation {operation.id} may still be going on. See it with: "
+                    + _command_line(client.layout.workspace, "operation", operation.id)
+                ) from None
             if operation.kind == OperationKind.UNINSTALL:
                 continue
             try:
@@ -639,21 +698,6 @@ def _wait_for_operation(
     if operation.explanation:
         print(operation.explanation, file=sys.stderr)
     return operation
-
-
-def _environment_problem(layout: WorkspaceLayout) -> str | None:
-    """Why the application cannot run a command yet, if that is the reason."""
-
-    active = active_component_path(layout, "pandrator")
-    roots = [root for root in (active, layout.root / "Pandrator", layout.root) if root]
-    roots.append(layout.environments / "pandrator_installer")
-    name = ("python.exe",) if os.name == "nt" else ("bin", "python")
-    if any(root.joinpath(".pixi", "envs", "default", *name).is_file() for root in roots):
-        return None
-    # The application makes its Python environment at its first start.
-    if active is not None or (layout.root / "Pandrator" / "pixi.toml").is_file():
-        return "Start Pandrator once, then run this again."
-    return "Pandrator is not installed here yet. Install it and start it once, then run this again."
 
 
 def _run_application_mcp(
@@ -667,7 +711,7 @@ def _run_application_mcp(
     root = application_root(layout)
     if not python.is_file():
         raise ValueError(
-            _environment_problem(layout)
+            environment_problem(layout)
             or "The Pandrator application runtime is unavailable; repair the "
             "installation before administering MCP."
         )
@@ -679,6 +723,9 @@ def _run_application_mcp(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONUTF8": "1"},
             timeout=30,
             check=False,
         )
@@ -687,7 +734,7 @@ def _run_application_mcp(
             "The Pandrator application runtime could not run the MCP administration command."
         ) from error
     if completed.returncode != 0 or not completed.stdout.strip():
-        problem = _environment_problem(layout)
+        problem = environment_problem(layout)
         if problem:
             raise ValueError(problem)
         lines = [line.strip() for line in str(completed.stderr).splitlines() if line.strip()]
@@ -699,32 +746,11 @@ def _run_application_mcp(
     return completed.stdout
 
 
-def _mcp_stdio_entry(layout: WorkspaceLayout) -> tuple[str, list[str]]:
-    """The durable command that starts the managed MCP server over stdio."""
-
-    launcher = stable_launcher_path(layout)
-    if bool(getattr(sys, "frozen", False)) and launcher.is_file():
-        return (
-            str(launcher),
-            ["--workspace", str(layout.workspace), "mcp-stdio"],
-        )
-    return (
-        sys.executable,
-        [
-            "-m",
-            "pandrator_manager",
-            "--workspace",
-            str(layout.workspace),
-            "mcp-stdio",
-        ],
-    )
-
-
 def _print_claude_desktop_config(
     args: argparse.Namespace,
     layout: WorkspaceLayout,
 ) -> int:
-    command, arguments = _mcp_stdio_entry(layout)
+    command, arguments = stdio_entry(layout)
     payload = {
         "mcpServers": {
             args.server_name: {
@@ -745,25 +771,6 @@ def _write_mcp_stderr(message: str) -> None:
         os.write(2, (message + "\n").encode("utf-8"))
     except OSError:
         pass
-
-
-def _mcp_stdio_unavailable(layout: WorkspaceLayout, python: Path) -> str | None:
-    if not python.is_file():
-        return (
-            "Pandrator is not installed or has not been started yet; install it "
-            "and start it once, then try again."
-        )
-    problem = _environment_problem(layout)
-    if problem is not None:
-        if problem == "Start Pandrator once, then run this again.":
-            return "Start Pandrator once, then try again."
-        return (
-            "Pandrator is not installed or has not been started yet; install it "
-            "and start it once, then try again."
-        )
-    if not layout.mcp_configuration.is_file():
-        return "Start Pandrator once, then try again."
-    return None
 
 
 class _WindowsKillOnCloseJob:
@@ -862,7 +869,7 @@ def _run_mcp_stdio(layout: WorkspaceLayout) -> int:
 
     python = runtime_python(layout)
     root = application_root(layout)
-    unavailable = _mcp_stdio_unavailable(layout, python)
+    unavailable = stdio_unavailable(layout, python)
     if unavailable is not None:
         _write_mcp_stderr(unavailable)
         return 2
@@ -930,6 +937,37 @@ def _print_mcp_host_config(
     return 0
 
 
+def _print_mcp_bridge_entry(
+    args: argparse.Namespace,
+    client: ManagerClient,
+) -> int:
+    """Print how a program reaches the bridge of this computer, with no key in it.
+
+    The line or entry goes to standard output; what to do with it, to standard error.
+    """
+
+    command, arguments = stdio_entry(client.layout)
+    bridge = json.loads(
+        _run_application_mcp(
+            client,
+            (
+                "bridge-config",
+                args.host,
+                "--server-name",
+                args.server_name,
+                "--",
+                command,
+                *arguments,
+            ),
+        )
+    )
+    print(bridge["text"].rstrip("\n"))
+    if bridge["file"]:
+        print(f"File: {bridge['file']}", file=sys.stderr)
+    print(bridge["after"], file=sys.stderr)
+    return 0
+
+
 def _mcp_not_initialised(args: argparse.Namespace, client: ManagerClient) -> str:
     """Say what to start so that the managed assistant target gets written."""
 
@@ -941,13 +979,9 @@ def _mcp_not_initialised(args: argparse.Namespace, client: ManagerClient) -> str
     except (ManagerApiError, ManagerUnavailable, requests.RequestException, TypeError):
         pass
     if "pandrator.api" in running and "pandrator.mcp" not in running:
-        command = ["pandrator-manager"]
-        if args.workspace != str(default_workspace()):
-            command += ["--workspace", args.workspace]
-        command += ["runtime-start", "pandrator.mcp"]
         return (
             "Pandrator is running, but its assistant service is not. Start it with: "
-            + shlex.join(command)
+            + _command_line(args.workspace, "runtime-start", "pandrator.mcp")
         )
     return (
         "The managed MCP target has not been initialized; start Pandrator "
@@ -1026,7 +1060,81 @@ def _configure_mcp_paths(
     return 0
 
 
+def _plan_or_change(client: ManagerClient, args: argparse.Namespace) -> Any:
+    """``plan``, ``install``, ``update``, ``repair`` and ``remove``."""
+
+    kind = args.operation_kind or OperationKind(args.kind)
+    stored: dict[str, Mapping[str, Any]] | None = None
+    expected_revision = args.expected_revision
+    _check_model_arguments(args, kind)
+    names_models = getattr(args, "model", None) or getattr(args, "add_model", None)
+    if kind != OperationKind.REMOVE and (args.component or names_models):
+        if expected_revision is None:
+            # Read before the settings, so a change made elsewhere
+            # after this read is a conflict, not stale settings
+            # planned over the newer ones.
+            expected_revision = int(client.status()["configuration_revision"])
+        stored = {}
+        for item in client.components():
+            current = item.get("desired")
+            if isinstance(current, dict):
+                stored[str(item["definition"]["id"])] = current
+    plan = client.create_plan(
+        kind,
+        _desired(
+            args,
+            listed_components_present=kind != OperationKind.REMOVE,
+            stored=stored,
+            kind=kind,
+        ),
+        expected_revision=expected_revision,
+        idempotency_key=(f"{args.idempotency_key}:plan" if args.idempotency_key else None),
+    )
+    if args.command == "plan" or not args.yes:
+        return plan
+    operation = client.submit_operation(
+        plan,
+        accepted_confirmations=tuple(confirmation.key for confirmation in plan.confirmations),
+        idempotency_key=(
+            f"{args.idempotency_key}:operation" if args.idempotency_key else str(uuid.uuid4())
+        ),
+    )
+    if kind == OperationKind.UPDATE and "pandrator" in plan.desired:
+        _say_when_an_update_counts(client, args)
+    return _wait_for_operation(client, operation) if args.wait else operation
+
+
+def _say_when_an_update_counts(client: ManagerClient, args: argparse.Namespace) -> None:
+    """Name the command that is left to a person, if the Manager says what runs."""
+
+    try:
+        running = any(
+            service.get("id") == "pandrator.api" and service.get("process")
+            for service in client.services()
+        )
+    except (ManagerApiError, ManagerUnavailable, requests.RequestException):
+        # The update is accepted already, and its outcome matters more than this.
+        return
+    if not running:
+        print(
+            "Pandrator is not running and stays stopped. Start it with: "
+            + _command_line(args.workspace, "runtime-start", "pandrator"),
+            file=sys.stderr,
+        )
+    elif getattr(args, "no_restart", False):
+        print(
+            "Pandrator goes on running the old version until you restart it: "
+            + _command_line(args.workspace, "runtime-restart", "pandrator"),
+            file=sys.stderr,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Names of people and folders need not fit the code page of a pipe.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = _parser()
     args = parser.parse_args(argv)
     try:
@@ -1060,12 +1168,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "models":
             return _list_models(args)
 
-        if (
-            args.command == "mcp-config"
-            and args.host != "claude-desktop"
-            and not args.include_credential
-        ):
-            raise ValueError("Refusing to print a bearer credential without --include-credential.")
         if args.command == "mcp-stdio":
             return _run_mcp_stdio(WorkspaceLayout.from_value(args.workspace))
         if args.command in _INSTALLATION_CREATING_COMMANDS:
@@ -1086,7 +1188,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "mcp-config":
             if args.host == "claude-desktop":
                 return _print_claude_desktop_config(args, client.layout)
-            return _print_mcp_host_config(args, client)
+            if args.include_credential:
+                return _print_mcp_host_config(args, client)
+            return _print_mcp_bridge_entry(args, client)
         if args.command == "mcp-paths":
             return _configure_mcp_paths(args, client)
         if args.command == "automation-client":
@@ -1214,48 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "list":
             payload = client.components()
         elif args.command in {"plan", "install", "update", "repair", "remove"}:
-            kind = args.operation_kind or OperationKind(args.kind)
-            stored: dict[str, Mapping[str, Any]] | None = None
-            expected_revision = args.expected_revision
-            _check_model_arguments(args, kind)
-            names_models = getattr(args, "model", None) or getattr(args, "add_model", None)
-            if kind != OperationKind.REMOVE and (args.component or names_models):
-                if expected_revision is None:
-                    # Read before the settings, so a change made elsewhere
-                    # after this read is a conflict, not stale settings
-                    # planned over the newer ones.
-                    expected_revision = int(client.status()["configuration_revision"])
-                stored = {}
-                for item in client.components():
-                    current = item.get("desired")
-                    if isinstance(current, dict):
-                        stored[str(item["definition"]["id"])] = current
-            plan = client.create_plan(
-                kind,
-                _desired(
-                    args,
-                    listed_components_present=kind != OperationKind.REMOVE,
-                    stored=stored,
-                    kind=kind,
-                ),
-                expected_revision=expected_revision,
-                idempotency_key=(f"{args.idempotency_key}:plan" if args.idempotency_key else None),
-            )
-            if args.command == "plan" or not args.yes:
-                payload = plan
-            else:
-                operation = client.submit_operation(
-                    plan,
-                    accepted_confirmations=tuple(
-                        confirmation.key for confirmation in plan.confirmations
-                    ),
-                    idempotency_key=(
-                        f"{args.idempotency_key}:operation"
-                        if args.idempotency_key
-                        else str(uuid.uuid4())
-                    ),
-                )
-                payload = _wait_for_operation(client, operation) if args.wait else operation
+            payload = _plan_or_change(client, args)
         elif hasattr(args, "runtime_action"):
             if not _may_interrupt(client, args):
                 print("Nothing was stopped.", file=sys.stderr)
@@ -1339,6 +1402,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return 2
         return 0
+    except (requests.RequestException, ConnectionError, TimeoutError) as error:
+        return _no_answer(args, error)
     except (
         ManagerError,
         ManagerApiError,

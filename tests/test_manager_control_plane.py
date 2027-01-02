@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 import psutil
 import requests
 
-from pandrator_manager import __version__
+from pandrator_manager import __version__, tray
 from pandrator_manager.api import create_api
 from pandrator_manager.api.app import _scoped_recovery_cookie_name
 from pandrator_manager.application import create_application
@@ -37,6 +37,7 @@ from pandrator_manager.daemon import ManagerAlreadyRunning, ManagerInstanceLock
 from pandrator_manager.launcher_runtime import LauncherRuntime
 from pandrator_manager.models import (
     API_VERSION,
+    ComponentState,
     DesiredComponentState,
     HealthProbeSpec,
     ManagedProcessSpec,
@@ -1021,6 +1022,66 @@ class ApiContractTests(unittest.TestCase):
             403,
         )
 
+    def test_the_assistant_command_holds_no_key_and_says_why_it_is_not_ready(self):
+        self.assertEqual(401, self.client.get("/v1/automation/assistant-command").status_code)
+        payload = self.client.get("/v1/automation/assistant-command", headers=self.auth).get_json()
+        self.assertEqual({"server_name", "command", "args", "ready", "reason"}, set(payload))
+        self.assertEqual("pandrator", payload["server_name"])
+        self.assertEqual("mcp-stdio", payload["args"][-1])
+        self.assertIs(False, payload["ready"])
+        self.assertIn("Pandrator", payload["reason"])
+
+        # A packaged Manager is started by its launcher; its own file takes no arguments of Python.
+        with mock.patch.object(sys, "frozen", True, create=True):
+            packaged = self.client.get("/v1/automation/assistant-command", headers=self.auth)
+        self.assertIs(False, packaged.get_json()["ready"])
+        self.assertIn("launcher is missing", packaged.get_json()["reason"])
+
+        document = self.client.get("/v1/openapi.json", headers=self.auth).get_json()
+        operation = document["paths"]["/v1/automation/assistant-command"]["get"]
+        self.assertIn({"managerAutomationBearer": ["manager.read"]}, operation["security"])
+        undoing = document["paths"]["/v1/operations/{operation_id}/finish-undo"]["post"]
+        self.assertIn("202", undoing["responses"])
+        self.assertNotIn("200", undoing["responses"])
+
+    def test_the_component_list_is_sent_again_only_when_it_has_changed(self):
+        first = self.client.get("/v1/components", headers=self.auth)
+        tag = first.headers["ETag"]
+        again = self.client.get("/v1/components", headers={**self.auth, "If-None-Match": tag})
+        self.assertEqual((304, b""), (again.status_code, again.data))
+        self.assertEqual(tag, again.headers["ETag"])
+        # Without the tag, as an older page or tray asks, everything comes.
+        self.assertEqual(200, self.client.get("/v1/components", headers=self.auth).status_code)
+
+        identifier = first.get_json()["items"][0]["definition"]["id"]
+        self.application.store.save_component(
+            self.application.inspect_component(identifier),
+            desired=DesiredComponentState(present=True),
+        )
+        changed = self.client.get("/v1/components", headers={**self.auth, "If-None-Match": tag})
+        self.assertEqual(200, changed.status_code)
+        self.assertNotEqual(tag, changed.headers["ETag"])
+
+    def test_a_menu_gets_the_components_without_their_models(self):
+        full = self.client.get("/v1/components", headers=self.auth)
+        with mock.patch("pandrator_manager.application.detect_compute") as probe:
+            short = self.client.get("/v1/components?summary=1", headers=self.auth)
+        probe.assert_not_called()
+        self.assertEqual(200, short.status_code)
+        pairs = [
+            (item["definition"]["id"], item["inspection"]["state"])
+            for item in full.get_json()["items"]
+        ]
+        self.assertEqual(
+            pairs,
+            [
+                (item["definition"]["id"], item["inspection"]["state"])
+                for item in short.get_json()["items"]
+            ],
+        )
+        self.assertNotIn(b"model_info", short.data)
+        self.assertLess(len(short.data) * 50, len(full.data))
+
     def test_authenticated_inventory_has_exact_contract_and_openapi_scope(self):
         components = [{"definition": {"id": "fixture"}}]
         with (
@@ -1614,13 +1675,8 @@ class ApiContractTests(unittest.TestCase):
         with (
             mock.patch.object(
                 self.application,
-                "list_components",
-                return_value=[
-                    {
-                        "definition": {"id": "pandrator"},
-                        "inspection": {"state": "present"},
-                    }
-                ],
+                "inspect_component",
+                return_value=SimpleNamespace(state=ComponentState.PRESENT),
             ),
             mock.patch.object(
                 self.supervisor,
@@ -1677,13 +1733,8 @@ class ApiContractTests(unittest.TestCase):
         with (
             mock.patch.object(
                 self.application,
-                "list_components",
-                return_value=[
-                    {
-                        "definition": {"id": "pandrator"},
-                        "inspection": {"state": "present"},
-                    }
-                ],
+                "inspect_component",
+                return_value=SimpleNamespace(state=ComponentState.PRESENT),
             ),
             mock.patch.object(
                 self.supervisor,
@@ -1720,10 +1771,8 @@ class ApiContractTests(unittest.TestCase):
         with (
             mock.patch.object(
                 self.application,
-                "list_components",
-                return_value=[
-                    {"definition": {"id": "pandrator"}, "inspection": {"state": "present"}}
-                ],
+                "inspect_component",
+                return_value=SimpleNamespace(state=ComponentState.PRESENT),
             ),
             mock.patch.object(
                 self.supervisor,
@@ -1770,13 +1819,8 @@ class ApiContractTests(unittest.TestCase):
         with (
             mock.patch.object(
                 self.application,
-                "list_components",
-                return_value=[
-                    {
-                        "definition": {"id": "pandrator"},
-                        "inspection": {"state": "present"},
-                    }
-                ],
+                "inspect_component",
+                return_value=SimpleNamespace(state=ComponentState.PRESENT),
             ),
             mock.patch.object(
                 self.supervisor,
@@ -2061,11 +2105,18 @@ class QuitRouteTests(unittest.TestCase):
             )
 
     def test_idle_quit_answers_manager_stopping_and_starts_shutdown(self):
+        self.quit_callback.side_effect = lambda: self.shutdown_event.set() or True
         with self._running():
             response = self._post()
         self.assertEqual(200, response.status_code)
         self.assertEqual({"status": "manager_stopping"}, response.get_json())
         self.quit_callback.assert_called_once_with()
+        for path in ("/v1/operations", "/v1/operations/old/finish-undo"):
+            refused = self.client.post(
+                path, headers={**self.auth, "Idempotency-Key": path}, json={}
+            )
+            self.assertEqual(409, refused.status_code)
+            self.assertEqual("manager_stopping", refused.get_json()["error"]["code"])
 
     def test_quit_with_the_app_stopped_ignores_leftover_work(self):
         self._active_job()
@@ -2107,6 +2158,18 @@ class QuitRouteTests(unittest.TestCase):
         self.assertEqual(200, accepted.status_code)
 
     def test_maintenance_blocks_the_quit(self):
+        from pandrator_manager.models import OperationState
+
+        queued = mock.Mock(state=OperationState.QUEUED)
+        with (
+            mock.patch.object(self.application.store, "list_operations", return_value=[queued]),
+            mock.patch.object(self.application.store, "operation_tasks", return_value=[]),
+        ):
+            response = self._post({"stop_active_work": True})
+            self.assertEqual(409, response.status_code)
+            self.assertEqual("maintenance_in_progress", response.get_json()["error"]["code"])
+            self.quit_callback.assert_not_called()
+
         self.application.lifecycle_lock = threading.Lock()
         self.application.lifecycle_lock.acquire()
         self.addCleanup(self.application.lifecycle_lock.release)
@@ -2611,6 +2674,13 @@ class DaemonQuitIntegrationTests(unittest.TestCase):
 
 
 class OptionalDesktopIntegrationTests(unittest.TestCase):
+    def test_an_icon_needs_a_session_that_somebody_sees(self):
+        with mock.patch.object(tray.sys, "platform", "win32"):
+            for session, seen in ((0, False), (1, True), (None, True)):
+                with mock.patch.object(tray, "_windows_session", return_value=session):
+                    self.assertIs(tray.desktop_session_available(), seen)
+        self.assertEqual(tray._windows_session() is not None, os.name == "nt")
+
     def test_headless_linux_tray_check_does_not_import_x11_backend(self):
         with (
             mock.patch("pandrator_manager.tray.sys.platform", "linux"),

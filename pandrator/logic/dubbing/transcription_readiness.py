@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import crispasr, crispasr_qwen_assets, qwen_alignment, qwen_asr
+from . import crispasr, crispasr_qwen_assets, qwen_alignment, qwen_asr, speaker_turns
 from .stt_backends import STT_ENGINE_AUTO, normalize_stt_backend
 from .stt_provider_profiles import CLOUD_STT_ENGINE_IDS
 
@@ -188,21 +188,66 @@ _VAD_MODEL_LABELS = {
 
 
 def _diarization_asset(settings: dict[str, Any], engine: str) -> dict[str, str] | None:
-    """Report the foxnose speaker embedder that CrispASR fetches on first use."""
+    """Report the model that tells speakers apart, which is fetched on first use."""
 
-    if engine == crispasr.STT_ENGINE_MOSS:
+    method = crispasr.diarization_method(settings)
+    # MOSS needs it where it hears a recording in pieces: always when it cuts at the pauses,
+    # otherwise for long recordings, and the length is not known here.
+    if not method or (engine == crispasr.STT_ENGINE_MOSS and not settings.get("moss_vad_enabled")):
         return None
-    if not bool(settings.get("diarization_enabled") or settings.get("diarize")):
-        return None
-    asset = _crisp_cached_asset(
-        settings,
-        "diarization",
-        "foxnose_embedder",
-        crispasr.FOXNOSE_EMBEDDER_ARTIFACT,
+    if method == crispasr.NEMOTRON_DIARIZATION:
+        try:
+            speaker_turns.find_program(settings)
+        except speaker_turns.SpeakerTurnsError:
+            pass  # CrispASR does it, with a file of its own.
+        else:
+            asset = _file_asset(
+                "diarization",
+                "nemotron_diarization",
+                speaker_turns.model_path(),
+                pinned_size=speaker_turns.MODEL.size,
+            )
+            if asset["status"] == "cached":
+                return asset
+            return {**asset, "status": "will_download"}
+    asset_id, artifact = (
+        ("foxnose_embedder", crispasr.FOXNOSE_EMBEDDER_ARTIFACT)
+        if method == crispasr.FOXNOSE_DIARIZATION
+        else ("nemotron_diarization", crispasr.NEMOTRON_DIARIZATION_ARTIFACT)
     )
+    asset = _crisp_cached_asset(settings, "diarization", asset_id, artifact)
     if asset["status"] == "missing":
         return {**asset, "status": "will_download"}
     return asset
+
+
+def _without_download(
+    asset: Mapping[str, Any], payload: Mapping[str, Any], settings: Mapping[str, Any]
+) -> dict[str, str]:
+    """What a run does about a missing file that it may not fetch."""
+
+    if asset.get("id") == "nemotron_diarization":
+        # It takes what is there instead: CrispASR's own file, where audio.cpp would need
+        # another, or what ``crispasr._diarization_of_this_run`` finds.
+        own = _crisp_cached_asset(
+            dict(settings),
+            "diarization",
+            "nemotron_diarization",
+            crispasr.NEMOTRON_DIARIZATION_ARTIFACT,
+        )
+        if own["status"] == "cached":
+            return own
+        if payload.get("engine") == crispasr.STT_ENGINE_MOSS:
+            return _not_required("diarization", "nemotron_diarization", "native")
+        other = _crisp_cached_asset(
+            dict(settings),
+            "diarization",
+            "foxnose_embedder",
+            crispasr.FOXNOSE_EMBEDDER_ARTIFACT,
+        )
+        if other["status"] == "cached":
+            return other
+    return {**asset, "status": "missing", "download": ADMINISTRATOR_DOWNLOAD}
 
 
 ADMINISTRATOR_DOWNLOAD = "administrator_required"
@@ -218,15 +263,15 @@ def has_pending_download(payload: Mapping[str, Any]) -> bool:
     )
 
 
-def withhold_downloads(payload: Mapping[str, Any]) -> dict[str, Any]:
+def withhold_downloads(payload: Mapping[str, Any], settings: Mapping[str, Any]) -> dict[str, Any]:
     """Readiness for an actor who may not download models.
 
     Only an Administrator's run may fetch a missing file; anyone else's run is
     refused before CrispASR starts. So a pending download is a missing file.
     """
 
-    assets: list[dict[str, str]] = [
-        {**asset, "status": "missing", "download": ADMINISTRATOR_DOWNLOAD}
+    assets = [
+        _without_download(asset, payload, settings)
         if asset.get("status") == "will_download"
         else dict(asset)
         for asset in payload.get("assets") or []

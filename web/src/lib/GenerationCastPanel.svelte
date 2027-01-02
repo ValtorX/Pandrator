@@ -23,8 +23,10 @@
   import { emptyDelivery } from './speech-inspector';
   import CastRecastDialog from './CastRecastDialog.svelte';
   import RecastVoiceAction from './RecastVoiceAction.svelte';
+  import NewRecordingAction from './NewRecordingAction.svelte';
   import { previewRecast, type RecastPreview } from './generation-recast';
-  import { invalidationBus, invalidates } from './invalidation';
+  import { changesVoices, invalidationBus, invalidates } from './invalidation';
+  import { oneReading } from './one-reading';
   import { notifySessionFlowChange } from './session-flow';
   import { settledRefresh } from './settled-refresh';
   import { useProjectInterface } from './project-interface.svelte';
@@ -35,7 +37,6 @@
     model = '',
     busy = false,
     standalone = false,
-    navigationManaged = false,
     sessionVoice = '',
     initialOpen = false,
     onchanged
@@ -45,7 +46,6 @@
     model?: string;
     busy?: boolean;
     standalone?: boolean;
-    navigationManaged?: boolean;
     sessionVoice?: string;
     initialOpen?: boolean;
     onchanged?: (characters: Character[]) => void;
@@ -59,6 +59,7 @@
   let retainedCast = $state<
     Record<string, { binding: VoiceBinding; model: string }>
   >({});
+  let newerRecordings = $state<string[]>([]);
   let characters = $state<Character[]>([]);
   let cast = $state<Cast>({
     narrator: null,
@@ -193,7 +194,9 @@
     if (
       !proof ||
       !binding ||
-      rendererId !== 'audio_cpp' ||
+      // Also an audio.cpp address of the person's own.
+      (rendererId !== 'audio_cpp' &&
+        selectedService?.adapter !== 'audio_cpp') ||
       proof.model !== model
     )
       return false;
@@ -201,6 +204,8 @@
       ['voice', 'voice_id', 'service', 'model', 'voice_description'] as const
     ).every((key) => (proof.binding[key] ?? '') === (binding[key] ?? ''));
   }
+  const hasNewRecording = (slot: string, binding?: VoiceBinding | null) =>
+    newerRecordings.includes(slot) && retainedAt(slot, binding);
   function retainedCharacter(character: Character): boolean {
     if (cast.characters[character.id])
       return retainedAt(
@@ -218,14 +223,15 @@
     if (standalone) void load();
     const releaseGuard = projectInterface?.guard(async () => !dirty);
     const disconnect = invalidationBus.subscribe((batch) => {
+      if (loaded && changesVoices(batch)) void readNewerRecordings();
+      if (!loaded || !invalidates(batch, 'generation', sessionId)) return;
+      const elsewhere =
+        batch.everything ||
+        batch.events.some((event) => event.type === 'data.changed');
+      if (elsewhere) void readCastAgain();
+      if (!open || dirty) return;
       if (
-        !loaded ||
-        !open ||
-        dirty ||
-        !invalidates(batch, 'generation', sessionId)
-      )
-        return;
-      if (
+        !elsewhere &&
         !batch.events.some(
           (event) =>
             event.type === 'session.flow.changed' ||
@@ -244,7 +250,7 @@
     };
   });
   beforeNavigate((event) => {
-    if (!standalone || navigationManaged || allowLeave || !dirty) return;
+    if (!standalone || allowLeave || !dirty) return;
     event.cancel();
     if (!event.willUnload && event.to?.url) {
       const destination = event.to.url.href;
@@ -316,8 +322,13 @@
     cast = saved.cast;
     unlockIds = [];
     error = '';
+    if (hasConflict) void readCastAgain();
     message = '';
   }
+  const readControls = () =>
+    apiJson<GenerationControls>(
+      `${path}?include_retained=true&include_newer=true`
+    );
   let loadRequest = 0;
   async function load(force = false) {
     const scope = { sessionId };
@@ -331,53 +342,101 @@
     error = '';
     try {
       const [result, library, catalogue] = await Promise.all([
-        apiJson<GenerationControls>(`${path}?include_retained=true`),
+        readControls(),
         getVoiceLibrary(force, scope),
         getTtsCompactCatalogue(false, force, scope)
       ]);
       if (!current()) return;
       voices = library.items;
       services = catalogue.services;
-      if (!dirty) {
-        revision = result.revision;
-        characters = result.characters;
-        cast = {
-          narrator: result.cast.narrator ?? null,
-          categories: result.cast.categories ?? {},
-          characters: result.cast.characters ?? {},
-          source_speakers: result.cast.source_speakers ?? {}
-        };
-        const saved = new Map<string, VoiceBinding>();
-        if (cast.narrator) saved.set('cast:narrator', cast.narrator);
-        for (const bucket of [
-          'categories',
-          'characters',
-          'source_speakers'
-        ] as const)
-          for (const [member, binding] of Object.entries(cast[bucket]))
-            saved.set(castSlot(bucket, member), binding);
-        retainedCast = Object.fromEntries(
-          Object.entries(result.retained_cast ?? {}).flatMap(
-            ([slot, proof]) => {
-              const binding = saved.get(slot);
-              return binding
-                ? [[slot, { binding: { ...binding }, model: proof.model }]]
-                : [];
-            }
-          )
-        );
-        baseline = JSON.stringify({ characters, cast });
-        unlockIds = [];
-        loaded = true;
-      } else if (revision !== result.revision)
-        message =
-          'The saved cast changed elsewhere. Your draft is preserved; discard it to load the newer version.';
+      adopt(result);
       onchanged?.(result.characters);
     } catch (caught) {
       if (current()) error = errorMessage(caught);
     } finally {
       if (current()) pending = false;
     }
+  }
+  /** Somebody else changed the cast: read it while the panel stays in use. */
+  const readCastAgain = oneReading(async () => {
+    if (pending) return;
+    const request = ++loadRequest;
+    const id = sessionId;
+    const result = await readControls();
+    if (
+      !alive ||
+      pending ||
+      request !== loadRequest ||
+      id !== sessionId ||
+      // Saved here in the meantime: the answer is from before that.
+      result.revision <= revision
+    )
+      return;
+    adopt(result);
+    if (!dirty) onchanged?.(result.characters);
+  });
+  /** Somebody recorded one of the voices again. */
+  const readNewerRecordings = oneReading(async () => {
+    const id = sessionId;
+    const result = await readControls();
+    if (alive && id === sessionId && result.revision === revision)
+      newerRecordings = result.newer_recordings ?? [];
+  });
+  /** Only the kept recording changes, so a draft of the cast stays as it is. */
+  async function useNewRecording(slot: string) {
+    pending = true;
+    try {
+      const result = await apiJson<GenerationControls>(path, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          expected_revision: revision,
+          refresh_voices: [slot]
+        })
+      });
+      if (!alive) return;
+      revision = result.revision;
+      newerRecordings = newerRecordings.filter((item) => item !== slot);
+      notifySessionFlowChange(sessionId);
+    } finally {
+      pending = false;
+    }
+  }
+  function adopt(result: GenerationControls) {
+    if (!dirty) {
+      revision = result.revision;
+      newerRecordings = result.newer_recordings ?? [];
+      characters = result.characters;
+      cast = {
+        narrator: result.cast.narrator ?? null,
+        categories: result.cast.categories ?? {},
+        characters: result.cast.characters ?? {},
+        source_speakers: result.cast.source_speakers ?? {}
+      };
+      const saved = new Map<string, VoiceBinding>();
+      if (cast.narrator) saved.set('cast:narrator', cast.narrator);
+      for (const bucket of [
+        'categories',
+        'characters',
+        'source_speakers'
+      ] as const)
+        for (const [member, binding] of Object.entries(cast[bucket]))
+          saved.set(castSlot(bucket, member), binding);
+      retainedCast = Object.fromEntries(
+        Object.entries(result.retained_cast ?? {}).flatMap(([slot, proof]) => {
+          const binding = saved.get(slot);
+          return binding
+            ? [[slot, { binding: { ...binding }, model: proof.model }]]
+            : [];
+        })
+      );
+      baseline = JSON.stringify({ characters, cast });
+      unlockIds = [];
+      loaded = true;
+      if (hasConflict) message = '';
+    } else if (revision !== result.revision)
+      message =
+        'The saved cast changed elsewhere. Your draft is preserved; discard it to load the newer version.';
   }
   function bindVoice(
     group: 'categories' | 'characters' | 'source_speakers',
@@ -539,6 +598,13 @@
             disabled={blocked || !draftState().valid}
             onclick={() => void reviewRecast(['narrator'])}
           />
+          <NewRecordingAction
+            {sessionId}
+            speaker="narrator"
+            offered={hasNewRecording('cast:narrator', cast.narrator)}
+            disabled={blocked}
+            onuse={() => useNewRecording('cast:narrator')}
+          />
         </div>
         <p class="muted text-xs self-center">
           Dialogue uses an assigned character voice, a source speaker
@@ -641,6 +707,16 @@
             {dirty}
             disabled={blocked || !draftState().valid}
             onclick={() => void reviewRecast([`character:${character.id}`])}
+          />
+          <NewRecordingAction
+            {sessionId}
+            speaker={`character:${character.id}`}
+            offered={hasNewRecording(
+              castSlot('characters', character.id),
+              cast.characters[character.id]
+            )}
+            disabled={blocked}
+            onuse={() => useNewRecording(castSlot('characters', character.id))}
           />
           <details class="border-t border-[var(--line)] pt-2">
             <summary class="cursor-pointer py-2 text-sm"
@@ -777,6 +853,16 @@
                 disabled={blocked || !draftState().valid}
                 onclick={() => void reviewRecast([`category:${category}`])}
               />
+              <NewRecordingAction
+                {sessionId}
+                speaker={`category:${category}`}
+                offered={hasNewRecording(
+                  castSlot('categories', category),
+                  cast.categories[category]
+                )}
+                disabled={blocked}
+                onuse={() => useNewRecording(castSlot('categories', category))}
+              />
             </div>
           {/each}
         </div>
@@ -806,6 +892,17 @@
                 disabled={blocked || !draftState().valid}
                 onclick={() => void reviewRecast([`source:${speaker}`])}
               />
+              <NewRecordingAction
+                {sessionId}
+                speaker={`source:${speaker}`}
+                offered={hasNewRecording(
+                  castSlot('source_speakers', speaker),
+                  cast.source_speakers[speaker]
+                )}
+                disabled={blocked}
+                onuse={() =>
+                  useNewRecording(castSlot('source_speakers', speaker))}
+              />
             </div>{/each}
           <label class="block"
             >Source speaker label<input
@@ -822,6 +919,7 @@
             service={rendererId}
             {model}
             disabled={blocked || !sourceLabel.trim()}
+            wholeText
             onchange={(value) => {
               if (value) {
                 bindVoice('source_speakers', sourceLabel.trim(), value);

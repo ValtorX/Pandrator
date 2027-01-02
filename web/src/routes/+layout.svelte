@@ -60,6 +60,12 @@
       ? appState.mobileSessionNavigation
       : null
   );
+  // A section's address may carry a folder or a language: compare the paths.
+  const sectionShown = $derived(
+    mobileSession?.items.find(
+      (item) => item.href.split('?')[0] === page.url.pathname
+    )?.href ?? ''
+  );
   const applicationVersion = $derived(
     String(
       (appState.capabilities.application as { version?: unknown } | undefined)
@@ -106,6 +112,8 @@
   }
 
   const SETTINGS_PAGES: Record<string, string> = {
+    '/settings/account': 'Your account',
+    '/settings/assistants': 'AI assistants',
     '/settings/users': 'Users',
     '/settings/workspaces': 'Workspaces & invitations',
     '/settings/collaboration': 'Collaboration'
@@ -131,7 +139,7 @@
       const section =
         mobileSession?.items.find((item) => item.href.split('?')[0] === path)
           ?.label ?? PROJECT_PAGES[path.split('/')[3] ?? ''];
-      return [section, mobileSession?.title].filter(Boolean).join(' · ');
+      return [mobileSession?.title, section].filter(Boolean).join(' · ');
     }
     return (
       SETTINGS_PAGES[path] ??
@@ -245,12 +253,15 @@
     };
     window.addEventListener('focus', refreshVisibleIdentity);
     document.addEventListener('visibilitychange', refreshVisibleIdentity);
+    const readWaitingChanges = () => appState.readWaitingChanges();
+    document.addEventListener('visibilitychange', readWaitingChanges);
     updateTabletRail();
     tabletQuery.addEventListener('change', updateTabletRail);
     return () => {
       tabletQuery.removeEventListener('change', updateTabletRail);
       window.removeEventListener('focus', refreshVisibleIdentity);
       document.removeEventListener('visibilitychange', refreshVisibleIdentity);
+      document.removeEventListener('visibilitychange', readWaitingChanges);
     };
   });
 
@@ -378,10 +389,10 @@
           <select
             aria-label="Project section"
             class="block w-full min-w-0 bg-transparent py-1 text-base font-semibold"
-            value={page.url.pathname}
+            value={sectionShown}
             onchange={(event) => {
               const destination = event.currentTarget.value;
-              event.currentTarget.value = page.url.pathname;
+              event.currentTarget.value = sectionShown;
               void goto(destination);
             }}
           >
@@ -558,7 +569,7 @@
                 >Try again</button
               >{/if}
           </section>
-        {:else}{#key page.url.pathname === '/settings/workspaces' || page.url.pathname === '/settings/collaboration' || page.url.pathname.startsWith('/shared') ? appState.identityKey : appState.contentKey}{@render children()}{/key}{/if}
+        {:else}{#key page.url.pathname === '/settings/account' ? (appState.principal?.user_id ?? '') : page.url.pathname === '/settings/workspaces' || page.url.pathname === '/settings/collaboration' || page.url.pathname.startsWith('/shared') ? appState.identityKey : appState.contentKey}{@render children()}{/key}{/if}
       </main>
       <footer
         class="app-footer mx-3 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] py-5 text-xs sm:mx-6 lg:mx-8 xl:mx-10"

@@ -27,6 +27,7 @@ from .context import ManagerContext
 from .environments import PIXI_VERSION, pixi_asset_for
 from .errors import ManagerError, RevisionConflict
 from .models import (
+    PREPARING_KINDS,
     ComponentDefinition,
     ComponentInspection,
     ComponentState,
@@ -39,6 +40,9 @@ from .models import (
 from .preflight import HostPreflight
 from .sizes import _approximate_size, unpacked_archive_bytes
 
+# What may put an environment of Pixi into place. Its component says whether it does.
+_PIXI_STAGES = frozenset({"stage_component", "stage_text_recognition"})
+
 
 class PlannerValidationError(ValueError):
     """Expected request or selection errors raised while preparing a plan."""
@@ -46,6 +50,33 @@ class PlannerValidationError(ValueError):
     def __init__(self, message: str) -> None:
         bounded_message = " ".join(str(message).split())[:2_000]
         super().__init__(bounded_message or "The requested plan is invalid.")
+
+
+def _preparations_first(tasks: tuple[TaskSpec, ...]) -> tuple[TaskSpec, ...]:
+    """Download everything, then stop what has to stop, then change it.
+
+    What one component needs of another it then needs for its change only.
+    """
+
+    owners = {task.id: task.component_id for task in tasks}
+    needed: dict[str | None, list[str]] = {}
+    prepared: list[TaskSpec] = []
+    stops: list[TaskSpec] = []
+    changes: list[TaskSpec] = []
+    for task in tasks:
+        if task.kind in PREPARING_KINDS or task.kind == "stop_service":
+            own = tuple(item for item in task.dependencies if owners[item] == task.component_id)
+            needed.setdefault(task.component_id, []).extend(
+                item for item in task.dependencies if item not in own
+            )
+            selected = stops if task.kind == "stop_service" else prepared
+            selected.append(task.model_copy(update={"dependencies": own}))
+        else:
+            dependencies = (*task.dependencies, *needed.pop(task.component_id, ()))
+            changes.append(
+                task.model_copy(update={"dependencies": tuple(dict.fromkeys(dependencies))})
+            )
+    return (*prepared, *stops, *changes)
 
 
 def _model_refresh_confirmations(
@@ -328,6 +359,28 @@ class Planner:
         installed = inspection.installed_model_ids
         return bool(wanted) and installed is not None and set(wanted) != set(installed)
 
+    @staticmethod
+    def _other_settings(
+        desired: DesiredComponentState,
+        stored: DesiredComponentState | None,
+    ) -> bool:
+        """Whether an install asks for another setting than the saved one."""
+
+        if stored is None:
+            return False
+        if desired.compute != stored.compute:
+            return True
+        if desired.quantization is not None and desired.quantization != stored.quantization:
+            return True
+        # Models are compared with what is installed; the others say how to
+        # carry out this one operation.
+        passing = {"models", "add_models", "start_after_install", "offline"}
+        return any(
+            stored.options.get(key) != value
+            for key, value in desired.options.items()
+            if key not in passing
+        )
+
     def create_plan(
         self,
         *,
@@ -344,6 +397,14 @@ class Planner:
     ) -> OperationPlan:
         if expected_revision != actual_revision:
             raise RevisionConflict(expected_revision, actual_revision)
+        # Asked of this one operation only, so it is not part of the saved state.
+        restart_running = True
+        program = desired.get("pandrator")
+        if program is not None and "restart_if_running" in program.options:
+            options = dict(program.options)
+            restart_running = bool(options.pop("restart_if_running"))
+            desired = {**desired, "pandrator": program.model_copy(update={"options": options})}
+        requested = set(desired)
         normalized = self.normalize_desired(desired)
         normalized = self._normalize_audio_cpp_model_options(
             normalized,
@@ -387,7 +448,16 @@ class Planner:
                     kind == OperationKind.UPDATE
                     or (
                         kind == OperationKind.INSTALL
-                        and self._other_models(desired_state, inspection)
+                        and (
+                            self._other_models(desired_state, inspection)
+                            or (
+                                component_id in requested
+                                and self._other_settings(
+                                    desired_state,
+                                    (persisted_desired or {}).get(component_id),
+                                )
+                            )
+                        )
                     )
                 ):
                     self._require_action(definition, "update")
@@ -442,6 +512,8 @@ class Planner:
             task_groups[component_id] = tasks
 
         tasks = self._link_component_dependencies(task_groups)
+        if self._can_prepare_together(kind, task_groups, inspections):
+            tasks = _preparations_first(tasks)
         if interface_language:
             tasks = tuple(
                 task.model_copy(
@@ -495,7 +567,7 @@ class Planner:
                 inputs={"planned_checks": [check.model_dump(mode="json") for check in preflight]},
             )
             needs_pixi = any(
-                task.kind == "stage_component"
+                task.kind in _PIXI_STAGES
                 and task.component_id is not None
                 and "pixi" in self.registry.definition(task.component_id).required_runtime_tools
                 for task in tasks
@@ -536,7 +608,7 @@ class Planner:
                     dependencies.append(preflight_task.id)
                 if (
                     pixi_task is not None
-                    and task.kind == "stage_component"
+                    and task.kind in _PIXI_STAGES
                     and task.component_id is not None
                     and "pixi" in self.registry.definition(task.component_id).required_runtime_tools
                 ):
@@ -580,7 +652,30 @@ class Planner:
                     },
                 ),
             )
-        if additional_downloads and any(task.id == "pandrator:start" for task in tasks):
+        if (
+            not start_requested
+            and restart_running
+            and any(task.id == "pandrator:activate" for task in tasks)
+            and inspections["pandrator"].state in {ComponentState.PRESENT, ComponentState.DEGRADED}
+        ):
+            # Whoever asked, the old version does not go on running unnoticed.
+            tasks = (
+                *tasks,
+                TaskSpec(
+                    id="pandrator:start",
+                    kind="start_application",
+                    label="Restart Pandrator if it is running",
+                    component_id="pandrator",
+                    dependencies=tuple(task.id for task in tasks),
+                    resource_locks=("service:pandrator",),
+                    inputs={"failure_policy": "rollback", "only_if_running": True},
+                ),
+            )
+        if (
+            start_requested
+            and additional_downloads
+            and any(task.id == "pandrator:start" for task in tasks)
+        ):
             tasks = (
                 *tasks,
                 TaskSpec(
@@ -647,6 +742,27 @@ class Planner:
             created_at=created_at,
             expires_at=expires_at,
             digest=digest,
+        )
+
+    def _can_prepare_together(
+        self,
+        kind: OperationKind,
+        task_groups: Mapping[str, tuple[TaskSpec, ...]],
+        inspections: Mapping[str, ComponentInspection],
+    ) -> bool:
+        """Whether everything can be downloaded before the first thing changes.
+
+        Speech models are downloaded with Pandrator's Python, and some components
+        need another one. What they need has to be there and in order already.
+        """
+
+        changed = {component_id for component_id, tasks in task_groups.items() if tasks}
+        needed = {"pandrator"}.union(
+            *(self.registry.definition(component_id).dependencies for component_id in changed)
+        )
+        return kind != OperationKind.REPAIR and all(
+            inspections[component_id].state == ComponentState.PRESENT
+            for component_id in changed & needed
         )
 
     @staticmethod

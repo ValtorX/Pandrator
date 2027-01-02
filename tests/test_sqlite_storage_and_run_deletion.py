@@ -385,6 +385,7 @@ def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
         ("0100_join_translation_branch_holds", "0098_artifact_list_indexes"),
         ("0101_join_artifact_list_indexes", "0099_speech_plan_status_indexes"),
         ("0102_join_speech_plan_status_indexes", "0100_job_quick"),
+        ("0105_join_shared_cues", "0105_review_link_material"),
     ]
     for pair, (fork, upstream) in enumerate(pairs):
         for number, shipped in enumerate([(fork,), (upstream,), (fork, upstream)]):
@@ -408,6 +409,8 @@ def test_0095_fresh_and_legacy_upgrade_cover_all_foreign_keys_and_query_plans(
                     row[1] for row in conn.execute("PRAGMA table_info(project_link_submissions)")
                 }
                 assert "rejection_note" in columns
+                link_columns = {row[1] for row in conn.execute("PRAGMA table_info(project_links)")}
+                assert {"original_artifact_id", "video_artifact_id"} <= link_columns
                 tables = {
                     row[0]
                     for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")

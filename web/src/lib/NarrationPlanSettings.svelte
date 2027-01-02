@@ -6,6 +6,7 @@
   import type { SettingsPayload } from './api-models';
   import { errorMessage } from './errors';
   import { invalidationBus, invalidates } from './invalidation';
+  import { oneReading } from './one-reading';
   import { notifySessionFlowChange } from './session-flow';
   import { modalDialog } from './modal-dialog';
   import NarrationPackingSettings from './NarrationPackingSettings.svelte';
@@ -162,9 +163,10 @@
         replace: navigation.type === 'popstate'
       };
   });
-  async function load() {
+  /** `quietly`: something changed elsewhere, and the fields stay in use. */
+  async function load(quietly = false) {
     const request = ++serial;
-    loading = true;
+    if (!quietly) loading = true;
     try {
       const [stored, setup] = await Promise.all([
         sessionApi.settings(sessionId, 'text'),
@@ -173,6 +175,8 @@
         )
       ]);
       if (request !== serial) return;
+      // What a person began to enter meanwhile stays.
+      if (quietly && (dirty || saving)) return;
       settings = stored;
       budget = setup.segmentation;
       policy = budget.mode;
@@ -237,6 +241,7 @@
   onMount(() => {
     void load();
     const releaseGuard = projectInterface?.guard(async () => !dirty && !saving);
+    const readAgain = oneReading(() => load(true));
     const disconnect = invalidationBus.subscribe((batch) => {
       if (
         !dirty &&
@@ -244,7 +249,7 @@
         (invalidates(batch, 'sessions', sessionId) ||
           invalidates(batch, 'workflow', sessionId))
       )
-        void load();
+        void readAgain();
     });
     return () => {
       serial++;
@@ -337,7 +342,11 @@
   </p>{/if}
 {#if error}<p role="alert" class="text-sm text-[var(--danger)]">
     {error}
-    <button type="button" class="underline" disabled={saving} onclick={load}
+    <button
+      type="button"
+      class="underline"
+      disabled={saving}
+      onclick={() => void load()}
       >{dirty ? 'Discard changes and reload' : 'Reload length settings'}</button
     >
   </p>{/if}

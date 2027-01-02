@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,10 +9,17 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select
 
-from pandrator.logic.dubbing import crispasr, crispasr_qwen_assets, qwen_alignment
+from pandrator.logic.audio_cpp_cli import CliProbe
+from pandrator.logic.dubbing import (
+    crispasr,
+    crispasr_qwen_assets,
+    qwen_alignment,
+    speaker_turns,
+)
 from pandrator.logic.dubbing.transcription_readiness import (
     diagnose_transcription_readiness,
     transcription_readiness_warnings,
+    withhold_downloads,
 )
 from pandrator.web.accounts.credential_resources import CredentialResources
 from pandrator.web.accounts.models import Workspace, WorkspaceMembership
@@ -19,6 +27,9 @@ from pandrator.web.api import create_app
 from pandrator.web.artifacts.artifacts import ArtifactService
 from pandrator.web.db.models import new_id
 from pandrator.web.openapi import build_openapi_document
+from pandrator.web.settings.parameter_definitions import describe_parameters
+from pandrator.web.settings.settings_policy import BUILTIN_DEFAULTS, validate_stt_settings
+from pandrator.web.transcription import transcription_readiness_routes
 from pandrator.web.transcription.transcription_readiness_routes import (
     ReadinessRequestError,
     _validate_overrides,
@@ -857,7 +868,7 @@ def test_route_withholds_the_download_from_a_token_without_admin_scope(readiness
 
 
 @pytest.mark.parametrize("engine", ["whisper", "parakeet", "qwen3"])
-def test_diarization_announces_the_foxnose_embedder_download(tmp_path, monkeypatch, engine):
+def test_diarization_announces_the_download_of_its_model(tmp_path, monkeypatch, engine):
     monkeypatch.setenv("CRISPASR_CACHE_DIR", str(tmp_path))
     settings = _settings(stt_engine=engine, diarization_enabled=True)
     if engine != "qwen3":
@@ -872,14 +883,91 @@ def test_diarization_announces_the_foxnose_embedder_download(tmp_path, monkeypat
 
     result = diagnose_transcription_readiness(settings)
 
-    embedder = _asset(result, "diarization", "foxnose_embedder")
+    embedder = _asset(result, "diarization", "nemotron_diarization")
     assert embedder["status"] == "will_download"
     assert transcription_readiness_warnings(result) == [
         "The speaker recognition model is not cached; it will be downloaded "
         "when transcription starts."
     ]
 
-    _write(tmp_path / crispasr.FOXNOSE_EMBEDDER_ARTIFACT.filename)
+    _write(tmp_path / crispasr.NEMOTRON_DIARIZATION_ARTIFACT.filename)
     cached = diagnose_transcription_readiness(settings)
-    assert _asset(cached, "diarization", "foxnose_embedder")["status"] == "cached"
+    assert _asset(cached, "diarization", "nemotron_diarization")["status"] == "cached"
     assert transcription_readiness_warnings(cached) == []
+
+
+def test_who_may_not_download_hears_what_the_run_does_instead(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRISPASR_CACHE_DIR", str(tmp_path))
+    settings = _settings(stt_engine="parakeet", diarization_enabled=True)
+    _write(tmp_path / crispasr.MODELS["parakeet"].filenames["f16"])
+    report = diagnose_transcription_readiness(settings)
+    assert not withhold_downloads(report, settings)["ready"]
+    # The smaller model is here, and the run takes it.
+    _write(tmp_path / crispasr.FOXNOSE_EMBEDDER_ARTIFACT.filename)
+    withheld = withhold_downloads(report, settings)
+    assert withheld["ready"] and withheld["status"] == "cached"
+    assert _asset(withheld, "diarization", "foxnose_embedder")["status"] == "cached"
+
+
+def test_with_audio_cpp_the_file_it_needs_is_announced(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRISPASR_CACHE_DIR", str(tmp_path))
+    # The model path follows a workspace before the home folder.
+    monkeypatch.setenv("PANDRATOR_WORKSPACE", str(tmp_path / "workspace"))
+    program = tmp_path / "audiocpp_cli"
+    _write(program)
+    monkeypatch.setattr(speaker_turns.audio_cpp_cli, "find_cli", lambda _asked: program)
+    monkeypatch.setattr(
+        speaker_turns.audio_cpp_cli, "probe", lambda _program: CliProbe("0.9.9", frozenset())
+    )
+    settings = _settings(stt_engine="parakeet", diarization_enabled=True)
+    _write(tmp_path / crispasr.MODELS["parakeet"].filenames["f16"])
+    # CrispASR has its own file of this model, which audio.cpp cannot read.
+    _write(tmp_path / crispasr.NEMOTRON_DIARIZATION_ARTIFACT.filename)
+    report = diagnose_transcription_readiness(settings)
+    assert _asset(report, "diarization", "nemotron_diarization")["status"] == "will_download"
+    # Who may not fetch the other gets what CrispASR does with its own.
+    withheld = withhold_downloads(report, settings)
+    assert withheld["ready"]
+    assert _asset(withheld, "diarization", "nemotron_diarization")["status"] == "cached"
+
+    model = speaker_turns.model_path()
+    model.parent.mkdir(parents=True)
+    with model.open("wb") as output:
+        output.truncate(speaker_turns.MODEL.size)
+    report = diagnose_transcription_readiness(settings)
+    assert _asset(report, "diarization", "nemotron_diarization")["status"] == "cached"
+
+
+def test_moss_that_cuts_at_the_pauses_announces_the_model_it_fetches(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRISPASR_CACHE_DIR", str(tmp_path))
+
+    def model(report):
+        found = [item for item in report["assets"] if item["kind"] == "diarization"]
+        return [item["status"] for item in found]
+
+    settings = _settings(stt_engine="moss", moss_vad_enabled=True)
+    report = diagnose_transcription_readiness(settings)
+    assert model(report) == ["will_download"]
+    # Without it MOSS counts by itself, so nothing is missing.
+    assert model(withhold_downloads(report, settings)) == ["not_required"]
+    whole = diagnose_transcription_readiness(_settings(stt_engine="moss", moss_vad_enabled=False))
+    assert model(whole) == []
+
+
+def test_the_check_takes_every_field_that_the_settings_page_sends(readiness_web):
+    page = Path("web/src/lib/TranscriptionStageSettings.svelte").read_text(encoding="utf-8")
+    sent = page.split("const readinessSettings = $derived({", 1)[1].split("});", 1)[0]
+    fields = set(re.findall(r"^\s+(\w+):", sent, re.MULTILINE))
+    assert {"stt_engine", "diarization_enabled", "diarization_method"} <= fields
+    assert fields <= transcription_readiness_routes._ALLOWED_FIELDS
+
+
+def test_the_method_for_a_larger_group_can_be_saved():
+    validate_stt_settings({"diarization_enabled": True, "diarization_method": "foxnose"})
+    with pytest.raises(ValueError, match="sortformer, foxnose"):
+        validate_stt_settings({"diarization_method": "pyannote"})
+    with pytest.raises(ValueError, match="sortformer, foxnose"):
+        validate_stt_settings({"diarization_method": ["foxnose"]})
+    (described,) = describe_parameters(names=["diarization_method"])["items"]
+    assert described["default"] == "sortformer"
+    assert "diarization_method" not in BUILTIN_DEFAULTS["stt"]

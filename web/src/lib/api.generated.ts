@@ -106,6 +106,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/users/{userId}/sign-out": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description End every browser session of another account and withdraw its tokens, assistants and unused password links, at the expected authentication revision. The account stays active and keeps its password. Refused for the caller's own account. The person's queued and running work stops being authorised, and project links they made stop working. */
+        post: operations["signOutUser"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/workspace-recovery": {
         parameters: {
             query?: never;
@@ -481,6 +498,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Change your own password, from a signed-in browser session only. The present password is checked under the sign-in limits. Every other browser session ends; this one is replaced, with a new CSRF value. Assistants, tokens and project links you made stay unless withdraw_access is true; a guest may have to open a link again. Queued and running work stops being authorised: while there is any, the change is refused (work_under_way, with details.jobs) unless stop_work is true. */
+        post: operations["changePassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/password-reset": {
         parameters: {
             query?: never;
@@ -559,6 +593,23 @@ export interface paths {
         post?: never;
         /** @description Revoke a token owned by the current account. */
         delete: operations["revokeApiToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/automation/assistants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description For a person signed in in the browser: how to connect an assistant, and when this account's assistants last called. No key is in it. */
+        get: operations["getAutomationAssistants"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2526,6 +2577,22 @@ export interface paths {
         get: operations["listAgentRuns"];
         put?: never;
         post: operations["createAgentRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/assistant-work": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listAssistantWork"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5390,6 +5457,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/translation-projects/{projectId}/operations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description List the operations that this principal began in the project, newest first: action, state, times and counts. Previews that ran out are left out; the single read gives the details. */
+        get: operations["listTranslationProjectOperations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/translation-projects/{projectId}/operations/preview": {
         parameters: {
             query?: never;
@@ -6180,6 +6264,11 @@ export interface components {
             /** Token */
             token: string;
         };
+        /** AccountSignOutRequest */
+        AccountSignOutRequest: {
+            /** Expected Auth Revision */
+            expected_auth_revision: number;
+        };
         /** AccountSummaryResponse */
         AccountSummaryResponse: {
             /** Auth Revision */
@@ -6239,6 +6328,47 @@ export interface components {
             /** Quote */
             quote: string;
         };
+        /** ApiTokenListResponse */
+        ApiTokenListResponse: {
+            /** Items */
+            items: components["schemas"]["ApiTokenSummaryResponse"][];
+        };
+        /** ApiTokenSummaryResponse */
+        ApiTokenSummaryResponse: {
+            /** Canonical Origin */
+            canonical_origin: string | null;
+            /** Client Id */
+            client_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string | null;
+            /** Current */
+            current: boolean;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Principal Kind */
+            principal_kind: string;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Scopes Json */
+            scopes_json: string[];
+            /** Subject */
+            subject: string | null;
+            /** Target Instance Id */
+            target_instance_id: string | null;
+            /** Token Prefix */
+            token_prefix: string;
+        };
         /**
          * ApplicationIdentityDocument
          * @description Versioned identity response pinned by remote MCP target profiles.
@@ -6251,7 +6381,7 @@ export interface components {
             api_version?: string;
             /**
              * Application Version
-             * @default 0.23.1
+             * @default 0.23.4
              */
             application_version?: string;
             /** Canonical Origin */
@@ -6280,6 +6410,91 @@ export interface components {
              * @default pandrator
              */
             service?: string;
+        };
+        /** AssistantCall */
+        AssistantCall: {
+            /** At */
+            at: string;
+            /** Name */
+            name: string;
+            /** Version */
+            version: string;
+        };
+        /** AssistantConnections */
+        AssistantConnections: {
+            /** Calls */
+            calls: components["schemas"]["AssistantCall"][];
+            /** Folders */
+            folders: boolean;
+            /** Here */
+            here: boolean;
+            /** Programs */
+            programs: components["schemas"]["AssistantProgram"][];
+            /** Ready */
+            ready: boolean;
+            /** Reason */
+            reason: string | null;
+            remote: components["schemas"]["AssistantRemote"] | null;
+        };
+        /** AssistantProgram */
+        AssistantProgram: {
+            /** After */
+            after: string;
+            /** File */
+            file: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "command" | "file";
+            /** Name */
+            name: string;
+            /** Text */
+            text: string;
+        };
+        /** AssistantRemote */
+        AssistantRemote: {
+            /** Origin */
+            origin: string;
+            /** Steps */
+            steps: string[];
+        };
+        /** AssistantWorkItem */
+        AssistantWorkItem: {
+            /** Can End */
+            can_end: boolean;
+            /** Completed */
+            completed: number;
+            /** Created At */
+            created_at: string;
+            /** Id */
+            id: string;
+            /** Idle */
+            idle: boolean;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "subtitles" | "source_cleaning" | "speech_optimization" | "media_edit";
+            /** Last Activity At */
+            last_activity_at: string;
+            /** Status */
+            status: string;
+            /** Target Language */
+            target_language: string | null;
+            /** Task */
+            task: string;
+            /** Total */
+            total: number;
+            /** Working */
+            working: boolean;
+        };
+        /** AssistantWorkResponse */
+        AssistantWorkResponse: {
+            /** Items */
+            items: components["schemas"]["AssistantWorkItem"][];
         };
         /** AudioVersionUndoRequest */
         AudioVersionUndoRequest: {
@@ -6354,6 +6569,8 @@ export interface components {
         AuthStatusResponse: {
             /** Authenticated */
             authenticated: boolean;
+            /** Can Change Password */
+            can_change_password: boolean;
             /** Csrf Token */
             csrf_token: string | null;
             /** Initialized */
@@ -6379,6 +6596,48 @@ export interface components {
             redirect_uris: string[];
             /** Scopes */
             scopes: ("app.read" | "app.write" | "app.run" | "app.cancel" | "app.workspaces.enroll" | "app.credentials.read" | "app.credentials.write" | "manager.read" | "manager.runtime" | "manager.mutate" | "app.admin")[];
+        };
+        /** AutomationClientListResponse */
+        AutomationClientListResponse: {
+            /** Items */
+            items: components["schemas"]["AutomationClientSummaryResponse"][];
+        };
+        /** AutomationClientSummaryResponse */
+        AutomationClientSummaryResponse: {
+            /** Allowed Scopes */
+            allowed_scopes: string[];
+            /** Canonical Origin */
+            canonical_origin: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Current */
+            current: boolean;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "automation_client";
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Name */
+            name: string;
+            /** Redirect Uris */
+            redirect_uris: string[];
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Subject */
+            subject: string;
+            /** Target Instance Id */
+            target_instance_id: string;
         };
         /** BootstrapRequest */
         BootstrapRequest: {
@@ -7886,6 +8145,8 @@ export interface components {
             characters?: components["schemas"]["CharacterEntry"][] | null;
             /** Expected Revision */
             expected_revision: number;
+            /** Refresh Voices */
+            refresh_voices?: string[];
             /** Unlock Ids */
             unlock_ids?: string[];
         };
@@ -8636,6 +8897,11 @@ export interface components {
              * @enum {string}
              */
             mode: "manage_project" | "review_translation";
+            /**
+             * Original Artifact Id
+             * @description The captions shown as the original, or null when the link shows none.
+             */
+            original_artifact_id: string | null;
             /** Project Id */
             project_id: string;
             /** Revision */
@@ -8656,6 +8922,11 @@ export interface components {
             target_revision_number: number | null;
             /** Target Session Id */
             target_session_id: string | null;
+            /**
+             * Video Artifact Id
+             * @description The video that the link plays, or null when it plays none.
+             */
+            video_artifact_id: string | null;
         };
         /** LoginRequest */
         LoginRequest: {
@@ -9355,6 +9626,38 @@ export interface components {
             schema_version: 1;
             truncated: boolean;
         };
+        /** PasswordChangeRequest */
+        PasswordChangeRequest: {
+            /** Current Password */
+            current_password: string;
+            /** New Password */
+            new_password: string;
+            /**
+             * Stop Work
+             * @default false
+             */
+            stop_work?: boolean;
+            /**
+             * Withdraw Access
+             * @default false
+             */
+            withdraw_access?: boolean;
+        };
+        /** PasswordChangeResponse */
+        PasswordChangeResponse: {
+            /** Access Withdrawn */
+            access_withdrawn: boolean;
+            /** Authenticated */
+            authenticated: boolean;
+            /** Csrf Token */
+            csrf_token: string;
+            /** Withdrawn Assistants */
+            withdrawn_assistants: number;
+            /** Withdrawn Links */
+            withdrawn_links: number;
+            /** Withdrawn Tokens */
+            withdrawn_tokens: number;
+        };
         /** PauseRunningWork */
         PauseRunningWork: {
             /** Goes On */
@@ -9862,6 +10165,11 @@ export interface components {
              * @enum {string}
              */
             mode: "manage_project" | "review_translation";
+            /**
+             * Original Artifact Id
+             * @description The captions shown as the original, or null when the link shows none.
+             */
+            original_artifact_id: string | null;
             /** Project Id */
             project_id: string;
             /** Revision */
@@ -9882,9 +10190,20 @@ export interface components {
             target_revision_number: number | null;
             /** Target Session Id */
             target_session_id: string | null;
+            /**
+             * Video Artifact Id
+             * @description The video that the link plays, or null when it plays none.
+             */
+            video_artifact_id: string | null;
         };
         /** ProjectLinkCreateRequest */
         ProjectLinkCreateRequest: {
+            /**
+             * Allow Video
+             * @description Reviewers can play the video of the project.
+             * @default false
+             */
+            allow_video?: boolean;
             /**
              * Expires In Days
              * @default 7
@@ -9899,6 +10218,12 @@ export interface components {
             mode: "manage_project" | "review_translation";
             /** Request Key */
             request_key: string;
+            /**
+             * Show Original
+             * @description Reviewers see the original text above each passage.
+             * @default false
+             */
+            show_original?: boolean;
             /**
              * Target Artifact Id
              * @default null
@@ -10038,6 +10363,51 @@ export interface components {
             session_id: string;
             /** Warnings */
             warnings: components["schemas"]["ProjectLinkServiceWarning"][];
+        };
+        /**
+         * ProjectOperationLine
+         * @description One operation in the list of a project, without what its preview captured.
+         */
+        ProjectOperationLine: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "translate" | "generate" | "export" | "refresh_outputs";
+            /** Completed Count */
+            completed_count: number;
+            /** Created At */
+            created_at: string;
+            /**
+             * Eligible Count
+             * @description Languages it works on.
+             */
+            eligible_count: number;
+            /** Existing Count */
+            existing_count: number;
+            /**
+             * Expires At
+             * @description Until then a preview can be executed.
+             */
+            expires_at: string;
+            /** Failed Count */
+            failed_count: number;
+            /** Finished At */
+            finished_at: string | null;
+            /** Id */
+            id: string;
+            /** Skipped Count */
+            skipped_count: number;
+            /**
+             * Status
+             * @description preview, running, canceling, completed, partial, failed or canceled.
+             */
+            status: string;
+        };
+        /** ProjectOperationsResponse */
+        ProjectOperationsResponse: {
+            /** Items */
+            items: components["schemas"]["ProjectOperationLine"][];
         };
         /** ProjectSizes */
         ProjectSizes: {
@@ -10385,10 +10755,22 @@ export interface components {
             id: string;
             /** Ordinal */
             ordinal: number;
+            /**
+             * Original
+             * @description What is said during the passage, if it is shown.
+             */
+            original: string | null;
             /** Start Ms */
             start_ms: number | null;
             /** Text */
             text: string;
+        };
+        /** PublicReviewVideo */
+        PublicReviewVideo: {
+            /** Content Url */
+            content_url: string;
+            /** Mime Type */
+            mime_type: string | null;
         };
         /** PublicSharingHosting */
         PublicSharingHosting: {
@@ -10493,6 +10875,11 @@ export interface components {
             mode: "review_translation";
             /** Offset */
             offset: number;
+            /**
+             * Original
+             * @description Null when this link does not show the original text.
+             */
+            original: ("shown" | "unavailable") | null;
             /** Project Id */
             project_id: string;
             /** Target Artifact Id */
@@ -10503,6 +10890,10 @@ export interface components {
             target_is_head: boolean;
             /** Total */
             total: number;
+            /** @description Null when this link plays no video, or when its file is no longer there. */
+            video: components["schemas"]["PublicReviewVideo"] | null;
+            /** Video Allowed */
+            video_allowed: boolean;
         };
         /** PublicTranslationSubmissionRequest */
         PublicTranslationSubmissionRequest: {
@@ -11335,11 +11726,6 @@ export interface components {
              * @default null
              */
             source_language?: string | null;
-            /**
-             * Status
-             * @default null
-             */
-            status?: string | null;
             /**
              * Target Language
              * @default null
@@ -15010,6 +15396,74 @@ export interface operations {
             };
         };
     };
+    signOutUser: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                userId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountSignOutRequest"];
+            };
+        };
+        responses: {
+            /** @description Completed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountSummaryResponse"];
+                };
+            };
+            /** @description Invalid account or reset request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Current Administrator authority required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Account revision or idempotency conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Metadata exceeds 16 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request fields */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     listWorkspacesWithoutManager: {
         parameters: {
             query?: {
@@ -15725,7 +16179,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["AutomationClientListResponse"];
+                };
             };
         };
     };
@@ -15929,6 +16385,65 @@ export interface operations {
             };
         };
     };
+    changePassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PasswordChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Password saved and signed in again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasswordChangeResponse"];
+                };
+            };
+            /** @description The new password is not acceptable */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Wrong present password, or not a browser session */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Work is under way, no password is set, or the account changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid input; sensitive values omitted */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many failed attempts */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     redeemPasswordReset: {
         parameters: {
             query?: never;
@@ -16079,7 +16594,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiTokenListResponse"];
+                };
             };
         };
     };
@@ -16125,6 +16642,33 @@ export interface operations {
             };
             /** @description Token not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getAutomationAssistants: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Connection lines and last calls */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantConnections"];
+                };
+            };
+            /** @description Not a browser session */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16434,13 +16978,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Claimed subtitle batch */
+            /** @description Claimed subtitle batch, or the receipt of a run that this call finished */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DispatchBatchClaimResponse"];
+                    "application/json": components["schemas"]["DispatchBatchClaimResponse"] | components["schemas"]["DispatchBatchSubmitResponse"];
                 };
             };
         };
@@ -16540,8 +17084,8 @@ export interface operations {
     streamEvents: {
         parameters: {
             query?: {
-                /** @description Only events later than this one. */
-                after?: number;
+                /** @description Only what is new after this cursor, the last id of an earlier answer. */
+                after?: string;
             };
             header?: never;
             path?: never;
@@ -16549,7 +17093,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description SSE job events */
+            /** @description New job events and changes, as SSE */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -16988,6 +17532,8 @@ export interface operations {
                 session_id?: string;
                 kind?: string;
                 limit?: number;
+                /** @description The next_cursor of the page before; older jobs follow it. */
+                cursor?: string;
                 /** @description Compact keeps job status and errors; full includes job inputs and results. */
                 view?: "full" | "compact";
             };
@@ -17004,7 +17550,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Unknown view */
+            /** @description Unknown view or cursor */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -17110,6 +17656,8 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description Progress lines too. */
+                include_progress?: boolean;
             };
             header?: never;
             path: {
@@ -19343,6 +19891,8 @@ export interface operations {
                 language?: string;
                 status?: string;
                 scope?: string;
+                /** @description The next_cursor of the page before, to continue the list. */
+                cursor?: string;
                 limit?: number;
             };
             header?: never;
@@ -21443,6 +21993,28 @@ export interface operations {
             };
         };
     };
+    listAssistantWork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runs of assistants that are open in the project */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantWorkResponse"];
+                };
+            };
+        };
+    };
     prepareAudiobookGeneration: {
         parameters: {
             query?: never;
@@ -22049,6 +22621,8 @@ export interface operations {
             query?: {
                 /** @description Include safe retained cast-slot model hints for the project UI; no input IDs, paths or library records. */
                 include_retained?: boolean;
+                /** @description Name the cast slots (newer_recordings) whose voice has another recording in the library than the one kept with the project. Empty without access to the library. */
+                include_newer?: boolean;
             };
             header?: never;
             path: {
@@ -23452,6 +24026,8 @@ export interface operations {
                 view?: "summary" | "annotations" | "full";
                 include_units?: boolean;
                 plan_revision_id?: string;
+                /** @description false leaves replaced plans out of the list; superseded_count still says how many there are. */
+                include_superseded?: boolean;
             };
             header?: never;
             path: {
@@ -28391,13 +28967,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Claimed source-cleaning phase packet */
+            /** @description Claimed source-cleaning phase packet, or the receipt of a run that this call finished */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SourceCleaningDispatchBatchClaimResponse"];
+                    "application/json": components["schemas"]["SourceCleaningDispatchBatchClaimResponse"] | components["schemas"]["SourceCleaningDispatchBatchSubmitResponse"];
                 };
             };
         };
@@ -28766,13 +29342,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Claimed speech-text optimization batch */
+            /** @description Claimed speech-text optimization batch, or the receipt of a run that this call finished */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SpeechOptimizationDispatchBatchClaimResponse"];
+                    "application/json": components["schemas"]["SpeechOptimizationDispatchBatchClaimResponse"] | components["schemas"]["SpeechOptimizationDispatchBatchSubmitResponse"];
                 };
             };
         };
@@ -30291,6 +30867,44 @@ export interface operations {
             };
         };
     };
+    listTranslationProjectOperations: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The operations, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectOperationsResponse"];
+                };
+            };
+            /** @description Project not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid limit */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     previewTranslationProjectOperation: {
         parameters: {
             query?: never;
@@ -31610,6 +32224,8 @@ export interface operations {
                 /** @description Only events later than this one. */
                 after?: number;
                 limit?: number;
+                /** @description Only the newest events, this many. */
+                tail?: number;
             };
             header?: never;
             path: {

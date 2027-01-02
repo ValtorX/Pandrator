@@ -24,16 +24,10 @@ from ..schemas import (
     SelectTakeInput,
     SpeechPlanStatusInput,
     UpdateGenerationSegmentBatchItem,
-    UpdateGenerationSegmentInput,
     UpdateGenerationSegmentsInput,
 )
 from ..schemas.common import IdempotencyKey
 from ..schemas.generation import (
-    CLEAR_SEGMENT_PAUSE_DESCRIPTION,
-    MAX_SEGMENT_PAUSE_MS,
-    SCENE_BREAK_MARK_DESCRIPTION,
-    SCENE_HEADING_MARK_DESCRIPTION,
-    SEGMENT_PAUSE_DESCRIPTION,
     GenerationTopologyEdit,
 )
 from ..schemas.generation_fields import GenerationSegmentField
@@ -51,7 +45,6 @@ from ..tools import (
     revise_speech_block_plan_batch,
     select_take,
     speech_plan_status,
-    update_generation_segment,
     update_generation_segments,
 )
 
@@ -129,9 +122,18 @@ def register_generation_plan_tools(
         radius: Annotated[int, Field(ge=0, le=25)] = 2,
         audio_version_side: Literal["before", "after"] = "after",
         operation: Literal["summary", "full"] = "summary",
+        search: Annotated[str | None, Field(min_length=1, max_length=1000)] = None,
+        match_case: bool = False,
+        whole_word: bool = False,
+        text_field: Literal["text", "spoken"] = "text",
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
         """List generation segments: text, state and the chosen take (effective_take).
+
+        To find a passage, give some of its words as search: only the blocks that
+        contain them come back, with their text, ID and revision. The spoken form
+        can differ from the text, for example in numbers; text_field="spoken"
+        searches in that.
 
         The default view is short. To see every take of a block, for example
         before pandrator_select_take, give segment_ids with view="full" or
@@ -168,6 +170,10 @@ def register_generation_plan_tools(
                     "radius": radius,
                     "audio_version_side": audio_version_side,
                     "operation": operation,
+                    "search": search,
+                    "match_case": match_case,
+                    "whole_word": whole_word,
+                    "text_field": text_field,
                 },
             ),
             response_mode,
@@ -437,78 +443,6 @@ def register_generation_execution_tools(
         )
 
     @server.tool(
-        name="pandrator_update_generation_segment",
-        title="Update generation segment text, voice overrides or pause",
-        annotations=write_action,
-    )
-    def generation_segment_update_tool(
-        session_id: Annotated[str, Field(min_length=1, max_length=80)],
-        segment_id: Annotated[str, Field(min_length=1, max_length=80)],
-        expected_revision: Annotated[int, Field(ge=0)],
-        idempotency_key: IdempotencyKey,
-        text: Annotated[str | None, Field(min_length=1, max_length=2000, pattern=r"\S")] = None,
-        optimized_text: Annotated[str | None, Field(max_length=2000)] = None,
-        removed: bool | None = None,
-        voice_id: Annotated[str | None, Field(max_length=100)] = None,
-        voice: Annotated[str | None, Field(max_length=100)] = None,
-        language: Annotated[str | None, Field(max_length=20)] = None,
-        clear_voice_override: Annotated[
-            bool,
-            Field(
-                description="Set true to inherit the project voice. Leave voice and voice_id unset; null by itself keeps the existing value."
-            ),
-        ] = False,
-        silence_after_ms: Annotated[
-            int | None,
-            Field(ge=0, le=MAX_SEGMENT_PAUSE_MS, description=SEGMENT_PAUSE_DESCRIPTION),
-        ] = None,
-        clear_silence_after: Annotated[
-            bool, Field(description=CLEAR_SEGMENT_PAUSE_DESCRIPTION)
-        ] = False,
-        scene_break_after: Annotated[
-            bool | None, Field(description=SCENE_BREAK_MARK_DESCRIPTION)
-        ] = None,
-        scene_heading: Annotated[
-            bool | None, Field(description=SCENE_HEADING_MARK_DESCRIPTION)
-        ] = None,
-        response_mode: Literal["standard", "structured"] = "standard",
-    ) -> dict[str, Any]:
-        """Update a generation segment's text, voice override, manual pause or scene marks with revision guard.
-
-        A manual pause change alone (silence_after_ms or clear_silence_after), or a scene mark
-        change (scene_break_after, scene_heading: true sets, false clears), keeps the segment,
-        its speech-plan revision and its audio: the audio needs only re-assembly, and a reviewed
-        speech plan reads as unreviewed until it is reviewed again. A scene mark sent with text,
-        voice or another content change is refused.
-        """
-
-        return response(
-            _call_with_validated_input(
-                update_generation_segment,
-                runtime,
-                UpdateGenerationSegmentInput,
-                {
-                    "session_id": session_id,
-                    "segment_id": segment_id,
-                    "expected_revision": expected_revision,
-                    "idempotency_key": idempotency_key,
-                    "text": text,
-                    "optimized_text": optimized_text,
-                    "removed": removed,
-                    "voice_id": voice_id,
-                    "voice": voice,
-                    "language": language,
-                    "clear_voice_override": clear_voice_override,
-                    "silence_after_ms": silence_after_ms,
-                    "clear_silence_after": clear_silence_after,
-                    "scene_break_after": scene_break_after,
-                    "scene_heading": scene_heading,
-                },
-            ),
-            response_mode,
-        )
-
-    @server.tool(
         name="pandrator_update_generation_segments",
         title="Atomically update reviewed generation segments",
         annotations=write_action,
@@ -522,7 +456,7 @@ def register_generation_execution_tools(
         ],
         response_mode: Literal["standard", "structured"] = "standard",
     ) -> dict[str, Any]:
-        """Atomically update reviewed speech text, exclude/restore blocks or set manual pauses. All supplied segment revisions must match; retained source subtitles and audio history are unchanged. changes.silence_after_ms sets a block's manual pause (0-60000 ms); changes.clear_silence_after=true or an explicit silence_after_ms null clears it, and the flag cannot be combined with a pause value; changes.scene_break_after and changes.scene_heading set (true) or clear (false) a block's scene marks, alone or with the pause, never with other changes; pause-only and mark-only changes keep the speech-plan revision and its audio, so the audio needs only re-assembly; a reviewed speech plan reads as unreviewed until it is reviewed again."""
+        """Edit blocks by revision. Regenerate changed speech. Marks (scene_break_after, scene_heading) and pauses alone need re-assembly. Null silence_after_ms clears a pause."""
 
         return response(
             _call_with_validated_input(

@@ -408,8 +408,8 @@ def _parse_crispasr(payload: dict[str, Any]) -> NormalizedTranscript:
         )
     )
     diarization = (
-        "foxnose"
-        if header.get("diarization_method") == "foxnose"
+        str(header["diarization_method"])
+        if header.get("diarization_method") in {"foxnose", "sortformer"}
         else "native"
         if backend == "moss-diarize"
         else "external-or-channel"
@@ -421,7 +421,14 @@ def _parse_crispasr(payload: dict[str, Any]) -> NormalizedTranscript:
     }
     supplied_metadata = payload.get("metadata")
     if isinstance(supplied_metadata, dict):
-        for key in ("stt_routing", "vocal_isolation", "requested_language", "diarization_method"):
+        for key in (
+            "stt_routing",
+            "vocal_isolation",
+            "requested_language",
+            "diarization_method",
+            "diarization_program",
+            "diarization_fallback_reason",
+        ):
             if key in supplied_metadata:
                 metadata[key] = deepcopy(supplied_metadata[key])
     return NormalizedTranscript(

@@ -3,6 +3,160 @@
 What changed for people who use Pandrator. Every release has its own notes, with the downloads, on
 [GitHub Releases](https://github.com/lukaszliniewicz/Pandrator/releases); this page keeps the last versions.
 
+## [0.23.4](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.23.4)
+
+### Updating
+
+- **Versions.** Pandrator 0.23.4, Manager 0.9.47 and MCP 0.9.19, which has not changed. Update both: speech goes on during a download only when both are new.
+- **The database** does not change if you come from 0.23.3.
+
+### Downloads and updates
+
+- **Speech goes on while the Manager downloads.** A new speech model, or an update of Pandrator, used to stop the service first and fetch gigabytes afterwards. Now everything is fetched and prepared beside your work. Then the Manager waits until the narration has finished, and the service is away for the change alone. If you cancel during the wait, nothing was stopped.
+- **An operation that was interrupted ends well.** After a power cut, a restart or a full disk it goes on where it stopped, or puts everything back as it was. What cannot be put back at once, because another program holds a file for example, is named, and **Finish undoing** does the rest later.
+- **An update never leaves the old version running.** That could happen when an assistant began it, or with "Update all".
+- **The tray icon follows its Manager** after an update, also where the Manager cannot restart it. Until now an old icon could stay until the next login, and with this one update, from 0.9.46, it still can.
+
+### The Manager
+
+- **One Manager at a time.** After sleep or a corrected clock a second one could start beside the first, and an update could stop for the same reason.
+- **On Linux, Pandrator and its narration go on when the icon's service is restarted** or the icon fails. **Quit tray** in its menu does what it did before: on older systems, such as Ubuntu 22.04, it ends both.
+- **The tray and an open Manager page cost next to nothing.** Each used to read about 42 MB a minute from the Manager, even when nobody looked; now it is less than 20 kB.
+- **"Check" offers a repair only where one helps.** A stopped service gets **Start**, a part that is damaged gets **Review repair**, and everything else gets one sentence that says what to do.
+- **Removing Pandrator** first looks whether something of it still runs, says what that is, and removes nothing until it has ended.
+- Old copies of Pixi are deleted once nothing needs them (70 to 90 MB each).
+- On the command line, `update` leaves a Pandrator that was stopped as it is and says how to start it.
+
+### In your network
+
+- **One network only.** Pandrator and the Manager can be opened at the address of one network, such as that of your VPN. The Manager did not start that way.
+- **Every host name you trust works for signing in to the Manager**, also behind an HTTPS proxy.
+- When the address is missing, because the VPN is not connected, the Manager stays reachable on this computer and says so.
+
+### When something goes wrong
+
+- **Activity** shows a job as finished that ends just while the page is being opened. In 0.23.3 it could stay on "Running" until something else happened.
+- **Ending the work of an assistant.** The question before it no longer closes by itself when the page is brought up to date in that moment.
+- **Logs can be read.** In `worker.log` every job writes its beginning, its end and its result, and each of its lines carries its number. An unexpected error on a page shows a reference that leads to the line in the log.
+
+For those who run Pandrator from source: LiteLLM is 1.101 now. Its security notice concerns the semantic cache, which Pandrator does not use.
+
+## [0.23.3](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.23.3)
+
+### Updating
+
+- **Versions.** Pandrator 0.23.3, Manager 0.9.46 and MCP 0.9.19. Update the Manager first: it brings the text recognition.
+- **The database** changes at the first start. With a library of several gigabytes this takes a few minutes. 0.23.2 and older cannot open the data folder afterwards, so make a backup first if you might want to go back.
+
+### Books and scans
+
+- **Scanned PDFs can be read on your own computer.** Install **Text recognition** in the Manager (270 MB to download, about 630 MB on the disk), and Pandrator reads the pages that are only pictures, without sending them anywhere. Latin scripts and Chinese and Japanese are recognised by themselves; for Cyrillic, Greek, Korean, Arabic, Thai and Indian scripts, name the language in the cleaning settings. The cleaning page says which pages could not be read and offers the installation there.
+- **Plain text, Word and MOBI files get chapters.** "Chapter 3", "Kapitel 1: Der See", "Rozdział drugi" or "Epilogue" on a line of its own is marked, so the audiobook has chapter marks and the pause before a chapter. A project you have cleaned already stays as it is until you clean it again.
+- **Chapters of PDFs begin at their headings.** "Stave One", with the title below it in smaller type, was taken for a book and its author and got no mark; the mark went to a later page, where the line at the top of the page was read aloud as well.
+- **Cleaning a PDF with a language model takes fewer requests**: 16 instead of 35 for *A Christmas Carol*, in my trial with one model. **Stop** no longer waits for a request that is under way, which could take ten minutes.
+- **Notes in books that were saved by Word** are recognised. Until now their numbers were read aloud in the middle of the sentence.
+- **Books with long tables or thousands of notes** are read in seconds; a table of 1,000 rows took over two minutes.
+- The cleaning page lists running heads apart from page numbers.
+
+### Transcription
+
+- **A transcription on your computer shows how far it is.** It stood at one value from beginning to end, so a film of two hours looked like a program that hangs.
+- **On Windows, progress is shown as it happens.** The bar of an export could stand still to the end, because Pandrator overwrote what the program in the background had reported.
+- **Every word gets its speaker** when you let a transcription tell speakers apart. A change of speaker inside a passage was lost; now the passage is divided there. This needs audio.cpp and its model for telling speakers apart (107 MB, fetched once).
+- **Nothing is thrown away.** With MOSS, one passage that could not be timed cost the whole transcription, which may have taken an hour. It now keeps the times MOSS gave it.
+- **Captions are timed to the spoken words much sooner**, because the model is loaded once and not for every caption. A hyphen or a number such as "1,000" no longer costs a caption its times.
+- When a local engine fails, you read the line that names the cause and no longer its whole log. A quick transcription in the cloud says which setting or limit is wrong.
+
+### Voices and speech
+
+- **A voice by default.** A voice's page has **Use by default for German** (or whatever its language is), and projects without a voice of their own take it.
+- **Speech services that the Manager runs** stand on the page of speech services, where you can make one the default or use it at another address.
+- **A new recording of a voice** can be taken up for one speaker of a cast. The page says first how many recorded passages that changes.
+- **Transcribing a voice sample** may take longer than two minutes and can be cancelled, and its text is kept for your review when you leave the page.
+- **Pronunciations hold for regional languages**: an entry for English also applies to British and American English. The list shows all entries, where it used to stop at 500, and keeps its place when you change one.
+- **Speakers of a long book** are analysed without reading the whole book for every batch, and an interrupted analysis goes on at once. Until now a part of it stayed locked for an hour.
+- **Timing repair of a voiceover goes on** when the speech service refuses one passage. Joining passages keeps their pauses, voices and directions.
+- **Sounds and captions stay in step with each recording**, also after silence was trimmed or the speed changed; in one case a recording stood 0.8 seconds too late.
+- **About 1 GB of memory is given back** once a text has been divided into sentences.
+- A voice that is ready stays in the list of ready voices; it dropped out a minute after its service had last been asked. Ming3 voices have their default voices again.
+- The sound playground keeps its description, settings and takes while you look at the library.
+
+### Translations and captions
+
+- **Bring in subtitles you already have.** Every language has **Import subtitles…**, for the original or the translation, and says before it stores anything which captions do not fit. A new project can take a recording and its subtitles together, and then nothing is transcribed.
+- **A reviewer can see the original and play the video.** You decide both when you make the link. Links you made before show neither.
+- **Work on several languages** can be seen and stopped from any browser, also after a restart.
+- Refreshing only the subtitles of a language no longer makes its whole voiceover again.
+- When a language cannot be added, the page says why: a full disk, a missing file, or a change made in the meantime.
+
+### Pages
+
+- **Activity** lists all jobs of a project, with names you can read and the right times. It used to show only what was among the last 40 jobs of the whole installation.
+- **Projects** remembers your search, filters and order when you go back, and its buttons fit on a phone.
+- **Generation:** the keys for deleting, playing and moving act only in the list, never behind an open window. **Undo** says what it takes back and asks before anything larger than one split or merge.
+- **Speakers & delivery** notices when the speech plan was prepared again, and keeps text you have not saved. Voices are found by accent or description.
+- **A project can be renamed while it is being worked on.** The new name was refused whenever something else in the project had changed in the meantime.
+- **Names are found however they are typed**: with accents as one letter or two, and "Straße" with "strasse".
+- Waveforms and short previews no longer wait for another project's narration.
+
+### Assistants and scripts
+
+- An assistant is told at once when a PDF has no text to clean, and what to do about it.
+- An assistant finds the work on several languages that is running in a project, and can read a long list of pronunciations to its end.
+
+## [0.23.2](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.23.2)
+
+### Updating
+
+- **Versions.** Pandrator 0.23.2, Manager 0.9.45 and MCP 0.9.18.
+- **The database** does not change if you come from 0.23.1.
+- **An assistant that is connected already** goes on working. Start it anew after the update, so that it reads the new list of tools.
+
+### Assistants and scripts
+
+- **Settings, AI assistants** shows how to connect Claude Code, Codex, Claude Desktop and others: one line to copy, without a key, and the page says when the assistant has called for the first time. The folders that assistants may read are chosen there too.
+- **What an assistant left unfinished is shown in the project**, with how far it came and when it was last heard, and can be ended there. Such work no longer makes a language say "in progress" for ever: after a day without a sign of life it counts as left.
+- **Your open page shows what an assistant changes**, and what you change in another tab, within a few seconds. Until now it showed the old state, and the next save was refused.
+- **Fewer tools, and each says what it does.** 241 tools have become 211: claiming, ending and listing work is one tool for all kinds of work. The guides that assistants read begin with the way from the book or film to the finished file. Your client asks you before an assistant deletes something or spends money, and no longer asks when it only looks. An assistant that still uses an old name is told the new one.
+- **A long text file comes to the assistant in parts.** A whole book as `.txt` was one piece that no model could answer when it was prepared for speech; now it goes paragraph by paragraph, and everything between them stays as it was.
+- An export that an assistant plans no longer switches off the subtitles you have set in the project.
+- **Several assistants work side by side.** Until now one long request of one of them, such as a transcription, held up all the others. Each single request is quicker too.
+- When Pandrator cannot be reached, an assistant is told at once that nothing was sent, instead of asking for ten seconds what became of it.
+- An assistant keeps track of a job when one answer about it gets lost, and a speech service that takes minutes to start is reported as still starting, not as a failure.
+- **Why did it fail?** An assistant that looks into a job now gets the last lines of its log instead of the first fifty, without repetitions and without a page of Python. The full log, with the traceback, is still there on request.
+- An assistant that follows a long job waits up to 45 seconds with one question, 25 until now.
+- A recording edit whose rendering failed can be rendered again when the assistant follows the suggested step; until now that step gave back the failed job for a day. The same holds for a proposal that failed, and an assistant can now extend its time on a long recording more than once.
+- **Assistants no longer see hidden files and folders** in the folders you have approved, such as the places where programs keep keys and settings. To use one, approve that folder itself.
+- **Shorter answers.** What an assistant asks for without details used to fill its memory: which voices there are and what they can do took 50,000 tokens, the list of audio.cpp models 49,000. Both answer with a summary of a few thousand at most now, and with everything about the one service or model it names. A list that was cut says so and where it goes on, which many did not, so assistants took them for everything. An export plan says what runs, with which settings and at what cost.
+- **Translating or correcting captions with an assistant costs less**: forty captions arrive as 1,000 tokens, down from 1,400, and the instructions describe the form in which they come. For cleaning a book, the assistant is told what each of its 17 ways to look into the text can be asked, and which of its questions were not understood.
+- **An assistant learns at once that you changed the text it is working on.** Until now it worked to the end, and only then was all of it refused. Giving a book another name while an assistant cleans it no longer counts as a change.
+- When the disk was full or the database busy at the end of such work, one more call writes the result. Assistants were sent in a circle until now.
+- An export that an assistant plans without naming its kind uses the one set in the project.
+- **Large files come and go completely with an assistant.** Importing a long film goes on after the answer and says how far it is; until now it gave up after 45 seconds of putting the file together, and a second attempt sent everything again. An interrupted download goes on, a newer export with the same name is no longer mixed with it, and a file that has the name already stays: the new one gets another.
+- **An assistant can be given only the tools for its work**, with `--toolsets`, or only those that change nothing, with `--read-only`. A client that reads every tool before the first word then reads two fifths less; the configuration that Pandrator writes for OpenCode does this by itself.
+- **`pandrator-mcp doctor` finds what is really wrong**: a worker that does not run, the tools that an older Pandrator cannot serve, an emergency access that does not work, and an access that ends within a week. A tool that asks an older Pandrator for something it does not know says so, instead of "not found".
+- **An assistant finds a passage by its words.** To correct one sentence it had to read the whole book, up to 400,000 tokens. It now gets just the passages with these words, also when a number is spoken differently from how it is written, and is offered to voice only what it changed.
+- An assistant that looks for a file finds the newest recording also in a large home folder.
+- **Giving an assistant access to the Manager** of a Pandrator on a server works, and the page says in words what the assistant may do. Uninstalling is not part of it.
+- What an assistant looks at in the Manager no longer fills the list of activity.
+- A recording that was paused for a correction goes on as the work of the person who began it.
+
+### Other improvements
+
+- **Your account**, under Settings, lists the assistants and tokens that can use Pandrator as you, with their last use, and lets you withdraw each of them. You can change your password there; until now only a link from an Administrator did that. An Administrator can sign an account out everywhere.
+- **Many open tabs no longer slow Pandrator down.** Each one held a part of the server for itself, so that a dozen tabs, or people, made everything wait for up to 25 seconds.
+- **A narration with several voices speaks the words of your pronunciation dictionary.** Until now it stopped at the first passage that had one of them, with "Spoken text changed after the cast was frozen". The same happened when you changed a voice after adding a pronunciation.
+- The settings of **Transcribe** say again which model files are there and which will be fetched; the check had been refused with "Could not check model files".
+- **Speakers keep their numbers in long recordings with MOSS.** After every two minutes it began to count afresh, so that about a third of the words had the wrong speaker. **Tell speakers apart** also works better with Whisper, Parakeet and Qwen: a newer model (NVIDIA Nemotron, 107 MB, fetched once) catches more changes of speaker. It knows up to eight people; for more, up to twenty, there is a choice of its own.
+- **MAI-Transcribe-2 costs $0.54 an hour since 1 January**: the $0.10 that Microsoft asked at first have ended, and the estimate says so.
+- **Gateways and your own servers** that list models of many makers (`anthropic/claude-…`, `openai/gpt-oss-20b`) work with a connection of your own. Such names went out shortened, or in the format of that maker, and the request failed.
+- **Check files**, on the page with your projects, says which files are gone or changed. It was called "Reindex" and gave only a number.
+- `pandrator --server … workflow run` keeps a finished translation or correction like the same command on this computer. It could pay for them again. `session list --include-trashed` and `artifact list --limit` work there too.
+- Clients of the API get an explanation when they send an empty value or an unknown kind of project, not a server error, and the documented choices include "auto" where it is the default.
+- **A misspelt setting is noticed.** An assistant or a script that wrote `sentence_silence` was told it had worked, and nothing happened. The answer now names what Pandrator does not know and what was probably meant, and a value of the wrong kind or out of range is refused. Project settings and defaults are checked in the same way.
+- Searching projects through the API or an assistant finds Łódź when you write łódź.
+- Copying a stage of a project with a very long name works.
+
 ## [0.23.1](https://github.com/lukaszliniewicz/Pandrator/releases/tag/v.0.23.1)
 
 ### Updating

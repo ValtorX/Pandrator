@@ -30,9 +30,20 @@ from pandrator_manager.components.host import resolve_auto_compute, vulkan_requi
 from pandrator_manager.components.kept_downloads import is_kept
 from pandrator_manager.components.registry import ComponentRegistry
 from pandrator_manager.components.slots import active_component_metadata, active_component_path
+from pandrator_manager.components.text_recognition import (
+    COMPONENT_ID as TEXT_RECOGNITION,
+)
+from pandrator_manager.components.text_recognition import (
+    RECEIPT_NAME,
+    WORKER_NAME,
+    component_revision,
+    model_bytes,
+    package_sizes,
+)
 from pandrator_manager.context import ManagerContext
 from pandrator_manager.errors import ManagerError
 from pandrator_manager.models import (
+    PREPARING_KINDS,
     ComponentDefinition,
     ComponentInspection,
     ComponentState,
@@ -331,6 +342,13 @@ class MarkerComponentDriver:
                 desired,
                 inspection,
             )
+        if definition.id == TEXT_RECOGNITION:
+            return TextRecognitionComponentDriver().plan_install(
+                context,
+                definition,
+                desired,
+                inspection,
+            )
         return self._install_tasks(context, definition, desired, inspection, repair=False)
 
     def _install_tasks(
@@ -361,6 +379,13 @@ class MarkerComponentDriver:
             f"Verify {definition.label}",
             kind="verify_component",
             dependencies=(stage.id,),
+            inputs=(
+                # While the present version goes on working. A first one has none.
+                {"prepare_environment": True}
+                if definition.id == "pandrator"
+                and inspection.state in {ComponentState.PRESENT, ComponentState.DEGRADED}
+                else None
+            ),
         )
         activate = self._task(
             definition,
@@ -495,14 +520,25 @@ class MarkerComponentDriver:
         )
         if not definition.service_key:
             return install
-        stop = self._task(
+        # The service goes on until its new version is there and has been verified.
+        prepared = tuple(task for task in install if task.kind in PREPARING_KINDS)
+        change, *rest = install[len(prepared) :]
+        stop = self._stop_task(definition, dependencies=(prepared[-1].id,))
+        change = change.model_copy(update={"dependencies": (*change.dependencies, stop.id)})
+        return *prepared, stop, change, *rest
+
+    def _stop_task(
+        self, definition: ComponentDefinition, *, dependencies: tuple[str, ...] = ()
+    ) -> TaskSpec:
+        return self._task(
             definition,
             "stop",
             f"Stop {definition.label}",
             kind="stop_service",
+            dependencies=dependencies,
+            # Pandrator reads here that this Manager looks for work before it stops it.
+            inputs={"waits_for_work": True},
         )
-        first = install[0].model_copy(update={"dependencies": (*install[0].dependencies, stop.id)})
-        return stop, first, *install[1:]
 
     def plan_remove(
         self,
@@ -510,12 +546,7 @@ class MarkerComponentDriver:
         definition: ComponentDefinition,
         inspection: ComponentInspection,
     ) -> tuple[TaskSpec, ...]:
-        stop = self._task(
-            definition,
-            "stop",
-            f"Stop {definition.label}",
-            kind="stop_service",
-        )
+        stop = self._stop_task(definition)
         remove = self._task(
             definition,
             "remove",
@@ -566,6 +597,53 @@ class CrispASRComponentDriver(MarkerComponentDriver):
             update={
                 "estimated_download_bytes": asset.size_bytes,
                 "estimated_disk_bytes": asset.size_bytes + asset.unpacked_bytes,
+            }
+        )
+        verify = self._task(
+            definition,
+            "verify",
+            f"Verify {definition.label}",
+            kind="verify_component",
+            dependencies=(stage.id,),
+        )
+        activate = self._task(
+            definition,
+            "activate",
+            f"Activate {definition.label}",
+            kind="activate_component",
+            dependencies=(verify.id,),
+        )
+        return stage, verify, activate
+
+
+class TextRecognitionComponentDriver(MarkerComponentDriver):
+    """Install the models that read scanned pages, with a Python of their own."""
+
+    driver_id = TEXT_RECOGNITION
+
+    def plan_install(
+        self,
+        context: ManagerContext,
+        definition: ComponentDefinition,
+        desired: DesiredComponentState,
+        inspection: ComponentInspection,
+    ) -> tuple[TaskSpec, ...]:
+        del inspection
+        resolved = self.resolve(context, definition, desired)
+        packages = package_sizes(context.system)
+        stage = self._task(
+            definition,
+            "stage",
+            f"Download and stage {definition.label}",
+            kind="stage_text_recognition",
+            inputs={
+                "revision": component_revision(),
+                "resolved": resolved.model_dump(mode="json"),
+            },
+        ).model_copy(
+            update={
+                "estimated_download_bytes": packages.download_bytes + model_bytes(),
+                "estimated_disk_bytes": packages.installed_bytes + model_bytes(),
             }
         )
         verify = self._task(
@@ -1078,6 +1156,17 @@ def _builtin_components() -> tuple[ComponentDefinition, ...]:
                 ComputeVariant.VULKAN,
                 ComputeVariant.METAL,
             ),
+            supported_actions=("install", "update", "repair", "remove"),
+        ),
+        _component(
+            TEXT_RECOGNITION,
+            "Text recognition",
+            path=f"services/{TEXT_RECOGNITION}",
+            markers=(),
+            source_markers=(RECEIPT_NAME, WORKER_NAME),
+            compute=(ComputeVariant.CPU,),
+            required_runtime_tools=("pixi",),
+            supported_architectures=("AMD64", "amd64", "x86_64"),
             supported_actions=("install", "update", "repair", "remove"),
         ),
         _component(

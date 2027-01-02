@@ -4,6 +4,7 @@
   import { apiJson } from './api';
   import { errorMessage } from './errors';
   import { invalidationBus, invalidates } from './invalidation';
+  import { oneReading } from './one-reading';
   import GenerationCastPanel from './GenerationCastPanel.svelte';
   import type { CastDraftController } from './generation-controls';
   import type { SpeechPlanState } from './session-flow';
@@ -22,8 +23,6 @@
     workflowKind,
     plan = null,
     busy = false,
-    navigationManaged = false,
-    initialCastOpen = false,
     castPanel = $bindable<CastDraftController | undefined>(),
     onchanged,
     onmode
@@ -33,8 +32,6 @@
     workflowKind?: string;
     plan?: SpeechPlanState | null;
     busy?: boolean;
-    navigationManaged?: boolean;
-    initialCastOpen?: boolean;
     castPanel?: CastDraftController;
     onchanged: () => void | Promise<void>;
     onmode?: (mode: 'single_voice' | 'multi_voice') => void;
@@ -89,13 +86,14 @@
   }
   onMount(() => {
     void load();
+    const readAgain = oneReading(load);
     const disconnect = invalidationBus.subscribe((batch) => {
       if (
         !pending &&
         (invalidates(batch, 'sessions', sessionId) ||
           invalidates(batch, 'workflow', sessionId))
       )
-        void load();
+        void readAgain();
     });
     return () => {
       serial++;
@@ -235,8 +233,7 @@
           model={setup.tts.model}
           sessionVoice={setup.tts.voice}
           standalone={true}
-          initialOpen={initialCastOpen || setup.mode === 'multi_voice'}
-          {navigationManaged}
+          initialOpen={true}
           busy={busy || pending}
           onchanged={() => void onchanged()}
         />

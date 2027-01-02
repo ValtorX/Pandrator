@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { apiTimestamp } from '$lib/run-metrics';
   import { page } from '$app/state';
-  import { goto } from '$app/navigation';
-  import { tick, untrack } from 'svelte';
+  import { afterNavigate, goto } from '$app/navigation';
+  import { onMount, tick, untrack } from 'svelte';
   import {
     ArchiveRestore,
     ArrowDown,
@@ -24,6 +25,8 @@
   import { appState } from '$lib/app-state.svelte';
   import { apiJson } from '$lib/api';
   import { errorMessage } from '$lib/errors';
+  import { invalidates, invalidationBus } from '$lib/invalidation';
+  import { oneReading } from '$lib/one-reading';
   import { artifactRoleLabel, formatBytes } from '$lib/artifact-display';
   import { WORKFLOW_LABELS } from '$lib/library-display';
   import { languageLabel } from '$lib/language-registry';
@@ -51,14 +54,27 @@
     appState.collaborationEnabled ? appState.activeWorkspaceId : undefined
   );
   let items = $state<SessionRecord[]>([]);
-  let search = $state('');
-  let workflowKind = $state('');
-  let projectStatus = $state('');
-  let sort = $state('updated');
-  let variantsExpanded = $state<Record<string, boolean>>({});
+  // What the person chose stands in the address, so that Back returns to it.
+  const defaultSort = (folder: string) =>
+    folder && folder !== 'unfiled' ? 'manual' : 'updated';
+  const opened = (url: URL) =>
+    Object.fromEntries(
+      (url.searchParams.get('open') ?? '')
+        .split(',')
+        .filter(Boolean)
+        .map((id) => [id, true])
+    );
+  const asked = page.url.searchParams;
+  let search = $state(asked.get('q') ?? '');
+  let workflowKind = $state(asked.get('kind') ?? '');
+  let projectStatus = $state(asked.get('status') ?? '');
+  let sort = $state(
+    asked.get('sort') ?? defaultSort(asked.get('folder') ?? '')
+  );
+  let variantsExpanded = $state<Record<string, boolean>>(opened(page.url));
   let loading = $state(true);
   let request = 0;
-  let showTrash = $state(false);
+  let showTrash = $state(asked.get('trash') === '1');
   let expanded = $state('');
   let files = $state<
     Record<
@@ -69,8 +85,16 @@
   let sizes = $state<Record<string, number>>({});
   let filesLoading = $state('');
   let filesError = $state('');
-  let reindexing = $state('');
+  let checking = $state('');
+  type CheckedFile = { artifact_id: string; name: string | null };
+  let checked = $state<{
+    project: string;
+    missing: CheckedFile[];
+    changed: CheckedFile[];
+    unchecked: CheckedFile[];
+  } | null>(null);
   let error = $state('');
+  let listError = '';
   let preview = $state<ArtifactRecord | null>(null);
   let wizard = $state(false);
   let deleteTarget = $state<SessionRecord | null>(null);
@@ -81,7 +105,6 @@
   let editFolder = $state<ProjectFolderRecord | null>(null);
   let assignTarget = $state<LibraryProject | null>(null);
   let ordering = $state(false);
-  let lastFolder = $state<string | null>(null);
   const selectedFolder = $derived(page.url.searchParams.get('folder') ?? '');
   const currentFolder = $derived(
     folders.value.items.find((folder) => folder.id === selectedFolder)
@@ -134,25 +157,56 @@
         if (sort === 'size') return projectSize(b) - projectSize(a);
         const field = sort === 'created' ? 'created_at' : 'updated_at';
         return (
-          Math.max(...b.versions.map((item) => Date.parse(item[field]))) -
-          Math.max(...a.versions.map((item) => Date.parse(item[field])))
+          Math.max(...b.versions.map((item) => apiTimestamp(item[field]))) -
+          Math.max(...a.versions.map((item) => apiTimestamp(item[field])))
         );
       });
   });
-  async function selectFolder(id: string) {
+  function address(folder = selectedFolder) {
     const params = new URLSearchParams(page.url.search);
-    if (id) params.set('folder', id);
-    else params.delete('folder');
-    sort = id && id !== 'unfiled' ? 'manual' : 'updated';
-    await goto(`/sessions${params.size ? `?${params}` : ''}`, {
-      noScroll: true,
-      keepFocus: true
-    });
+    const values = {
+      folder,
+      q: search,
+      kind: workflowKind,
+      status: projectStatus,
+      sort: sort === defaultSort(folder) ? '' : sort,
+      trash: showTrash ? '1' : '',
+      open: Object.keys(variantsExpanded)
+        .filter((id) => variantsExpanded[id])
+        .join(',')
+    };
+    for (const [name, value] of Object.entries(values))
+      if (value) params.set(name, value);
+      else params.delete(name);
+    return `/sessions${params.size ? `?${params}` : ''}`;
   }
-  async function load(includeTrashed = showTrash) {
+  const visit = (url: string, replaceState: boolean) =>
+    goto(url, { replaceState, noScroll: true, keepFocus: true });
+  /** Writes what was chosen into the address, without a new history entry. */
+  const remember = () => void visit(address(), true);
+  async function selectFolder(id: string) {
+    sort = defaultSort(id);
+    await visit(address(id), false);
+  }
+  // Back, Forward and links choose by the address; `remember` follows choices.
+  afterNavigate(({ type, to }) => {
+    if (type === 'goto' || type === 'enter' || to?.url.pathname !== '/sessions')
+      return;
+    const params = to.url.searchParams;
+    search = params.get('q') ?? '';
+    workflowKind = params.get('kind') ?? '';
+    projectStatus = params.get('status') ?? '';
+    sort = params.get('sort') ?? defaultSort(params.get('folder') ?? '');
+    showTrash = params.get('trash') === '1';
+    variantsExpanded = opened(to.url);
+  });
+  /** `quietly`: something changed elsewhere, and the list stays in use. */
+  async function load(includeTrashed = showTrash, quietly = false) {
     const current = ++request;
-    loading = true;
-    error = '';
+    if (!quietly) {
+      loading = true;
+      error = '';
+    }
     try {
       const [sessions, policy] = await Promise.all([
         sessionApi.list(
@@ -164,11 +218,16 @@
       ]);
       if (current === request) {
         items = sessions.items;
-        void loadSizes();
+        // The list is there after all; what went wrong with an action stays.
+        if (error === listError) error = '';
+        listError = '';
+        if (!quietly) void loadSizes();
         retentionEnabled = policy.days !== null;
       }
     } catch (caught) {
-      if (current === request) error = errorMessage(caught);
+      // The list that is shown stays; the next change asks again.
+      if (current === request && !quietly)
+        error = listError = errorMessage(caught);
     } finally {
       if (current === request) loading = false;
     }
@@ -239,19 +298,26 @@
       error = errorMessage(caught);
     }
   }
-  async function reindex(item: SessionRecord) {
-    if (reindexing) return;
-    reindexing = item.id;
+  async function checkFiles(item: SessionRecord) {
+    if (checking) return;
+    checking = item.id;
+    checked = null;
+    error = '';
     try {
-      const result = await sessionApi.reindex(item.id);
-      error = result.reports.length
-        ? `${result.reports.length} artifact issue(s) found.`
-        : 'Reindex complete; no artifact problems found.';
+      const { reports } = await sessionApi.checkFiles(item.id);
+      checked = {
+        project: item.name,
+        missing: reports.filter((report) => report.status === 'missing'),
+        changed: reports.filter((report) => report.status === 'changed'),
+        unchecked: reports.filter(
+          (report) => !['missing', 'changed'].includes(report.status)
+        )
+      };
       if (expanded === item.id) await loadFiles(item.id);
     } catch (caught) {
       error = errorMessage(caught);
     } finally {
-      reindexing = '';
+      checking = '';
     }
   }
   async function move(group: LibraryProject, direction: number) {
@@ -281,15 +347,16 @@
     folderDialog = true;
   }
   $effect(() => {
-    if (selectedFolder !== lastFolder) {
-      lastFolder = selectedFolder;
-      sort =
-        selectedFolder && selectedFolder !== 'unfiled' ? 'manual' : 'updated';
-    }
-  });
-  $effect(() => {
     const includeTrashed = showTrash;
     void untrack(() => load(includeTrashed));
+  });
+  onMount(() => {
+    // It takes the place of a reading under way, so it has to do that one's work.
+    const readAgain = oneReading(() => load(showTrash, !loading));
+    return invalidationBus.subscribe((batch) => {
+      if (!batch.progressOnly && invalidates(batch, 'sessions'))
+        void readAgain();
+    });
   });
 </script>
 
@@ -305,7 +372,13 @@
       <label class="flex items-center gap-2 text-sm font-semibold"
         ><input
           type="checkbox"
-          bind:checked={showTrash}
+          bind:checked={
+            () => showTrash,
+            (value) => {
+              showTrash = value;
+              remember();
+            }
+          }
           class="accent-[var(--accent)]"
         />Show trash</label
       ><button onclick={() => (wizard = true)} class="btn btn-primary"
@@ -324,6 +397,28 @@
       role="status"
     >
       {error || folders.error}
+    </div>{/if}
+  {#if checked}<div
+      class="mt-5 rounded-xl border border-[var(--line)] p-3 text-sm"
+      role="status"
+    >
+      {#if checked.missing.length || checked.changed.length || checked.unchecked.length}
+        {@render checkedFiles(
+          checked.missing,
+          `gone from the data folder of “${checked.project}”. What Pandrator made can be made again; a source has to be imported again or taken from a backup.`
+        )}
+        {@render checkedFiles(
+          checked.changed,
+          `not as last saved in “${checked.project}”. Another program may have written to its folder.`
+        )}
+        {@render checkedFiles(
+          checked.unchecked,
+          `recorded at a place outside the data folder, so nothing could be checked in “${checked.project}”.`
+        )}
+      {:else}
+        All files of “{checked.project}” are there, each with the size it was
+        saved with.
+      {/if}
     </div>{/if}
   <div class="mt-7 grid min-w-0 gap-5 lg:grid-cols-[15rem_minmax(0,1fr)]">
     <aside class="min-w-0">
@@ -375,7 +470,13 @@
         class="flex items-center gap-3 rounded-xl border border-[var(--field-line)] bg-[var(--paper-strong)] px-4"
       >
         <Search class="muted shrink-0" size={17} /><input
-          bind:value={search}
+          bind:value={
+            () => search,
+            (value) => {
+              search = value;
+              remember();
+            }
+          }
           aria-label="Search projects or languages"
           placeholder="Search projects or languages"
           class="w-full min-w-0 bg-transparent py-3 outline-none"
@@ -385,7 +486,13 @@
         <label class="text-xs font-semibold"
           >Workflow<select
             aria-label="Workflow"
-            bind:value={workflowKind}
+            bind:value={
+              () => workflowKind,
+              (value) => {
+                workflowKind = value;
+                remember();
+              }
+            }
             class="input mt-1 block"
             ><option value="">All workflows</option
             >{#each Object.entries(WORKFLOW_LABELS) as [value, label]}<option
@@ -396,7 +503,13 @@
         <label class="text-xs font-semibold"
           >Status<select
             aria-label="Status"
-            bind:value={projectStatus}
+            bind:value={
+              () => projectStatus,
+              (value) => {
+                projectStatus = value;
+                remember();
+              }
+            }
             class="input mt-1 block"
             ><option value="">All statuses</option
             >{#each [...new Set(items.map( (item) => projectActivityStatus(item, appState.jobs) ))].sort() as status}<option
@@ -407,7 +520,13 @@
         <label class="text-xs font-semibold"
           >Sort<select
             aria-label="Sort"
-            bind:value={sort}
+            bind:value={
+              () => sort,
+              (value) => {
+                sort = value;
+                remember();
+              }
+            }
             class="input mt-1 block"
             >{#if currentFolder}<option value="manual">Course order</option
               >{/if}<option value="updated">Recently updated</option><option
@@ -449,14 +568,16 @@
             class="surface rounded-2xl border border-[var(--line)]"
             data-project-id={group.id}
           >
-            <div class="flex items-start gap-3 p-4">
+            <div class="flex flex-wrap items-start gap-3 p-4 sm:flex-nowrap">
               {#if nested}<button
                   class="mt-0.5 shrink-0 rounded-lg p-1"
                   aria-label={`${open ? 'Collapse' : 'Expand'} languages for ${group.name}`}
                   aria-expanded={open}
                   aria-controls={`project-languages-${group.id}`}
-                  onclick={() =>
-                    (variantsExpanded[group.id] = !variantsExpanded[group.id])}
+                  onclick={() => {
+                    variantsExpanded[group.id] = !variantsExpanded[group.id];
+                    remember();
+                  }}
                   ><ChevronDown
                     size={18}
                     class={open ? '' : '-rotate-90'}
@@ -473,7 +594,7 @@
                 <p class="muted mt-1 text-xs">
                   {nested
                     ? `${languageLabel(group.source?.source_language || group.versions[0].source_language)} source · ${group.versions.length} language version${group.versions.length === 1 ? '' : 's'}`
-                    : `${WORKFLOW_LABELS[group.versions[0].workflow_kind]} · ${projectActivity(group.versions[0], appState.jobs)} · Updated ${new Date(group.versions[0].updated_at).toLocaleString()}`}{projectSize(
+                    : `${WORKFLOW_LABELS[group.versions[0].workflow_kind]} · ${projectActivity(group.versions[0], appState.jobs)} · Updated ${new Date(apiTimestamp(group.versions[0].updated_at)).toLocaleString()}`}{projectSize(
                     group
                   )
                     ? ` · ${formatBytes(projectSize(group))}`
@@ -481,10 +602,10 @@
                 </p>
                 {#if nested}<p class="muted mt-2 text-xs">
                     {group.versions.map(versionLanguageLabel).join(' · ')}
-                  </p>{/if}
+                  </p>{:else}{@render trashedLine(group.versions[0])}{/if}
               </div>
               <div
-                class="flex shrink-0 flex-wrap items-center justify-end gap-1"
+                class="flex w-full flex-wrap items-center justify-end gap-1 sm:w-auto sm:shrink-0"
               >
                 {#if currentFolder && sort === 'manual'}<button
                     class="tool"
@@ -520,11 +641,11 @@
                     >
                       <button
                         class="flex w-full items-center gap-2 rounded-lg p-2 text-left text-xs"
-                        disabled={Boolean(reindexing)}
-                        onclick={() => reindex(group.source!)}
-                        ><RefreshCw size={15} />{reindexing === group.source.id
-                          ? 'Reindexing…'
-                          : 'Reindex shared files'}</button
+                        disabled={Boolean(checking)}
+                        onclick={() => checkFiles(group.source!)}
+                        ><RefreshCw size={15} />{checking === group.source.id
+                          ? 'Checking the files…'
+                          : 'Check shared files'}</button
                       >{#if group.source.trashed_at}<button
                           class="flex w-full items-center gap-2 rounded-lg p-2 text-left text-xs"
                           onclick={() => restore(group.source!)}
@@ -591,7 +712,7 @@
                           item.id,
                           selectedFolder === 'unfiled' ? '' : selectedFolder
                         )}
-                        class="min-w-0 flex-1 rounded-lg"
+                        class="min-w-0 flex-1 rounded-lg max-sm:basis-full"
                         class:language-match={filtersActive &&
                           matches(item, group.name)}
                         ><p class="text-sm font-semibold">
@@ -609,13 +730,7 @@
                             appState.jobs
                           )}
                         </p>
-                        {#if item.trashed_at}<p class="muted mt-1 text-xs">
-                            {item.status === 'purging'
-                              ? 'Permanent deletion in progress or awaiting retry'
-                              : retentionEnabled && item.purge_after
-                                ? `Scheduled for deletion ${new Date(item.purge_after).toLocaleString()}`
-                                : 'Kept in Trash'}
-                          </p>{/if}</a
+                        {@render trashedLine(item)}</a
                       ><a
                         class="text-xs font-semibold text-[var(--accent)]"
                         href={projectHref(
@@ -646,6 +761,7 @@
                   class="btn btn-secondary mt-4"
                   onclick={() => {
                     search = workflowKind = projectStatus = '';
+                    remember();
                   }}>Show all projects</button
                 >
               {:else if selectedFolder === 'unfiled'}
@@ -670,17 +786,41 @@
   </div>
 </div>
 
+{#snippet checkedFiles(files: CheckedFile[], what: string)}
+  {#if files.length}
+    <p>{files.length} {files.length === 1 ? 'file is' : 'files are'} {what}</p>
+    <ul class="muted my-2 list-disc pl-5 text-xs">
+      {#each files.slice(0, 20) as file (file.artifact_id)}<li
+          class="break-all"
+        >
+          {file.name ?? file.artifact_id}
+        </li>{/each}
+      {#if files.length > 20}<li>and {files.length - 20} more</li>{/if}
+    </ul>
+  {/if}
+{/snippet}
+
+{#snippet trashedLine(item: SessionRecord)}
+  {#if item.trashed_at}<p class="muted mt-1 text-xs">
+      {item.status === 'purging'
+        ? 'Permanent deletion in progress or awaiting retry'
+        : retentionEnabled && item.purge_after
+          ? `Scheduled for deletion ${new Date(apiTimestamp(item.purge_after)).toLocaleString()}`
+          : 'Kept in Trash'}
+    </p>{/if}
+{/snippet}
+
 {#snippet itemActions(item: SessionRecord, sharedOwner: boolean)}
   <button
-    onclick={() => reindex(item)}
-    disabled={Boolean(reindexing)}
-    aria-busy={reindexing === item.id}
-    title="Reindex artifacts"
-    aria-label={`Reindex files for ${item.name}`}
+    onclick={() => checkFiles(item)}
+    disabled={Boolean(checking)}
+    aria-busy={checking === item.id}
+    title="Check files"
+    aria-label={`Check the files of ${item.name}`}
     class="tool"
     ><RefreshCw
       size={16}
-      class={reindexing === item.id ? 'animate-spin' : ''}
+      class={checking === item.id ? 'animate-spin' : ''}
     /></button
   >
   {#if !sharedOwner}

@@ -54,6 +54,8 @@ class StatusNotifierUnavailable(RuntimeError):
 
 
 _WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+# How often the menu looks at the engines while nobody uses it.
+_ENGINE_REFRESH_SECONDS = 10.0
 _WATCHER_PATH = "/StatusNotifierWatcher"
 _WATCHER_INTERFACE = "org.kde.StatusNotifierWatcher"
 
@@ -163,14 +165,15 @@ class _ActionDispatcher:
                     )
             else:
                 accepted = await asyncio.to_thread(self.actions[action])
-                if action == "quit_pandrator" and accepted is True:
-                    # The manager accepted the quit, so the tray goes with it.
+                if (action == "quit_pandrator" and accepted is True) or (
+                    action == "quit" and accepted is not False
+                ):
                     self.quit_event.set()
         except Exception as error:
             logging.warning("Desktop tray action %s failed: %s", action, error)
 
     def dispatch(self, action: str | tuple[str, str]) -> None:
-        if action == "quit":
+        if action == "quit" and action not in self.actions:
             self.quit_event.set()
             return
         if (isinstance(action, tuple) and self.engine_action is not None) or action in self.actions:
@@ -543,9 +546,12 @@ async def _poll_engine_status(
     menu: DBusMenu,
     notifier: StatusNotifierItem,
     quit_event: asyncio.Event,
+    refresh_now: asyncio.Event,
+    finished: Callable[[], bool] | None = None,
 ) -> None:
     last_error: str | None = None
     while not quit_event.is_set():
+        refresh_now.clear()
         try:
             snapshot = await asyncio.to_thread(provider)
             if not isinstance(snapshot, EngineMenuSnapshot):
@@ -566,8 +572,12 @@ async def _poll_engine_status(
             if message != last_error:
                 logging.warning("Could not update the native tray icon: %s", error)
             last_error = message
+        if finished is not None and finished():
+            quit_event.set()
+            return
+        # Quitting cancels this task; an action that ended sets the event.
         try:
-            await asyncio.wait_for(quit_event.wait(), timeout=2.5)
+            await asyncio.wait_for(refresh_now.wait(), timeout=_ENGINE_REFRESH_SECONDS)
         except TimeoutError:
             pass
 
@@ -577,6 +587,8 @@ async def _serve(
     *,
     engine_provider: Callable[[], EngineMenuSnapshot] | None = None,
     engine_action: Callable[[str, str], None] | None = None,
+    engine_wake: Callable[[Callable[[], None]], None] | None = None,
+    finished: Callable[[], bool] | None = None,
     host_wait_seconds: float | None = None,
 ) -> None:
     try:
@@ -660,13 +672,26 @@ async def _serve(
                 raise StatusNotifierUnavailable(
                     "This desktop has no place for StatusNotifier icons."
                 ) from None
-        if engine_provider is not None:
+        if engine_provider is not None or finished is not None:
+            refresh_now = asyncio.Event()
+            if engine_wake is not None:
+                loop = asyncio.get_running_loop()
+
+                def wake() -> None:
+                    # Actions end on threads of their own.
+                    with contextlib.suppress(RuntimeError):
+                        # The icon may have gone meanwhile, and its loop with it.
+                        loop.call_soon_threadsafe(refresh_now.set)
+
+                engine_wake(wake)
             poll_task = asyncio.create_task(
                 _poll_engine_status(
-                    engine_provider,
+                    engine_provider or EngineMenuSnapshot,
                     menu,
                     notifier,
                     quit_event,
+                    refresh_now,
+                    finished,
                 )
             )
         await quit_event.wait()
@@ -695,9 +720,11 @@ def run_status_notifier(
     *,
     engine_provider: Callable[[], EngineMenuSnapshot] | None = None,
     engine_action: Callable[[str, str], None] | None = None,
+    engine_wake: Callable[[Callable[[], None]], None] | None = None,
+    finished: Callable[[], bool] | None = None,
     host_wait_seconds: float | None = None,
 ) -> None:
-    """Show the icon until somebody quits it.
+    """Show the icon until somebody quits it, or ``finished`` says so.
 
     Without ``host_wait_seconds`` it waits for a tray host as long as it
     takes; with it, StatusNotifierUnavailable says that none came in time.
@@ -708,6 +735,8 @@ def run_status_notifier(
             actions,
             engine_provider=engine_provider,
             engine_action=engine_action,
+            engine_wake=engine_wake,
+            finished=finished,
             host_wait_seconds=host_wait_seconds,
         )
     )

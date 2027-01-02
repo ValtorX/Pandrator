@@ -258,6 +258,31 @@ class TrayApplicationEngineTests(unittest.TestCase):
             application._status_label(),
         )
 
+    def test_the_menu_asks_for_components_in_short(self):
+        client = mock.Mock()
+        client.status.return_value = {"active_operation_id": None}
+        client.components.return_value = [component()]
+        client.services.return_value = [service()]
+
+        TrayApplication(client).engine_snapshot()
+
+        client.components.assert_called_once_with(summary=True)
+
+    def test_the_menu_looks_again_as_soon_as_an_action_has_ended(self):
+        import threading
+
+        client = mock.Mock()
+        client.status.return_value = {"active_operation_id": None}
+        client.components.return_value = [component()]
+        client.services.return_value = [service()]
+        application = TrayApplication(client)
+        heard = threading.Event()
+        application.hears_actions(heard.set)
+
+        application.start_pandrator()
+
+        self.assertTrue(heard.wait(30))
+
     def test_tray_engine_action_uses_manager_runtime_api(self):
         import threading
 
@@ -358,6 +383,17 @@ class TrayQuitPandratorTests(unittest.TestCase):
         self.icon.stop.assert_called_once_with()
         self.assertTrue(self.tray._menu_refresh_stop.is_set())
 
+    def test_close_tray_only_keeps_a_shared_linux_service_alive(self):
+        self.client.descriptor.pid = 42
+        with (
+            mock.patch("pandrator_manager.tray.sys.platform", "linux"),
+            mock.patch("pandrator_manager.tray_lifecycle.tray_ends_with", return_value=True),
+        ):
+            self.assertFalse(self.tray.quit_tray(self.icon))
+        self.icon.stop.assert_not_called()
+        self.dialogs.show_message.assert_called_once()
+        self.assertFalse(self.tray.leave_scope_running)
+
     def test_active_work_answered_no_stops_nothing_and_keeps_the_tray(self):
         self.client.quit_manager.side_effect = refusal("application_busy")
 
@@ -370,9 +406,14 @@ class TrayQuitPandratorTests(unittest.TestCase):
 
     def test_active_work_answered_yes_retries_with_stop_active_work(self):
         self.client.quit_manager.side_effect = [refusal("application_busy"), None]
-        self.dialogs.ask_yes_no.return_value = True
 
+        def confirm(*_args):
+            self.assertIn("quit", self.tray._busy)
+            return True
+
+        self.dialogs.ask_yes_no.side_effect = confirm
         self.assertTrue(self.tray.quit_pandrator(self.icon))
+        self.assertTrue(self.tray._menu_refresh_now.is_set())
 
         self.assertEqual(
             [
@@ -451,7 +492,7 @@ class TrayQuitPandratorTests(unittest.TestCase):
 
     def test_the_status_notifier_gets_the_synchronous_quit_action(self):
         captured = {}
-        application = mock.Mock()
+        application = mock.Mock(successor=None)
         with (
             mock.patch("pandrator_manager.tray.sys.platform", "linux"),
             mock.patch.dict(
@@ -479,7 +520,24 @@ class TrayQuitPandratorTests(unittest.TestCase):
             self.assertEqual(0, tray_main(["--workspace", "fixture-workspace"]))
 
         self.assertIs(application.quit_pandrator, captured["quit_pandrator"])
+        self.assertIs(application.quit_tray, captured["quit"])
         self.assertIsNot(application.quit_pandrator_async, captured["quit_pandrator"])
+
+    def test_an_update_and_quit_cannot_both_take_over_the_tray(self):
+        self.client.descriptor.manager_version = "1.0.0"
+        with (
+            mock.patch("pandrator_manager.tray.pending_handoffs", return_value=[]),
+            mock.patch("pandrator_manager.tray.newer_tray_command", return_value=("tray",)),
+            mock.patch.object(type(self.tray._newer_manager), "due", return_value=True),
+        ):
+            self.tray._look_for_newer_manager(mock.Mock(busy=False))
+            self.assertIsNotNone(self.tray.successor)
+            self.assertFalse(self.tray.quit_pandrator(self.icon))
+            self.client.quit_manager.assert_not_called()
+            self.tray.successor = None
+            self.assertTrue(self.tray.quit_pandrator(self.icon))
+            self.tray._look_for_newer_manager(mock.Mock(busy=False))
+            self.assertIsNone(self.tray.successor)
 
     def test_a_manager_that_cannot_be_found_asks_for_nothing_and_keeps_the_tray(self):
         self.discover.side_effect = ManagerUnavailable("Manager process is not running.")

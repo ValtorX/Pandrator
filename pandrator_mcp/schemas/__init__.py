@@ -10,11 +10,7 @@ from .accounts import (
 )
 from .audiobook import (
     AUDIOBOOK_INPUT_MODELS,
-    ApplySpeechSelectionInput,
-    ConfigureAudiobookInput,
-    GetAudiobookSetupInput,
     PreviewSpeechSegmentInput,
-    PreviewSpeechSelectionInput,
     SpeechSelectionDeliveryInput,
 )
 from .common import ToolEnvelope, ToolInput, WorkReference
@@ -43,7 +39,6 @@ from .e2e import (
     ElevenLabsVoiceSettingsInput,
     ImportLocalSourceInput,
     ListGenerationRunsInput,
-    PlanExportVariantInput,
     TtsCatalogInput,
     TtsCatalogRefreshInput,
 )
@@ -62,7 +57,6 @@ from .generation import (
     SelectTakeInput,
     SpeechPlanStatusInput,
     UpdateGenerationSegmentBatchItem,
-    UpdateGenerationSegmentInput,
     UpdateGenerationSegmentsInput,
 )
 from .generation_controls import (
@@ -198,7 +192,6 @@ from .sessions import (
     SubtitleStage,
     TrashSessionInput,
     UpdateSessionInput,
-    UpdateSessionSettingsInput,
 )
 from .sounds import SOUND_INPUT_MODELS
 from .source_cleaning_dispatch import (
@@ -278,13 +271,11 @@ from .voice_setup import (
 from .work import (
     CancelWorkInput,
     GetWorkInput,
-    GetWorkLogInput,
     ListWorkInput,
 )
 from .workflow import (
     DescribeParametersInput,
     ExecuteWorkflowPlanInput,
-    PlanOrchestratedWorkflowInput,
     PlanWorkflowInput,
 )
 from .workflow_controls import (
@@ -376,7 +367,6 @@ TOOL_INPUT_MODELS = (
     UpdateCatalogVoiceMetadataInput,
     ListWorkInput,
     GetWorkInput,
-    GetWorkLogInput,
     CreateSessionInput,
     RequestSubtitleEvidenceInput,
     CreateDispatchRunInput,
@@ -394,16 +384,13 @@ TOOL_INPUT_MODELS = (
     CancelTranscriptionInput,
     DeleteTranscriptionInput,
     ListGenerationRunsInput,
-    PlanExportVariantInput,
     TtsCatalogInput,
     TtsCatalogRefreshInput,
     UpdateSessionInput,
     AttachExistingSourceInput,
-    UpdateSessionSettingsInput,
     PatchSessionSettingsInput,
     DescribeParametersInput,
     PlanWorkflowInput,
-    PlanOrchestratedWorkflowInput,
     ExecuteWorkflowPlanInput,
     CancelWorkInput,
     ManagerDesiredComponentInput,
@@ -444,7 +431,6 @@ TOOL_INPUT_MODELS = (
     ReviseSpeechBlockPlanBatchInput,
     GenerateSpeechPlanInput,
     AdoptSubtitleSourceInput,
-    UpdateGenerationSegmentInput,
     UpdateGenerationSegmentsInput,
     SelectTakeInput,
     RegenerateSegmentsInput,
@@ -520,11 +506,7 @@ __all__ = [
     "PreviewSessionDeletionInput",
     "SESSION_PURGE_INPUT_MODELS",
     "UpdateSessionTrashPolicyInput",
-    "ConfigureAudiobookInput",
-    "GetAudiobookSetupInput",
     "PreviewSpeechSegmentInput",
-    "PreviewSpeechSelectionInput",
-    "ApplySpeechSelectionInput",
     "SpeechSelectionDeliveryInput",
     "AdoptPerformancePlanInput",
     "AnalysePerformancePlanInput",
@@ -585,7 +567,6 @@ __all__ = [
     "ImportSourceUrlInput",
     "GetSessionSettingsInput",
     "GetWorkInput",
-    "GetWorkLogInput",
     "GetWorkflowInput",
     "ImportSubtitlesInput",
     "InspectSourceCleaningDispatchExtractionInput",
@@ -636,8 +617,6 @@ __all__ = [
     "ProviderStatusInput",
     "PlanWorkflowInput",
     "PrepareMediaEditArguments",
-    "PlanOrchestratedWorkflowInput",
-    "PlanExportVariantInput",
     "RecommendNextStepsInput",
     "ProposeMediaEditArguments",
     "RequestSubtitleEvidenceInput",
@@ -685,11 +664,9 @@ __all__ = [
     "ToolEnvelope",
     "ToolInput",
     "UpdateGenerationSegmentBatchItem",
-    "UpdateGenerationSegmentInput",
     "UpdateGenerationSegmentsInput",
     "UpdateMediaEditArguments",
     "UpdateSessionInput",
-    "UpdateSessionSettingsInput",
     "PatchSessionSettingsInput",
     "TrashSessionInput",
     "RestoreSessionInput",

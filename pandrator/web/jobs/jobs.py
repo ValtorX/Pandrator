@@ -21,6 +21,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from pandrator.logic.job_failures import explain_job_failure
 from pandrator.logic.tts_service_identity import normalize_service_id
+from pandrator.runtime.service_logging import current_log_job
 from pandrator.runtime.windows_paths import explain_long_path_error
 
 from ..access.contracts import AccessDenied
@@ -222,11 +223,9 @@ class JobQueue:
         self,
         database: Database,
         secret_redactor: SecretRedactor | None = None,
-        on_event_committed: Callable[[], None] | None = None,
     ):
         self.database = database
         self.secret_redactor = secret_redactor or SecretRedactor(database)
-        self.on_event_committed = on_event_committed
         self.paused_runs = PausedRunReleases(
             database, self, lambda session, job_id: self._event(session, job_id, "job.progress")
         )
@@ -326,8 +325,6 @@ class JobQueue:
         event_payload = self.redact_diagnostic(event_payload)
         event = JobEvent(job_id=job_id, event_type=event_type, payload_json=event_payload)
         session.add(event)
-        if self.on_event_committed is not None:
-            self.database.after_commit(session, self.on_event_committed)
         return event
 
     @staticmethod
@@ -756,9 +753,9 @@ class JobQueue:
                     )
                 require_job_allowed_under_review_holds(session, session_id, kind, payload or {})
             # The flush has acquired the app SQLite writer transaction.  The
-            # manager guard must run before the queue event and return so a busy
-            # check raises into the caller's transaction and removes this job.
-            ensure_app_job_allowed(self.database.path)
+            # manager guard must run before the queue event and return so a
+            # refusal raises into the caller's transaction and removes this job.
+            ensure_app_job_allowed(self.database.path, job.kind, job.resource_keys_json)
             self._event(
                 session,
                 job.id,
@@ -1895,6 +1892,18 @@ class Worker:
         handler: JobHandler,
         lease_generation: int,
     ) -> None:
+        token = current_log_job.set(job.id)
+        try:
+            self._run_job(job, handler, lease_generation)
+        finally:
+            current_log_job.reset(token)
+
+    def _run_job(
+        self,
+        job: Job,
+        handler: JobHandler,
+        lease_generation: int,
+    ) -> None:
         held_lease: bool | None = None
         log_handler = JobLogHandler(
             self.queue,
@@ -1908,6 +1917,14 @@ class Worker:
             log_handler.addFilter(lambda _record: False)
         log_capture = ExitStack()
         log_capture.enter_context(capture_job_logs(log_handler))
+        # Identifiers only: a title or a text would be the person's own words.
+        about = f"kind={job.kind} project={job.session_id or job.project_id or '-'}"
+        started = time.monotonic()
+        logging.info("Job %s started: %s", job.id, about)
+
+        def log_end(result: str) -> None:
+            seconds = time.monotonic() - started
+            logging.info("Job %s ended: %s result=%s seconds=%.1f", job.id, about, result, seconds)
 
         def flush_terminal_logs() -> None:
             # A bounded drain outside the handler's writer, before terminal
@@ -1995,12 +2012,13 @@ class Worker:
                         finished = not heartbeat.lost.is_set()
             finally:
                 current_job_lease.reset(lease_token)
-            flush_terminal_logs()
             canceled = self.queue.should_cancel(
                 job.id,
                 self.worker_id,
                 lease_generation=lease_generation,
             )
+            log_end("canceled" if canceled else "succeeded" if finished else "lease_lost")
+            flush_terminal_logs()
             if canceled:
                 self._record_cancellation(job, lease_generation)
             elif not finished:
@@ -2033,9 +2051,11 @@ class Worker:
                     job.id,
                     safe_message,
                 )
+                log_end("canceled")
                 flush_terminal_logs()
                 self._record_cancellation(job, lease_generation)
             elif not heartbeat.lost.is_set():
+                log_end("waiting_for_storage")
                 flush_terminal_logs()
                 try:
                     detail = storage_wait_detail(error)
@@ -2061,6 +2081,7 @@ class Worker:
             else:
                 # The monitor gave the lease up; if it was not taken over, the
                 # job is still in this worker's name: end it, not wait for it.
+                log_end("lease_lost")
                 self._abandoned_leases.append((job.id, lease_generation))
         except Exception as error:
             safe_message = self.queue.secret_redactor.redact(error)
@@ -2081,7 +2102,15 @@ class Worker:
                     safe_message,
                 )
             else:
-                logging.error("Worker job %s failed: %s\n%s", job.id, safe_message, safe_trace)
+                logging.error(
+                    "Worker job %s failed: %s\n%s",
+                    job.id,
+                    safe_message,
+                    safe_trace,
+                    # The failure itself keeps the trace.
+                    extra={"job_message": f"Worker job {job.id} failed: {safe_message}"},
+                )
+            log_end("canceled" if canceled else "failed")
             flush_terminal_logs()
             if canceled:
                 self._record_cancellation(job, lease_generation)

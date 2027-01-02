@@ -680,6 +680,20 @@ def test_a_failed_request_is_shown_with_the_jobs_message(book):
     assert listed["proposals"] == []
     assert listed["proposal_set"]["status"] == "failed"
     assert "The provider refused the request." in listed["proposal_set"]["message"]
+    with book["services"]["database"].session() as session:
+        job = session.get(m.Job, queued.get_json()["job_id"])
+        job.error_message = "Provider at http://127.0.0.1:9999 refused the request."
+    assert "127.0.0.1" in preview(book)["proposal_set"]["message"]
+    with patch("pandrator.web.http_lifecycle.ApiGuards.caller_sees_the_host", return_value=False):
+        message = preview(book)["proposal_set"]["message"]
+        assert "127.0.0.1" not in message and "Ask again" in message
+        with patch(
+            "pandrator.web.plans.scene_break_routes.require_llm_provider",
+            side_effect=ValueError("Provider at http://127.0.0.1:9999 failed. Try again."),
+        ):
+            refused = ask(book)
+        assert refused.status_code == 422
+        assert b"127.0.0.1" not in refused.data and b"Try again" in refused.data
     # The job's message ends in a full stop before "Ask again", or says there was none.
     for given, shown in (
         ("The provider refused the request", "failed: The provider refused the request. Ask again"),

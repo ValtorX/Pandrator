@@ -377,7 +377,9 @@ class PausedRunReleases:
             with self._database.session() as session:
                 found = self.in_database(session)
             with self._lock:
-                self._waiting.update(found)
+                fresh = [run_id for run_id in found if run_id not in self._waiting]
+            # A different project's failed release must not delay a first attempt.
+            self.release(fresh)
         self.retry()
 
     def at_start(self) -> None:

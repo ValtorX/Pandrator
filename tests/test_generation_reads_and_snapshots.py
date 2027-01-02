@@ -1358,6 +1358,19 @@ def test_migration_0096_upgrade_backfill_downgrade_and_idempotency(tmp_path: Pat
             )
         conn.commit()
 
+    # A library from upstream can already hold packed run settings at this point.
+    from pandrator.web.db.packed_json import pack
+
+    reg_snap["provider_configs"] = {"note": "example " * 200}
+    packed = pack(reg_snap["provider_configs"])
+    assert "$packed" in packed
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "UPDATE generation_runs SET settings_snapshot_json = ? WHERE id = ?",
+            (json.dumps({**reg_snap, "provider_configs": packed}), run_reg),
+        )
+        conn.commit()
+
     # Upgrade to head, through 0096.
     command.upgrade(cfg, "head")
     with closing(sqlite3.connect(db_path)) as conn:

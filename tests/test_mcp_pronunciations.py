@@ -300,6 +300,79 @@ def test_application_client_rejects_non_finite_and_oversized_json():
     assert client.calls == []
 
 
+def _rows(count: int) -> list[dict]:
+    return [
+        {
+            "id": f"entry-{index}",
+            "source_form": "Imaoka",
+            "phonetic": "ee-mah",
+            "status": "reviewed",
+            "scope": "global",
+            "language": "en",
+            "backend": "*",
+            "revision": 1,
+        }
+        for index in range(count)
+    ]
+
+
+class _CursorApplication:
+    """An app that pages with a cursor: the cursor is the index of the next entry."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    def pronunciation_request(self, action, arguments):
+        self.calls.append(arguments)
+        start = int(arguments.get("cursor") or 0)
+        end = start + arguments["limit"]
+        return {
+            "items": self.rows[start:end],
+            "next_cursor": str(end) if end < len(self.rows) else None,
+        }
+
+
+class _OlderApplication:
+    """An app from before cursors: it answers at most the limit asked for."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    def pronunciation_request(self, action, arguments):
+        self.calls.append(arguments)
+        return {"items": self.rows[: arguments["limit"]]}
+
+
+def test_list_follows_the_cursor_of_a_newer_app_and_asks_an_older_one_for_one_more():
+    rows = _rows(5)
+    newer = _CursorApplication(rows)
+    runtime = SimpleNamespace(require_application=lambda: newer)
+    first = list_pronunciations(runtime, ListPronunciationsInput(limit=2)).result
+    assert [item["id"] for item in first["items"]] == ["entry-0", "entry-1"]
+    assert (first["truncated"], first["next_cursor"]) == (True, "2")
+    assert newer.calls[-1]["limit"] == 2
+    second = list_pronunciations(
+        runtime, ListPronunciationsInput(limit=2, cursor=first["next_cursor"])
+    ).result
+    assert [item["id"] for item in second["items"]] == ["entry-2", "entry-3"]
+    last = list_pronunciations(runtime, ListPronunciationsInput(limit=2, cursor="4")).result
+    assert (last["items"][0]["id"], last["truncated"], last["next_cursor"]) == (
+        "entry-4",
+        False,
+        None,
+    )
+
+    older = _OlderApplication(rows)
+    runtime = SimpleNamespace(require_application=lambda: older)
+    answer = list_pronunciations(runtime, ListPronunciationsInput(limit=2)).result
+    assert (len(answer["items"]), answer["truncated"]) == (2, True)
+    assert older.calls[-1]["limit"] == 3
+    with pytest.raises(ValueError, match="cursor"):
+        list_pronunciations(runtime, ListPronunciationsInput(limit=2, cursor="2"))
+
+
 def test_tools_project_safe_results_and_report_only_static_speech_effects():
     class Application:
         def __init__(self):
@@ -319,8 +392,17 @@ def test_tools_project_safe_results_and_report_only_static_speech_effects():
     assert listed.result == {
         "items": [
             {key: value for key, value in _entry().items() if key not in {"metadata", "api_key"}}
-        ]
+        ],
+        "truncated": False,
     }
+    # One more than asked for tells whether there are more.
+    assert application.calls[-1][1]["limit"] == 21
+    # A hundred that are all there are not called cut off.
+    for there, more in ((100, False), (101, True)):
+        application.pronunciation_request = lambda *_, there=there: {"items": [_entry()] * there}
+        answer = list_pronunciations(runtime, ListPronunciationsInput(limit=100)).result
+        assert (len(answer["items"]), answer["truncated"]) == (100, more)
+    del application.pronunciation_request
 
     created = create_pronunciation(
         runtime,
@@ -415,34 +497,30 @@ def test_registration_exposes_typed_signatures_annotations_and_response_mode():
         "pandrator_list_pronunciations": (
             "List pronunciation entries",
             "read",
-            "Find reusable respellings by text, language, scope and review status.",
         ),
         "pandrator_create_pronunciation": (
             "Create pronunciation entry",
             "revisioned-write",
-            "Edit the reusable pronunciation dictionary. Existing audio and manual speech overrides stay unchanged; re-run speech preparation, then refresh changed audio to apply it to existing recordings.",
         ),
         "pandrator_update_pronunciation": (
             "Update pronunciation entry",
             "revisioned-write",
-            "Edit the reusable pronunciation dictionary. Existing audio and manual speech overrides stay unchanged; re-run speech preparation, then refresh changed audio to apply it to existing recordings.",
         ),
         "pandrator_delete_pronunciation": (
             "Delete pronunciation entry",
             "destructive",
-            "Edit the reusable pronunciation dictionary. Existing audio and manual speech overrides stay unchanged; re-run speech preparation, then refresh changed audio to apply it to existing recordings.",
         ),
     }
     for name, (function, title, annotations) in registered.items():
-        expected_title, expected_annotations, expected_docstring = expected[name]
-        assert (title, annotations) == (expected_title, expected_annotations)
-        assert function.__doc__ == expected_docstring
+        assert (title, annotations) == expected[name]
         signature = inspect.signature(function)
         assert "values" not in signature.parameters
         assert signature.parameters["response_mode"].default == "standard"
         assert get_origin(signature.parameters["response_mode"].annotation) is Literal
 
     create_tool = registered["pandrator_create_pronunciation"][0]
+    # A new entry changes no recording by itself, so the way there is said.
+    assert "prepare the speech plan again" in create_tool.__doc__
     session_id_annotation = inspect.signature(create_tool).parameters["session_id"].annotation
     assert get_origin(session_id_annotation) is Annotated
     assert get_args(session_id_annotation)[0] == str | None

@@ -125,6 +125,14 @@ Windows through the current user's Run key, including paths with spaces or
 non-ASCII letters. The Manager updates an older login unit by itself when it
 starts.
 
+Where the desktop uses systemd, a Manager that the tray icon starts runs in a
+scope of its own, `pandrator-manager-….scope`. Stopping or restarting the icon's
+service then leaves Pandrator and its work alone. **Quit tray** in the icon's menu
+does what it always did: with a systemd older than 250, as in Ubuntu 22.04, it
+ends all of it, and with a later one all of it goes on. Logging out ends all of
+it. If systemd opens no scope, the log of the icon says so, and the icon's service
+and the Manager end together.
+
 ## Headless Linux
 
 Pass the workspace explicitly and prevent browser launch:
@@ -153,6 +161,8 @@ You do not need every engine:
   diarization.
 - Add an LLM or translation provider only when you want its language work.
 - Add **RVC** only when you want speech-to-speech voice conversion.
+- Add **Text recognition** when you have PDFs whose pages are pictures. It needs
+  about 630 MB.
 
 See [providers and voices](../guides/providers-and-voices.md) before choosing a
 larger local model.

@@ -443,10 +443,9 @@ def materialize_subtitle_generation_plan(
             publication_session, context.database, session_id, previous_revision_id, revision_id
         )
     if revision_id != previous_revision_id:
-        destination = (
-            context._operation_dir(session_id, "speech-blocks")
-            / f"{source_path.stem}-speech-blocks.json"
-        )
+        # The directory already identifies the operation. Copying a dispatch
+        # filename here can exceed the Windows path limit before the first take.
+        destination = context._operation_dir(session_id, "speech-blocks") / "speech-blocks.json"
         destination.write_text(
             json.dumps(records, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",

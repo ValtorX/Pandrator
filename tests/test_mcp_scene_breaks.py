@@ -27,7 +27,6 @@ from pandrator_mcp.errors import PandratorMcpError
 from pandrator_mcp.schemas.generation import (
     ListGenerationSegmentsInput,
     UpdateGenerationSegmentBatchItem,
-    UpdateGenerationSegmentInput,
     UpdateGenerationSegmentsInput,
 )
 from pandrator_mcp.schemas.scene_breaks import (
@@ -35,7 +34,7 @@ from pandrator_mcp.schemas.scene_breaks import (
     PreviewSceneBreaksInput,
     ProposeSceneBreaksInput,
 )
-from pandrator_mcp.tools.generation import update_generation_segment, update_generation_segments
+from pandrator_mcp.tools.generation import update_generation_segments
 from pandrator_mcp.tools.scene_breaks import (
     mark_scene_breaks,
     preview_scene_breaks,
@@ -182,20 +181,26 @@ def test_tools_preview_and_mark_as_the_routes_do_and_the_segment_tools_clear(boo
     assert after_preview.result["counts"]["to_mark"] == 0
     assert after_preview.next_actions == []
 
-    # The single segment tool clears a break; the batch tool clears a heading.
+    # Clear a break and a heading in separate edits.
     break_id, heading_id = book["segment_ids"][4], book["segment_ids"][5]
-    cleared = update_generation_segment(
+    cleared = update_generation_segments(
         runtime,
-        UpdateGenerationSegmentInput(
-            session_id=book["session_id"],
-            segment_id=break_id,
-            expected_revision=_block(book, break_id).revision,
-            idempotency_key=str(uuid.uuid4()),
-            scene_break_after=False,
+        UpdateGenerationSegmentsInput.model_validate(
+            {
+                "session_id": book["session_id"],
+                "idempotency_key": str(uuid.uuid4()),
+                "updates": [
+                    {
+                        "id": break_id,
+                        "revision": _block(book, break_id).revision,
+                        "changes": {"scene_break_after": False},
+                    }
+                ],
+            }
         ),
     )
-    assert cleared.result["id"] == break_id
-    assert cleared.result["scene_break_after"] is False
+    assert cleared.result["items"][0]["id"] == break_id
+    assert cleared.result["items"][0]["scene_break_after"] is False
     assert not cleared.warnings
     batch = update_generation_segments(
         runtime,
@@ -229,15 +234,21 @@ def test_tools_preview_and_mark_as_the_routes_do_and_the_segment_tools_clear(boo
     assert marks[break_id] == {"scene_break_after": False}
     assert marks[heading_id] == {"scene_heading": False}
 
-    # The single tool sets a mark in place again.
-    update_generation_segment(
+    # The same tool sets a mark in place again.
+    update_generation_segments(
         runtime,
-        UpdateGenerationSegmentInput(
-            session_id=book["session_id"],
-            segment_id=break_id,
-            expected_revision=_block(book, break_id).revision,
-            idempotency_key=str(uuid.uuid4()),
-            scene_break_after=True,
+        UpdateGenerationSegmentsInput.model_validate(
+            {
+                "session_id": book["session_id"],
+                "idempotency_key": str(uuid.uuid4()),
+                "updates": [
+                    {
+                        "id": break_id,
+                        "revision": _block(book, break_id).revision,
+                        "changes": {"scene_break_after": True},
+                    }
+                ],
+            }
         ),
     )
     assert _marks(book)[break_id] == {"scene_break_after": True}
@@ -461,23 +472,11 @@ def test_tools_send_the_marks():
     sent: list[tuple[str, Any]] = []
 
     class Recording:
-        def update_generation_segment(self, segment_id, **kwargs):
-            sent.append(("single", kwargs["changes"]))
-            return {"id": segment_id, "revision": 2}
-
         def update_generation_segments(self, session_id, **kwargs):
             sent.append(("batch", kwargs["updates"]))
             return {"items": []}
 
     runtime = _runtime(Recording())
-    base = {
-        "session_id": "session-1",
-        "segment_id": "segment-1",
-        "expected_revision": 1,
-        "idempotency_key": "scene-mark:1",
-    }
-    update_generation_segment(runtime, UpdateGenerationSegmentInput(**base, scene_break_after=True))
-    update_generation_segment(runtime, UpdateGenerationSegmentInput(**base, scene_heading=False))
     update_generation_segments(
         runtime,
         UpdateGenerationSegmentsInput.model_validate(
@@ -496,8 +495,6 @@ def test_tools_send_the_marks():
         ),
     )
     assert sent == [
-        ("single", {"scene_break_after": True}),
-        ("single", {"scene_heading": False}),
         (
             "batch",
             [
@@ -555,29 +552,25 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
     assert {"proposal_job_id", "accepted_proposals", "skip_openings"} <= set(
         mark_tool.input_schema["properties"]
     )
-    Draft202012Validator(propose_tool.input_schema).validate(
-        {"session_id": "s", "idempotency_key": "propose:1234", "first_chapter": None}
+    request = {"session_id": "s", "idempotency_key": "propose:1234"}
+    validator = Draft202012Validator(propose_tool.input_schema)
+    validator.validate(request)
+    validator.validate({**request, "first_chapter": 1})
+    with pytest.raises(JsonSchemaValidationError):
+        validator.validate({**request, "first_chapter": 0})
+    assert (
+        ProposeSceneBreaksInput.model_validate({**request, "first_chapter": None}).first_chapter
+        is None
     )
-    single = tools["pandrator_update_generation_segment"].input_schema
+    assert "pandrator_update_generation_segment" not in tools
     batch = tools["pandrator_update_generation_segments"].input_schema
     for schema in (
         preview_tool.input_schema,
         propose_tool.input_schema,
         mark_tool.input_schema,
-        single,
         batch,
     ):
         Draft202012Validator.check_schema(schema)
-    assert {"scene_break_after", "scene_heading"} <= set(single["properties"])
-    base = {
-        "session_id": "session-1",
-        "segment_id": "segment-1",
-        "expected_revision": 1,
-        "idempotency_key": "scene-mark:1",
-    }
-    Draft202012Validator(single).validate({**base, "scene_break_after": False})
-    with pytest.raises(JsonSchemaValidationError):
-        Draft202012Validator(single).validate({**base, "scene_heading": "yes"})
 
     def batch_call(changes):
         return {
@@ -587,6 +580,9 @@ def test_mcp_lists_the_scene_break_tools_and_the_mark_fields():
         }
 
     Draft202012Validator(batch).validate(batch_call({"scene_heading": True}))
+    Draft202012Validator(batch).validate(batch_call({"scene_break_after": False}))
+    with pytest.raises(JsonSchemaValidationError):
+        Draft202012Validator(batch).validate(batch_call({"scene_heading": "yes"}))
     with pytest.raises(JsonSchemaValidationError):
         Draft202012Validator(batch).validate(batch_call({"scene_break_after": None}))
     assert "scene_break_after" in tools["pandrator_update_generation_segments"].description
@@ -837,35 +833,18 @@ def test_registered_mcp_wrappers_forward_mark_and_segment_scene_mark_calls():
                 "marks": [],
             }
 
-        def update_generation_segment(
-            self,
-            segment_id: str,
-            changes: dict[str, Any],
-            *,
-            expected_revision: int,
-            idempotency_key: str,
-        ) -> dict[str, Any]:
+        def update_generation_segments(self, session_id, *, updates, idempotency_key):
             calls.append(
                 (
                     "update",
                     {
-                        "segment_id": segment_id,
-                        "changes": changes,
-                        "expected_revision": expected_revision,
+                        "session_id": session_id,
+                        "updates": updates,
                         "idempotency_key": idempotency_key,
                     },
                 )
             )
-            return {
-                "segment": {
-                    "id": segment_id,
-                    "ordinal": 4,
-                    "revision": expected_revision + 1,
-                    "scene_break_after": changes.get("scene_break_after", False),
-                    "scene_heading": changes.get("scene_heading", False),
-                },
-                "plan_revision_id": "rev-1",
-            }
+            return {"items": [{"id": updates[0]["id"], "revision": 3, **updates[0]["changes"]}]}
 
     async def invoke():
         runtime = _runtime(RecordingApp())
@@ -889,13 +868,13 @@ def test_registered_mcp_wrappers_forward_mark_and_segment_scene_mark_calls():
                 },
             )
             await client.call_tool(
-                "pandrator_update_generation_segment",
+                "pandrator_update_generation_segments",
                 {
                     "session_id": "session-1",
-                    "segment_id": "seg-4",
-                    "expected_revision": 2,
+                    "updates": [
+                        {"id": "seg-4", "revision": 2, "changes": {"scene_break_after": False}}
+                    ],
                     "idempotency_key": "wrapper-seg-1",
-                    "scene_break_after": False,
                 },
             )
 
@@ -926,9 +905,10 @@ def test_registered_mcp_wrappers_forward_mark_and_segment_scene_mark_calls():
         (
             "update",
             {
-                "segment_id": "seg-4",
-                "changes": {"scene_break_after": False},
-                "expected_revision": 2,
+                "session_id": "session-1",
+                "updates": [
+                    {"id": "seg-4", "revision": 2, "changes": {"scene_break_after": False}}
+                ],
                 "idempotency_key": "wrapper-seg-1",
             },
         ),

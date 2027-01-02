@@ -27,10 +27,10 @@ from .dispatch.source_cleaning_dispatch import SourceCleaningDispatchRunService
 from .dispatch.speech_optimization_dispatch import SpeechOptimizationDispatchRunService
 from .exports.output_assembly import OutputAssemblyService
 from .generation.generation_service import GenerationService
+from .http.change_feed import ChangeFeed
 from .http.idempotency import IdempotencyService
 from .identity import ApplicationIdentityService
 from .jobs.agent_run_commands import AgentRunCommands
-from .jobs.event_broadcaster import EventBroadcaster
 from .jobs.jobs import JobQueue, noop_handler
 from .jobs.work import WorkService
 from .legacy_migration import import_legacy_data
@@ -83,7 +83,7 @@ class ApplicationServices:
     jobs: JobQueue
     quick_transcriptions: QuickTranscriptionService
     work: WorkService
-    event_broadcaster: EventBroadcaster
+    changes: ChangeFeed
     identity: ApplicationIdentityService
     sessions: SessionService
     session_forks: SessionForkService
@@ -182,9 +182,6 @@ class ApplicationServices:
             jobs = JobQueue(database, secret_redactor=redactor)
             quick_transcriptions = QuickTranscriptionService(database, paths, jobs)
             work = WorkService(jobs, redactor)
-            event_broadcaster = EventBroadcaster(database, work)
-            jobs.on_event_committed = event_broadcaster.notify
-            cleanup.callback(event_broadcaster.close)
             identity = ApplicationIdentityService(
                 database,
                 public_origin=public_origin,
@@ -316,7 +313,7 @@ class ApplicationServices:
                 idempotency=idempotency,
                 jobs=jobs,
                 work=work,
-                event_broadcaster=event_broadcaster,
+                changes=ChangeFeed(),
                 quick_transcriptions=quick_transcriptions,
                 identity=identity,
                 sessions=sessions,
@@ -380,7 +377,7 @@ class ApplicationServices:
                 "Cannot retire application resources while maintenance is still active."
             )
         try:
-            self.event_broadcaster.close()
+            self.tts_catalogue.close()
         finally:
             try:
                 self.tts_providers.close()
@@ -411,7 +408,6 @@ class ApplicationServices:
             "jobs": self.jobs,
             "quick_transcriptions": self.quick_transcriptions,
             "work": self.work,
-            "event_broadcaster": self.event_broadcaster,
             "identity": self.identity,
             "sessions": self.sessions,
             "session_forks": self.session_forks,

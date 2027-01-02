@@ -7,7 +7,9 @@ import json
 import secrets
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from inspect import signature
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -53,7 +55,9 @@ from ..jobs.jobs import JobQueue
 from ..jobs.review_holds import require_no_live_review_holds
 from ..settings.source_narration_settings import validate_source_narration_settings
 from ..settings.workspace_settings import WorkspaceSettingsService
+from ..sources.workflow_source_cleaning import why_empty
 from .dispatch import DispatchError
+from .dispatch_conflicts import end_changed_run, fail_run, why_it_ended
 
 _PHASE_ALLOWED_OPERATIONS: dict[str, tuple[str, ...]] = {
     "metadata": ("set_metadata",),
@@ -98,6 +102,11 @@ _INSPECTION_ACTIONS = frozenset(
     }
 )
 _MAX_INSPECTION_COMMANDS = 25
+#: What each action can be told, as its tool declares it.
+_INSPECTION_ARGUMENTS = {
+    action: tuple(signature(getattr(source_cleaning.SourceCleaningTools, action)).parameters)[1:]
+    for action in sorted(_INSPECTION_ACTIONS)
+}
 
 
 _Result = TypeVar("_Result")
@@ -228,6 +237,22 @@ def _validated_inspection_command(
             422,
         )
     return {"action": action, "arguments": arguments}
+
+
+def _ignored_arguments(command: dict[str, Any]) -> list[dict[str, Any]]:
+    """Names that an action does not know: what was asked for with them did not happen."""
+
+    commands = command["arguments"]["commands"] if command["action"] == "batch" else [command]
+    ignored = []
+    for item in commands:
+        accepted = _INSPECTION_ARGUMENTS[str(item["action"]).strip()]
+        given = item.get("arguments")
+        unknown = sorted(set(given) - set(accepted)) if isinstance(given, dict) else []
+        if unknown:
+            ignored.append(
+                {"action": item["action"], "ignored": unknown, "accepted": list(accepted)}
+            )
+    return ignored
 
 
 def _proposal(
@@ -422,6 +447,10 @@ def _build_phase_packets(
         block_id = str(item.get("block_id") or "")
         if not block_id or block_id in existing_chapter_ids:
             continue
+        if document.source_type == "epub_cleaned_text" and (
+            item.get("chapter_evidence") == "numbered_heading"
+        ):
+            continue  # Shown as evidence; the rules that clean an EPUB did not mark it.
         operation = {
             "op": "mark_chapter",
             "block_id": block_id,
@@ -621,7 +650,6 @@ class SourceCleaningDispatchRunService:
                     "role": attachment.role,
                     "is_current": bool(attachment.is_current),
                     "attachment_revision": int(attachment.revision),
-                    "asset_revision": int(asset.revision),
                     "asset_state": asset.state,
                     "asset_content_hash": asset.content_hash,
                 }
@@ -925,9 +953,8 @@ class SourceCleaningDispatchRunService:
         session.flush()
         return self._run_payload(run)
 
-    def _verify_pinned_source(
-        self, session: Session, run: SourceCleaningDispatchRun
-    ) -> tuple[Artifact, Path]:
+    @staticmethod
+    def _pinned_source(session: Session, run: SourceCleaningDispatchRun) -> Artifact:
         _require_source_input_access(session, run.session_id, run.source_artifact_id)
         source = session.get(Artifact, run.source_artifact_id)
         if source is None or source.state == "deleted":
@@ -938,6 +965,12 @@ class SourceCleaningDispatchRunService:
                 "The pinned source state or hash changed while this run was active.",
                 409,
             )
+        return source
+
+    def _verify_pinned_source(
+        self, session: Session, run: SourceCleaningDispatchRun
+    ) -> tuple[Artifact, Path]:
+        source = self._pinned_source(session, run)
         try:
             path = self.artifacts.paths.managed_path(source.relative_path)
             if sha256_file(path) != run.source_content_hash:
@@ -1007,6 +1040,7 @@ class SourceCleaningDispatchRunService:
                     ),
                     artifact_dir=str(dispatch_dir / "pdf-ingestion"),
                     progress_callback=lambda message: checked_progress(0.25, str(message)),
+                    stop_event=cancel_event,
                 )
                 baseline_text = document.plain_text()
                 deterministic_operations = source_cleaning.propose_deterministic_operations(
@@ -1048,6 +1082,12 @@ class SourceCleaningDispatchRunService:
                     list(extraction_result.left_out), baseline_text, document.blocks
                 )
             document.filename = _source_name(_source)
+            if not baseline_text.strip():
+                raise DispatchError(
+                    "source_has_no_text",
+                    why_empty(document.filename, baseline_text, document),
+                    422,
+                )
             if cancel_event.is_set():
                 self._mark_preparation_cancelled(run_id)
                 return {"run_id": run_id, "status": "cancelled"}
@@ -1154,6 +1194,9 @@ class SourceCleaningDispatchRunService:
                 payload = self._run_payload(run)
             progress(1.0, "Passive source-cleaning batches are ready")
             return payload
+        except InterruptedError:
+            self._mark_preparation_cancelled(run_id)
+            return {"run_id": run_id, "status": "cancelled"}
         except Exception as error:
             self._mark_preparation_failed(run_id, error)
             raise
@@ -1262,6 +1305,17 @@ class SourceCleaningDispatchRunService:
                             else []
                         ),
                     ],
+                    "arguments": {
+                        "batch": f"commands: up to {_MAX_INSPECTION_COMMANDS} of "
+                        '{"action": ..., "arguments": {...}}',
+                        **{
+                            action: ", ".join(names)
+                            for action, names in _INSPECTION_ARGUMENTS.items()
+                        },
+                    },
+                    "scope": "object: any of href, page, start_line, end_line, block_ids",
+                    "selector": "object: any of href, tag, element_id, class, role, "
+                    "text_regex, start_line, end_line",
                     "guidance": (
                         "Initial candidates are hints. Browse, search, inspect context "
                         "or structure, and batch independent lookups when more evidence "
@@ -1302,6 +1356,9 @@ class SourceCleaningDispatchRunService:
             )
             if run is not None and batch is not None and not _has_packet(batch):
                 self._try_ahead(lambda: self._phase_packet(session, run, batch.phase, ahead))
+            elif run is not None and run.status == "finalizing":
+                operations, _rejected = self._completed_operations(session, run_id)
+                self._try_ahead(lambda: self._cleaned(session, run, operations, ahead))
         return ahead
 
     @staticmethod
@@ -1342,16 +1399,22 @@ class SourceCleaningDispatchRunService:
         replayed = next((item for item in batches if item.claim_key == claim_key), None)
         if replayed is not None and (
             replayed.status == "completed"
-            or (replayed.status == "leased" and _active_lease(replayed.lease_expires_at, now))
+            or (
+                replayed.status == "leased"
+                and run.status not in _TERMINAL_STATUSES
+                and _active_lease(replayed.lease_expires_at, now)
+            )
         ):
             return self._claim_response(run, replayed)
         if run.status in _TERMINAL_STATUSES:
             require_active_editing_run(run, "source-cleaning")
-            raise DispatchError(
-                "run_not_claimable",
-                "Source-cleaning dispatch run is no longer claimable.",
-                409,
-            )
+            raise DispatchError("run_not_claimable", why_it_ended(run), 409)
+        if run.status == "finalizing":
+            # Every phase is accepted, only the result was not written.
+            require_no_live_review_holds(session, run.session_id)
+            self._retry_finalize(session, run, ahead or WorkedOutAhead())
+            return self._submit_payload(run, batches[-1])
+        end_changed_run(session, run, lambda: self._check_unchanged(session, run))
         for item in batches:
             if item.status == "leased" and _expired_lease(item.lease_expires_at, now):
                 item.status = "ready"
@@ -1631,6 +1694,7 @@ class SourceCleaningDispatchRunService:
             "source_only_block_ids": sorted(source_only_ids),
             "valid_block_id_count": len(valid_ids),
             "lease_expires_at": _iso(batch.lease_expires_at),
+            **({"ignored_arguments": ignored} if (ignored := _ignored_arguments(command)) else {}),
         }
 
     @staticmethod
@@ -1893,7 +1957,7 @@ class SourceCleaningDispatchRunService:
                 trusted_operations=len(trusted),
             ),
         )
-        for skipped in source_cleaning.oversized_deletions(result):
+        for skipped in source_cleaning.oversized_operations(result):
             message = f"Refused: {skipped['reason']}."
             details = {"operation": skipped.get("operation")}
             position = int(skipped["index"]) - len(trusted) - 1
@@ -1997,6 +2061,9 @@ class SourceCleaningDispatchRunService:
             raise DispatchError(
                 "lease_expired", "The dispatch lease has expired.", 409, retryable=True
             )
+        if run.completed_batch_count + 1 < run.batch_count:
+            # The last phase is accepted first: its check is the one that ends the run.
+            end_changed_run(session, run, lambda: self._check_unchanged(session, run))
         normalized = self._normalize_submission(session, batch, result, ahead)
         batch.status = "completed"
         batch.normalized_output_json = normalized
@@ -2162,14 +2229,10 @@ class SourceCleaningDispatchRunService:
         except AccessDenied:
             raise
         except DispatchError as error:
-            run.status = "failed"
-            run.error_code = error.code
-            run.error_message = str(error)[:2000]
-            run.updated_at = utcnow()
             details = dict(error.details) if isinstance(error.details, dict) else {}
             details.update({"batch_accepted": True, "run_id": run.id})
             error.details = details
-            session.flush()
+            fail_run(session, run, error)
             raise
         except (OSError, RuntimeError, SQLAlchemyError, TypeError, ValueError) as error:
             run.status = "finalizing"
@@ -2227,22 +2290,19 @@ class SourceCleaningDispatchRunService:
             ["cleaned", run.index_artifact_id, operations, choices, remove_footnotes], work
         )
 
-    def _materialize(
-        self, session: Session, run: SourceCleaningDispatchRun, ahead: WorkedOutAhead
-    ) -> None:
-        require_no_live_review_holds(session, run.session_id)
-        current_snapshot = self._selection_snapshot(
-            session,
-            run.session_id,
-            run.source_artifact_id,
-        )
-        if current_snapshot != dict(run.selection_snapshot_json or {}):
+    def _check_unchanged(self, session: Session, run: SourceCleaningDispatchRun) -> None:
+        """That the book, and what is chosen in the project, are those the run began with."""
+        began_with = deepcopy(run.selection_snapshot_json or {})
+        for attachment in began_with.get("source_attachments") or []:
+            # Runs before 0.23.2 kept it. It grows also when the book gets another name.
+            attachment.pop("asset_revision", None)
+        if self._selection_snapshot(session, run.session_id, run.source_artifact_id) != began_with:
             raise DispatchError(
                 "finalization_conflict",
                 "The clean-source selection changed while this run was active.",
                 409,
             )
-        source, _path = self._verify_pinned_source(session, run)
+        self._pinned_source(session, run)
         current_head = session.scalar(
             select(Artifact)
             .where(
@@ -2258,6 +2318,13 @@ class SourceCleaningDispatchRunService:
                 "A newer cleaned source already exists for this project.",
                 409,
             )
+
+    def _materialize(
+        self, session: Session, run: SourceCleaningDispatchRun, ahead: WorkedOutAhead
+    ) -> None:
+        require_no_live_review_holds(session, run.session_id)
+        self._check_unchanged(session, run)
+        source, _path = self._verify_pinned_source(session, run)
         batches = list(
             session.scalars(
                 select(SourceCleaningDispatchBatch)

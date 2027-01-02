@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import html
 import logging
@@ -16,7 +17,6 @@ from urllib.parse import urlsplit
 
 from flask import (
     Flask,
-    Response,
     g,
     jsonify,
     make_response,
@@ -33,6 +33,7 @@ from .._version import __version__
 from ..application import ManagerApplication
 from ..application_runtime import ApplicationRuntime
 from ..application_work import WAIT_SECONDS, concerns_pandrator
+from ..assistant_bridge import launcher_missing, stdio_entry, stdio_unavailable
 from ..auth import (
     ManagerAutomationRateLimiter,
     ManagerAutomationService,
@@ -48,18 +49,18 @@ from ..diagnostics import build_diagnostic_bundle
 from ..errors import ConflictError, ManagerError, NotFoundError
 from ..measurements import header as measurements_header
 from ..model_maintenance import application_activity
-from ..models import API_VERSION
-from ..network import (
-    EndpointExposure,
-)
+from ..models import API_VERSION, OperationKind, OperationPlan
+from ..network import LOCAL_HOST_NAMES, EndpointExposure
 from ..planning import PlannerValidationError
 from ..runtime_specs import (
     PANDRATOR_API_SERVICE,
     PANDRATOR_MCP_SERVICE,
     PANDRATOR_SERVICE_STOP_ORDER,
     PANDRATOR_WORKER_SERVICES,
+    runtime_python,
 )
 from ..supervisor import READ_WAIT_SECONDS, ProcessSupervisor
+from .consent import SCOPE_WORDS, consent_page, duration_words
 from .openapi import build_openapi
 from .schemas import (
     ApplicationNetworkRequest,
@@ -79,6 +80,9 @@ from .schemas import (
 RECOVERY_COOKIE = "pandrator_manager_session"
 
 
+logger = logging.getLogger(__name__)
+
+
 def _scoped_recovery_cookie_name(
     security_context: str,
 ) -> str:
@@ -90,6 +94,37 @@ def _host_name(value: str) -> str:
         return str(urlsplit(f"//{value}").hostname or "")
     except ValueError:
         return ""
+
+
+def _accepted_origins(exposure: EndpointExposure) -> tuple[str, ...]:
+    """Where a page of this Manager can come from, for a request to an accepted host.
+
+    It is the public address, or the very host that was asked for: a trusted
+    name, or a local one when the browser is on this computer. Behind an HTTPS
+    proxy only the browser on this computer comes without HTTPS.
+    """
+
+    public = (str(exposure.public_url),) if exposure.public_url else ()
+    name, scheme = _host_name(request.host).lower().rstrip("."), request.scheme
+    if name in LOCAL_HOST_NAMES:
+        if not is_loopback(request.remote_addr):
+            return public
+    elif exposure.secure_cookies:
+        scheme = "https"
+    return public if name == exposure.public_hostname else (*public, f"{scheme}://{request.host}")
+
+
+def _same_origin(origin: str, accepted: str) -> bool:
+    try:
+        first, second = urlsplit(origin), urlsplit(accepted)
+        return (
+            first.scheme in {"http", "https"}
+            and first.scheme == second.scheme
+            and first.hostname == second.hostname
+            and first.port == second.port
+        )
+    except ValueError:
+        return False
 
 
 def _accepted_language(value: str | None) -> str | None:
@@ -181,6 +216,7 @@ def create_api(
         exposure=application_exposure or EndpointExposure(port=8097),
         environment=application_environment,
         shutdown_event=api_shutdown,
+        exclusive=mutation_lock,
     )
     application.planner.running_work = application_runtime.work.items
     # Keys of requests to stop something that have no answer yet.
@@ -201,6 +237,7 @@ def create_api(
         "status",
         "computer",
         "updates",
+        "assistant_command",
         "inventory",
         "capabilities",
         "components",
@@ -221,7 +258,6 @@ def create_api(
     automation_plan_endpoints = {
         "plans",
         "release_plans",
-        "uninstall_plans",
         "retry_operation",
         "start_library_check",
     }
@@ -250,6 +286,19 @@ def create_api(
         if endpoint in automation_mutate_endpoints:
             return "manager.mutate"
         return None
+
+    def refuse_uninstalling_by_clients(plan: OperationPlan) -> None:
+        """Whoever planned it, only a person starts an uninstallation, by whatever name."""
+
+        principal = getattr(g, "manager_automation_principal", None)
+        program = plan.desired.get("pandrator")
+        goes = plan.kind is OperationKind.UNINSTALL or (program is not None and not program.present)
+        if principal is not None and goes:
+            raise ManagerError(
+                "automation_route_denied",
+                "Pandrator is uninstalled by a person, in the Manager.",
+                http_status=403,
+            )
 
     def session_policy() -> dict:
         return {
@@ -312,7 +361,9 @@ def create_api(
         if application.instance_id:
             response.headers["X-Pandrator-Manager-Instance"] = application.instance_id
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
+        # A page may set its own: without any referrer a browser does not say where a form
+        # comes from, and the check of the origin refuses it.
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=()"
         response.headers["Content-Security-Policy"] = (
@@ -336,7 +387,15 @@ def create_api(
             "manager_automation_principal",
             None,
         )
-        if isinstance(principal, dict):
+        if isinstance(principal, dict) and request.method == "GET" and response.status_code < 400:
+            # The activity shows what was done; what was looked at is in the log.
+            logger.info(
+                "Client %s read %s: %d",
+                str(principal.get("client_id") or "")[:80],
+                request.path[:300],
+                response.status_code,
+            )
+        elif isinstance(principal, dict):
             application.context.event_sink.emit(
                 "automation.request",
                 {
@@ -481,25 +540,11 @@ def create_api(
         if host not in selected_manager_exposure.allowed_hosts:
             return jsonify(error={"code": "invalid_host"}), 400
         origin = request.headers.get("Origin")
-        if origin:
-            parsed_origin = urlsplit(origin)
-            expected_origin = (
-                selected_manager_exposure.public_url
-                if selected_manager_exposure.remote_enabled
-                else f"{request.scheme}://{request.host}"
-            )
-            parsed_expected = urlsplit(str(expected_origin))
-            try:
-                invalid_origin = (
-                    parsed_origin.scheme not in {"http", "https"}
-                    or parsed_origin.scheme != parsed_expected.scheme
-                    or parsed_origin.hostname != parsed_expected.hostname
-                    or parsed_origin.port != parsed_expected.port
-                )
-            except ValueError:
-                invalid_origin = True
-            if invalid_origin:
-                return jsonify(error={"code": "invalid_origin"}), 403
+        if origin and not any(
+            _same_origin(origin, accepted)
+            for accepted in _accepted_origins(selected_manager_exposure)
+        ):
+            return jsonify(error={"code": "invalid_origin"}), 403
 
         public = {
             "health",
@@ -577,7 +622,16 @@ def create_api(
                 )
             return None
         if not bearer_valid and not session_valid:
-            response = jsonify(error={"code": "authentication_required"})
+            response = (
+                consent_page(
+                    "Sign in to the Manager first",
+                    "<p>Run <code>pandrator-manager open --recovery</code> on the computer where Pandrator is "
+                    "installed and open the link it prints in this browser. Then open the address "
+                    "that brought you here again.</p>",
+                )
+                if request.endpoint == "automation_authorize" and request.method == "GET"
+                else jsonify(error={"code": "authentication_required"})
+            )
             if scoped_cookie_present and selected_session is None:
                 clear_session_cookie(response)
             return response, 401
@@ -693,38 +747,27 @@ def create_api(
                     400,
                 )
             selected_session = g.recovery_session
-            return Response(
+            allowed = "".join(f"<li>{SCOPE_WORDS[scope]}</li>" for scope in pending.scopes)
+            return consent_page(
+                "Let this assistant manage Pandrator?",
                 (
-                    '<!doctype html><html lang="en"><head>'
-                    '<meta charset="utf-8"><meta name="viewport" '
-                    'content="width=device-width,initial-scale=1">'
-                    "<title>Authorize Pandrator recovery agent</title>"
-                    '<link rel="stylesheet" href="/recovery/styles.css">'
-                    '</head><body><main><section class="panel">'
-                    '<p class="eyebrow">Agent access</p>'
-                    "<h1>Authorize recovery access?</h1>"
-                    f"<p><strong>{html.escape(pending.client_name)}</strong> "
-                    "is requesting a separate, expiring Manager credential.</p>"
-                    "<dl>"
-                    f"<dt>Subject</dt><dd>{html.escape(pending.subject)}</dd>"
-                    f"<dt>Application</dt><dd>{html.escape(pending.canonical_application_origin)}</dd>"
-                    f"<dt>Recovery endpoint</dt><dd>{html.escape(pending.canonical_recovery_origin)}</dd>"
-                    f"<dt>Scopes</dt><dd>{html.escape(', '.join(pending.scopes))}</dd>"
-                    f"<dt>Expires in</dt><dd>{pending.expires_in_seconds // 3600} hours</dd>"
-                    "</dl><p>This credential cannot change network settings, "
-                    "read arbitrary files, reveal the permanent Manager "
-                    "credential, or bypass exact operation plans.</p>"
+                    f"<p><strong>{html.escape(pending.client_name)}</strong> asks for access to "
+                    f"the Manager at {html.escape(pending.canonical_recovery_origin)}, as the "
+                    f"account {html.escape(pending.subject)} of "
+                    f"{html.escape(pending.canonical_application_origin)}. For "
+                    f"{duration_words(pending.expires_in_seconds)} it could:</p>"
+                    f"<ul>{allowed}</ul>"
+                    "<p>It cannot uninstall Pandrator, delete your projects, change who can reach "
+                    "Pandrator over the network, or read your files. To end its access sooner, run "
+                    "<code>pandrator-manager automation-client revoke</code>.</p>"
                     '<form method="post" action="/v1/automation/authorize">'
                     f'<input type="hidden" name="authorization_nonce" value="{html.escape(pending.nonce)}">'
                     f'<input type="hidden" name="csrf_token" value="{html.escape(selected_session.csrf_token)}">'
                     '<button class="button primary" name="decision" '
-                    'value="approve" type="submit">Authorize</button> '
+                    'value="approve" type="submit">Allow</button> '
                     '<button class="button secondary" name="decision" '
-                    'value="deny" type="submit">Deny</button>'
-                    "</form></section></main></body></html>"
+                    'value="deny" type="submit">Refuse</button></form>'
                 ),
-                content_type="text/html; charset=utf-8",
-                headers={"Cache-Control": "no-store"},
             )
 
         nonce = str(request.form.get("authorization_nonce") or "")
@@ -755,19 +798,10 @@ def create_api(
                 400,
             )
         if callback.startswith("urn:"):
-            return Response(
-                (
-                    '<!doctype html><html lang="en"><head>'
-                    '<meta charset="utf-8"><title>Manager agent access</title>'
-                    '<link rel="stylesheet" href="/recovery/styles.css">'
-                    '</head><body><main><section class="panel">'
-                    "<h1>Authorization result</h1>"
-                    f"<p><code>{html.escape(callback)}</code></p>"
-                    "<p>Return this value to the waiting trusted CLI.</p>"
-                    "</section></main></body></html>"
-                ),
-                content_type="text/html; charset=utf-8",
-                headers={"Cache-Control": "no-store"},
+            return consent_page(
+                "One more step",
+                f"<p><code>{html.escape(callback)}</code></p>"
+                "<p>Copy this line into the terminal where the sign-in was started.</p>",
             )
         return redirect(callback, code=302)
 
@@ -826,6 +860,23 @@ def create_api(
                 400,
             )
         return jsonify(result)
+
+    @api.get("/v1/automation/assistant-command")
+    def assistant_command():
+        """The command an assistant on this computer starts; it holds no key."""
+
+        layout = application.context.layout
+        command, arguments = stdio_entry(layout)
+        reason = stdio_unavailable(layout, runtime_python(layout))
+        if launcher_missing(layout):
+            reason = "The Manager's launcher is missing; repair the installation."
+        return jsonify(
+            server_name="pandrator",
+            command=command,
+            args=arguments,
+            ready=reason is None,
+            reason=reason,
+        )
 
     @api.get("/v1/automation/principal")
     def automation_principal():
@@ -978,7 +1029,23 @@ def create_api(
 
     @api.get("/v1/components")
     def components():
-        return jsonify(items=application.list_components())
+        if request.args.get("summary") == "1":
+            return jsonify(items=application.summarize_components())
+        items = application.list_components()
+        # The whole list is large and seldom changes. When it was looked at is
+        # not a change, so it is left out of the tag.
+        tag = hashlib.sha256(
+            api.json.dumps(
+                [
+                    {**item, "inspection": {**item.get("inspection", {}), "inspected_at": None}}
+                    for item in items
+                ]
+            ).encode()
+        ).hexdigest()
+        unchanged = request.if_none_match.contains_weak(tag)
+        response = make_response("", 304) if unchanged else jsonify(items=items)
+        response.set_etag(tag, weak=True)
+        return response
 
     @api.get("/v1/doctor")
     def doctor():
@@ -1223,18 +1290,28 @@ def create_api(
         )
         return jsonify(plan.model_dump(mode="json")), 201
 
+    def require_manager_running():
+        if api_shutdown.is_set():
+            raise ManagerError(
+                "manager_stopping",
+                "The Manager is shutting down. Start it again before retrying.",
+                http_status=409,
+            )
+
     @api.route("/v1/operations", methods=["GET", "POST"])
     @idempotent
     def operations():
         if request.method == "GET":
             return jsonify(
                 items=[
-                    operation.model_dump(mode="json")
+                    application.operation_for_reading(operation)
                     for operation in application.store.list_operations()
                 ]
             )
+        require_manager_running()
         payload = OperationRequest.model_validate(request.get_json(silent=False) or {})
         idempotency_key = request.headers["Idempotency-Key"].strip()
+        refuse_uninstalling_by_clients(application.store.get_plan(payload.plan_id))
         operation, created = application.submit_operation(
             plan_id=payload.plan_id,
             plan_digest=payload.plan_digest,
@@ -1283,11 +1360,20 @@ def create_api(
     @api.post("/v1/operations/<operation_id>/retry")
     @partial(idempotent, lock=planning_lock)
     def retry_operation(operation_id: str):
+        refuse_uninstalling_by_clients(
+            application.store.get_plan(application.store.get_operation(operation_id).plan_id)
+        )
         try:
             plan = application.retry_plan(operation_id)
         except PlannerValidationError as error:
             raise ManagerError("validation_error", str(error)[:2_000], http_status=400) from error
         return jsonify(plan.model_dump(mode="json")), 201
+
+    @api.post("/v1/operations/<operation_id>/finish-undo")
+    @idempotent
+    def finish_undoing_operation(operation_id: str):
+        require_manager_running()
+        return jsonify(application.finish_undo(operation_id).model_dump(mode="json")), 202
 
     @api.post("/v1/operations/<operation_id>/cancel")
     @partial(idempotent, lock=ending_lock)
@@ -1500,6 +1586,8 @@ def create_api(
         }
         # One unknown name refuses the whole request, so it must end nothing.
         if set(selected) <= known:
+            if not selected or PANDRATOR_MCP_SERVICE in selected:
+                application_runtime.leave_mcp_stopped()
             supervisor.request_stop(selected)
 
     @api.post("/v1/runtime/stop")
@@ -1550,6 +1638,9 @@ def create_api(
         )
         if shutdown_event is not None and shutdown_event.is_set():
             raise stopping
+        # Downloads may coexist with speech, but need the Manager to stay up.
+        if application.store.list_operations(active_only=True, limit=1):
+            raise busy_manager()
         if not payload.stop_active_work:
             # Rows left by an app that is already stopped must not prompt, so
             # the database is read only while the app or a worker is live.

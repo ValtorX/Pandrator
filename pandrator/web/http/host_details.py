@@ -52,6 +52,8 @@ HOST_DETAIL_ENDPOINTS = frozenset(
         "project_operation_get",
         "project_operation_preview",
         "project_operation_retry_preview",
+        "scene_breaks_preview",
+        "scene_breaks_propose",
         "session_source_attach",
         "session_source_list",
         "source_reuse",

@@ -27,7 +27,7 @@ from pandrator.web.db.database import SCHEMA_HEAD, upgrade_database
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/schema-0089-cast-book.sql.gz"
-STEPS_BETWEEN_0089_AND_HEAD = 25
+STEPS_BETWEEN_0089_AND_HEAD = 27
 KILLED_STEPS = (
     "0090_revision_block_lists",
     "0092_block_content_hash",
@@ -337,6 +337,10 @@ def test_a_record_only_names_a_live_server_of_its_own(tmp_path: Path) -> None:
     finally:
         child.kill()
         child.wait(timeout=60)
+    # Windows keeps an ended process in its list for a moment.
+    gone_by = time.monotonic() + 30
+    while psutil.pid_exists(child.pid) and time.monotonic() < gone_by:
+        time.sleep(0.05)
     assert not psutil.pid_exists(child.pid)
     write_record(paths, pid=child.pid, process_created_at=dead_created_at)
     assert startup_status.server_preparing(paths) is None
@@ -393,6 +397,7 @@ def test_an_upgrade_reports_its_steps_and_its_log(tmp_path: Path, monkeypatch, c
         "0102_packed_values",
         "0103_artifact_sizes",
         "0104_shared_cues",
+        "0105_review_link_material",
         "0095_foreign_key_indexes",
         "0096_generation_read_summary_columns",
         "0097_recast_audio_version_segments",
@@ -403,6 +408,7 @@ def test_an_upgrade_reports_its_steps_and_its_log(tmp_path: Path, monkeypatch, c
         "0102_join_speech_plan_status_indexes",
         "0103_join_job_quick",
         "0105_join_shared_cues",
+        "0106_join_review_link",
     ]
     assert indexes == list(range(1, STEPS_BETWEEN_0089_AND_HEAD + 1))
     assert steps
@@ -410,7 +416,7 @@ def test_an_upgrade_reports_its_steps_and_its_log(tmp_path: Path, monkeypatch, c
     # The reference check after the last step reads the whole database and
     # says so, instead of leaving the last step standing for minutes.
     assert any(
-        write["step"] == "0105_join_shared_cues"
+        write["step"] == "0106_join_review_link"
         and write["detail"] == "Checking every reference in the upgraded database."
         for write in writes
     )

@@ -293,6 +293,18 @@ class StatusNotifierActionTests(unittest.IsolatedAsyncioTestCase):
     async def test_close_tray_only_still_ends_just_the_tray(self):
         quit_event = asyncio.Event()
         quit_pandrator = mock.Mock(return_value=True)
+        close = mock.Mock(return_value=False)
+        dispatcher = _ActionDispatcher(
+            {"quit": close, "quit_pandrator": quit_pandrator}, quit_event
+        )
+
+        await dispatcher._invoke("quit")
+        self.assertFalse(quit_event.is_set())
+        close.return_value = True
+        await dispatcher._invoke("quit")
+        self.assertTrue(quit_event.is_set())
+        close.assert_called_with()
+        quit_event.clear()
         dispatcher = _ActionDispatcher({"quit_pandrator": quit_pandrator}, quit_event)
 
         dispatcher.dispatch("quit")

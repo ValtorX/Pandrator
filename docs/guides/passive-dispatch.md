@@ -161,17 +161,17 @@ Creating a source-cleaning run queues deterministic preparation. PDF
 preparation may include local, page-by-page OCR according to the requested OCR
 settings. EPUB preparation uses the deterministic cleaned-text baseline and
 retains structural metadata and navigation evidence. Neither path calls an
-LLM provider.
+LLM provider. A book without any text, such as a scan with OCR switched off,
+fails here, and the run's error message says what to do.
 
-Poll `pandrator_get_source_cleaning_dispatch_run` until the run is `ready`,
+Poll `pandrator_get_dispatch_run` (`kind="source_cleaning"`) until the run is `ready`,
 then process these phases sequentially:
 
-1. `metadata`;
-2. `navigation`;
-3. `boilerplate`;
-4. `repeated_elements`;
-5. `chapter_marking`; and
-6. `text_repair`.
+1. `navigation`;
+2. `boilerplate`;
+3. `repeated_elements`;
+4. `chapter_marking`; and
+5. `text_repair`.
 
 Each claim contains a phase description, capabilities, document summary,
 bounded evidence, candidate blocks with stable IDs, server-owned proposals,
@@ -223,7 +223,6 @@ describe the current working document rather than a stale copy of the original.
 
 | Phase | Agent-authored operation |
 | --- | --- |
-| Metadata | `set_metadata` using the supplied metadata-key allowlist |
 | Navigation | `delete_blocks` |
 | Boilerplate | `delete_blocks` |
 | Repeated elements | `delete_blocks` |
@@ -245,7 +244,7 @@ more candidates, while remembering that very large tool results also consume
 the MCP host model's context. MCP application responses allow 8 MiB by default
 and retain a 16 MiB safety ceiling.
 
-After the sixth accepted phase, Pandrator reloads the persisted structured
+After the last accepted phase, Pandrator reloads the persisted structured
 index, applies all accepted operations deterministically, validates the
 result, writes the rules/report/diff audit set, and registers a selected
 `clean_text` artifact. The agent can then plan and execute narration
@@ -262,7 +261,7 @@ speech text.
 Create `pandrator_create_speech_optimization_dispatch_run`. Unlike document
 cleanup, creation is immediately ready because there is no OCR or source-index
 job. Claim batches sequentially with
-`pandrator_claim_speech_optimization_dispatch_batch`.
+`pandrator_claim_dispatch_batch` (`kind="speech_optimization"`).
 
 The claim provides:
 
@@ -278,6 +277,10 @@ Return `kind: speech_optimization` and exactly one non-empty `text` item for
 every supplied `unit_id`, in the supplied order. Keep a unit unchanged when no
 improvement is warranted. Do not translate, summarize, merge, split, omit,
 reorder, or invent content. Context entries must not appear in the result.
+
+A plain-text source is cut into units at blank lines; a paragraph longer than
+the character target is cut at sentence ends, failing that at a space. The
+separators are kept, so unchanged units give back the same file.
 
 The defaults are generous: 20,000 target source characters and 100 units per
 claim, configurable up to 1,000,000 characters and 500 units. A single source
@@ -307,11 +310,14 @@ those paths and their batching settings.
 - A stale or mismatched token cannot submit.
 - Serial runs allow one active lease. Parallel subtitle/speech runs permit
   the configured bounded wave; source-cleaning phases remain sequential.
-- Source, revision, selected-stage, or output-head changes fail closed rather
-  than silently applying work to different content.
-- `finalizing` means all batches were accepted but durable materialization did
-  not finish. Retry the same final submission and idempotency key after a
-  transient failure.
+- When the source, its revision, a selected stage or the output changes, the next
+  claim or submission says so (`source_changed`, `finalization_conflict`) and the
+  run ends: create a new one for the present text. A new name for the source
+  changes nothing.
+- `finalizing` means all batches were accepted but the result was not written,
+  for example because the disk was full. Claim once more: that call writes it and
+  answers with the receipt. Repeating the final submission with its key does the
+  same.
 - A correction or translation batch is laid out as subtitles when you submit it.
   Text that does not fit its time, or would change, is refused with the cue IDs
   in `details.cue_ids`. This neither ends nor renews the lease.

@@ -14,3 +14,5 @@ tests/fixtures/release-0.13.0-rich/** -text
 
 # The decoders and character maps of pdf.js.
 pandrator/web/static/_app/immutable/pdfjs/** -text
+# The Manager compares a digest of these files with the one of what is installed.
+pandrator_manager/text_recognition/** text eol=lf

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
-from sqlalchemy import case, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session, defer, load_only, object_session
 
 from ..access.contracts import AccessContext
@@ -826,9 +826,12 @@ class WorkService:
         *,
         after: int = 0,
         limit: int = 200,
+        tail: int = 0,
     ) -> WorkEventPage:
+        """The events after a cursor, oldest first; with ``tail`` only the newest of them."""
+
         self.diagnostic_get_in_session(session, context, job_id)
-        bounded_limit = max(1, min(int(limit), 500))
+        bounded_limit = max(1, min(int(tail) or int(limit), 500))
         cursor = max(0, int(after))
         bounds = self.event_bounds_in_session(session)
         with session.no_autoflush:
@@ -840,10 +843,12 @@ class WorkService:
                         JobEvent.id > cursor,
                         JobEvent.id <= bounds.latest,
                     )
-                    .order_by(JobEvent.id.asc())
+                    .order_by(JobEvent.id.desc() if tail else JobEvent.id.asc())
                     .limit(bounded_limit)
                 ).all()
             )
+        if tail:
+            records.reverse()
         return WorkEventPage(
             items=[self._project_event(event) for event in records],
             next_cursor=records[-1].id if records else cursor,
@@ -877,6 +882,20 @@ class WorkService:
             retained_after=max(0, int(oldest or 0) - 1),
         )
 
+    @staticmethod
+    def has_active_job_in_session(session: Session, context: AccessContext) -> bool:
+        """Whether something this account may see is waiting or under way."""
+        active = (
+            select(Job.id).where(Job.status.in_(("queued", "running", "cancel_requested"))).limit(1)
+        )
+        with session.no_autoflush:
+            # Mostly there is none. Putting the question of who may see it together
+            # takes ten times as long as asking.
+            if session.scalar(active) is None:
+                return False
+            visible = active.where(job_visibility_clause(session, context))
+            return session.scalar(visible) is not None
+
     def events_after_in_session(
         self,
         session: Session,
@@ -884,11 +903,12 @@ class WorkService:
         cursor: int,
         *,
         limit: int = 250,
+        bounds: EventBounds | None = None,
     ) -> WorkEventPage:
         normalized_cursor = max(0, int(cursor))
         bounded_limit = max(1, min(int(limit), 500))
         private_visibility = job_visibility_clause(session, context)
-        bounds = self.event_bounds_in_session(session)
+        bounds = bounds or self.event_bounds_in_session(session)
         visible_job_event = exists(
             select(Job.id)
             .where(
@@ -943,19 +963,57 @@ class WorkService:
         session_id: str | None = None,
         kind: str | None = None,
         include_details: bool = True,
+        after: tuple[datetime, str] | None = None,
     ) -> list[Job]:
-        bounded_limit = max(1, min(int(limit), 500))
+        """Newest first; ``after`` goes on behind that creation time and id."""
+        bounded_limit = max(1, min(int(limit), 501))
         with session.no_autoflush:
             statement = select(Job).where(job_visibility_clause(session, context))
             if session_id is not None:
                 statement = statement.where(Job.session_id == session_id)
             if kind is not None:
                 statement = statement.where(Job.kind == kind)
+            if after is not None:
+                created_at, job_id = after
+                statement = statement.where(
+                    or_(
+                        Job.created_at < created_at,
+                        and_(Job.created_at == created_at, Job.id > job_id),
+                    )
+                )
             statement = statement.order_by(Job.created_at.desc(), Job.id.asc()).limit(bounded_limit)
             if not include_details:
                 # Either can hold megabytes: the texts of a project, the parts of a book.
                 statement = statement.options(defer(Job.payload_json), defer(Job.result_json))
             return list(session.scalars(statement).all())
+
+    def diagnostic_counts_in_session(
+        self,
+        session: Session,
+        context: AccessContext,
+        *,
+        session_id: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, int]:
+        """How many visible jobs of these filters are under way or waiting."""
+        with session.no_autoflush:
+            statement = (
+                select(Job.status, func.count())
+                .where(
+                    job_visibility_clause(session, context),
+                    Job.status.in_(("queued", "running", "cancel_requested")),
+                )
+                .group_by(Job.status)
+            )
+            if session_id is not None:
+                statement = statement.where(Job.session_id == session_id)
+            if kind is not None:
+                statement = statement.where(Job.kind == kind)
+            found = {status: number for status, number in session.execute(statement)}
+        return {
+            "running": found.get("running", 0) + found.get("cancel_requested", 0),
+            "queued": found.get("queued", 0),
+        }
 
     @staticmethod
     def run_ids_in_session(session: Session, records: list[Job]) -> dict[str, str]:
@@ -985,17 +1043,22 @@ class WorkService:
         context: AccessContext,
         job_id: str,
         limit: int = 1_000,
-    ) -> list[JobEvent]:
+        *,
+        include_progress: bool = False,
+    ) -> tuple[list[JobEvent], bool]:
+        """The newest lines of a job's log, oldest first, and whether older ones were left."""
         self.diagnostic_get_in_session(session, context, job_id)
         bounded_limit = max(1, min(int(limit), 5_000))
+        statement = select(JobEvent).where(JobEvent.job_id == job_id)
+        if not include_progress:
+            statement = statement.where(JobEvent.event_type != "job.progress")
         with session.no_autoflush:
             events = list(
                 session.scalars(
-                    select(JobEvent)
-                    .where(JobEvent.job_id == job_id)
-                    .order_by(JobEvent.id.desc())
-                    .limit(bounded_limit)
+                    statement.order_by(JobEvent.id.desc()).limit(bounded_limit + 1)
                 ).all()
             )
+        truncated = len(events) > bounded_limit
+        del events[bounded_limit:]
         events.reverse()
-        return events
+        return events, truncated

@@ -459,6 +459,8 @@
     draft.sttChunkOverlap = Number(saved.stt_chunk_overlap_seconds ?? 3);
     draft.sttHotwords = String(saved.stt_hotwords ?? '');
     draft.tellSpeakersApart = saved.diarization_enabled === true;
+    draft.manySpeakers = saved.diarization_method === 'foxnose';
+    draft.speakerMethodSaved = Boolean(saved.diarization_method);
     draft.sttTranscribeStyle =
       saved.stt_transcribe_style === 'verbatim' ? 'verbatim' : 'readability';
     draft.sttLidBackend = String(saved.stt_lid_backend ?? 'whisper');
@@ -776,7 +778,8 @@
     value: Record<string, unknown>,
     stored: SettingsPayload,
     sourceProviderId: string | undefined,
-    completed: string[]
+    completed: string[],
+    isCurrent: () => boolean
   ) {
     if (stored.global_revision == null)
       throw new Error(
@@ -795,6 +798,8 @@
       workspaceId
     );
     completed.push(`${sectionDisplay(section)} defaults`);
+    if ('diarization_method' in value && isCurrent())
+      draft.speakerMethodSaved = true;
     const cleaned = { ...(stored.override ?? {}) };
     for (const key of Object.keys(value)) delete cleaned[key];
     if (section === 'tts' && sourceProviderId) {
@@ -1690,6 +1695,12 @@
         diarization_enabled:
           draft.tellSpeakersApart &&
           !isCloudEngine(draft.sttEngine, sttCatalogue),
+        // Sent only where it says something: a new key would mark the transcription as changed.
+        ...(draft.manySpeakers || draft.speakerMethodSaved
+          ? {
+              diarization_method: draft.manySpeakers ? 'foxnose' : 'sortformer'
+            }
+          : {}),
         stt_transcribe_style: draft.sttTranscribeStyle,
         stt_lid_backend: draft.sttLidBackend,
         stt_beam_size: draft.sttBeamSize,
@@ -2015,7 +2026,8 @@
             update.value,
             bases[update.section],
             sourceProviderId,
-            completed
+            completed,
+            isCurrent
           );
           completed.push(`${sectionDisplay(update.section)} project settings`);
           if (isCurrent()) settingsBases[update.section] = saved;
@@ -2577,9 +2589,8 @@
                 ><span class="block text-sm font-semibold"
                   >Agentic review loop</span
                 ><span class="muted mt-1 block text-xs"
-                  >Runs focused metadata, navigation, boilerplate,
-                  repeated-element, and chapter passes. Provider costs may
-                  apply.</span
+                  >Runs separate passes over contents lists, publishing details,
+                  repeated lines and chapters. Provider costs may apply.</span
                 ></span
               ></label
             >{#if draft.agentic}<label class="text-sm font-semibold"

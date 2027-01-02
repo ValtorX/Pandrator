@@ -949,13 +949,14 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         replacement = self.upload(pdf_b, "native-b.pdf")
 
         with patch(
-            "pandrator.logic.source_cleaning.pdf_adapter.PaddleOCRMediumEngine.recognize",
+            "pandrator.logic.source_cleaning.pdf_adapter._installed_engine",
             side_effect=AssertionError("OCR must never run during source-change comparison"),
-        ):
+        ) as ocr:
             preview = self._preview(book["base"], replacement["source_asset_id"])
             self.assertFalse(preview["destructive"])
             self.assertTrue(preview["text_unchanged"])
             changed = self._change(book["base"], replacement["source_asset_id"], preview=preview)
+        ocr.assert_not_called()
         self.assertEqual(changed.status_code, 200, changed.get_json())
         self.assertTrue(changed.get_json()["text_unchanged"])
         self.assertEqual(changed.get_json()["removed"], {})
@@ -988,15 +989,16 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         self.upload(empty_a, "scan-a.pdf", scan_sid)
         scan_rep = self.upload(empty_b, "scan-b.pdf")
         with patch(
-            "pandrator.logic.source_cleaning.pdf_adapter.PaddleOCRMediumEngine.recognize",
+            "pandrator.logic.source_cleaning.pdf_adapter._installed_engine",
             side_effect=AssertionError("OCR must never run during source-change comparison"),
-        ):
+        ) as ocr:
             scan_preview = self._preview(scan_base, scan_rep["source_asset_id"])
             self.assertTrue(scan_preview["destructive"])
             self.assertFalse(scan_preview["text_unchanged"])
             scan_changed = self._change(
                 scan_base, scan_rep["source_asset_id"], preview=scan_preview
             )
+        ocr.assert_not_called()
         self.assertEqual(scan_changed.status_code, 200, scan_changed.get_json())
         self.assertFalse(scan_changed.get_json()["text_unchanged"])
 
@@ -1158,13 +1160,14 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         hybrid_rep = self.upload(hybrid_b, "hybrid-b.pdf")
 
         with patch(
-            "pandrator.logic.source_cleaning.pdf_adapter.PaddleOCRMediumEngine.recognize",
+            "pandrator.logic.source_cleaning.pdf_adapter._installed_engine",
             side_effect=AssertionError("OCR must never run during source-change comparison"),
-        ):
+        ) as ocr:
             hybrid_preview = self._preview(hybrid_base, hybrid_rep["source_asset_id"])
             self.assertTrue(hybrid_preview["destructive"])
             self.assertFalse(hybrid_preview["text_unchanged"])
 
+        ocr.assert_not_called()
         # Pure native PDF with identical text still stays destructive when pdf_ocr_mode="force".
         lines = [
             "Chapter One",
@@ -1180,14 +1183,16 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         )
 
         with patch(
-            "pandrator.logic.source_cleaning.pdf_adapter.PaddleOCRMediumEngine.recognize",
+            "pandrator.logic.source_cleaning.pdf_adapter._installed_engine",
             side_effect=AssertionError("OCR must never run during source-change comparison"),
-        ):
+        ) as ocr:
             force_preview = self._preview(book["base"], force_rep["source_asset_id"])
             self.assertTrue(force_preview["destructive"])
             self.assertFalse(force_preview["text_unchanged"])
 
-    def test_pdf_ocr_mode_never_preserves_native_text(self):
+        ocr.assert_not_called()
+
+    def test_disabled_pdf_ocr_preserves_identical_native_text(self):
         from pandrator.web.settings.workspace_settings import WorkspaceSettingsService
 
         lines = [
@@ -1200,16 +1205,17 @@ class NarrationPrimarySourceReplacementTests(unittest.TestCase):
         book = self._create_voiced_audiobook(pdf_a, "never-a.pdf")
         rep = self.upload(pdf_b, "never-b.pdf")
         WorkspaceSettingsService(self.services.database).update(
-            book["sid"], "source_cleaning", 0, {"pdf_ocr_mode": "never"}
+            book["sid"], "source_cleaning", 0, {"pdf_ocr_mode": "off"}
         )
         with patch(
-            "pandrator.logic.source_cleaning.pdf_adapter.PaddleOCRMediumEngine.recognize",
+            "pandrator.logic.source_cleaning.pdf_adapter._installed_engine",
             side_effect=AssertionError("OCR must never run during source-change comparison"),
-        ):
+        ) as ocr:
             preview = self._preview(book["base"], rep["source_asset_id"])
             self.assertFalse(preview["destructive"])
             self.assertTrue(preview["text_unchanged"])
             changed = self._change(book["base"], rep["source_asset_id"], preview=preview)
+        ocr.assert_not_called()
         self.assertEqual(changed.status_code, 200, changed.get_json())
         self.assertTrue(changed.get_json()["text_unchanged"])
         self.assertEqual(changed.get_json()["removed"], {})

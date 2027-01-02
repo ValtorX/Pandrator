@@ -1,9 +1,13 @@
+import io
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import patch
 
+import pymupdf
 from sqlalchemy import select, update
 
 from pandrator.logic import source_cleaning
@@ -41,6 +45,7 @@ from tests.left_out_assertions import (
     assert_each_goes_back_to_its_own_place,
     assert_words_accounted_for,
 )
+from tests.recognition_test_support import calls, has_ended, install_recognition
 from tests.test_source_cleaning_keeps_text import write_book
 from tests.web_test_support import prepare_web_test_data_root
 
@@ -189,7 +194,7 @@ class SourceCleaningDispatchWebTests(unittest.TestCase):
                 "instructions": "Preserve the author's voice.",
                 "evidence_limit": 2_000,
             },
-            headers=self._headers("source-cleaning-create-1"),
+            headers=self._headers(f"source-cleaning-create-{session_id}"),
         )
         self.assertEqual(202, response.status_code, response.get_json())
         return response.get_json()
@@ -358,6 +363,52 @@ class SourceCleaningDispatchWebTests(unittest.TestCase):
                     )
                 ),
             )
+
+    def test_cancelling_ends_the_reading_of_a_scan(self):
+        workspace = Path(self.temporary.name) / "computer"
+        slot = install_recognition(workspace, "read", "wait")
+        session = self.extension["sessions"].create(
+            "Scan", workflow_kind="audiobook", source_language="en"
+        )
+        path = self.extension["paths"].sessions / session.storage_key / "scan.pdf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with pymupdf.open() as pdf:
+            picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False)
+            for _index in range(3):
+                page = pdf.new_page()
+                page.insert_image(page.rect, pixmap=picture)
+            pdf.save(path)
+        source = self.extension["artifacts"].register(
+            path, kind="source", role="upload", session_id=session.id
+        )
+        asset = self.extension["source_library"].ensure_for_artifact(
+            source.id, display_name="scan.pdf", kind="pdf"
+        )
+        self.extension["source_library"].attach(session.id, asset.id)
+        created = self._create(session.id, source.id)
+        cancelled = Event()
+
+        def cancel():
+            for _attempt in range(3000):
+                if (slot / "waiting").exists() or cancelled.wait(0.01):
+                    break
+            cancelled.set()
+
+        watcher = Thread(target=cancel)
+        watcher.start()
+        with patch.dict(os.environ, {"PANDRATOR_WORKSPACE": str(workspace)}):
+            result = self.extension["source_cleaning_dispatch"].prepare_run(
+                created["run_id"], lambda _fraction, _message: None, cancelled
+            )
+        cancelled.set()
+        watcher.join()
+
+        self.assertEqual("cancelled", result["status"])
+        self.assertEqual(2, len(calls(slot)))
+        self.assertTrue(has_ended(calls(slot)[1][0]))
+        with self.extension["database"].session() as database:
+            run = database.get(SourceCleaningDispatchRun, created["run_id"])
+            self.assertEqual(("cancelled", "preparation_cancelled"), (run.status, run.error_code))
 
     def test_epub_dispatch_prepares_without_provider_and_materializes_clean_text(self):
         session_id, source_id = self._source()
@@ -629,6 +680,64 @@ class SourceCleaningDispatchWebTests(unittest.TestCase):
             )
             self.assertFalse(batches)
 
+    def test_a_book_without_text_is_refused_as_in_the_native_run(self):
+        pdf = pymupdf.open()
+        picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80))
+        picture.clear_with(200)
+        page = pdf.new_page()
+        page.insert_image(page.rect, pixmap=picture)
+        scan = pdf.tobytes()
+        pdf.close()
+        response = self.client.post(
+            "/api/v1/sessions",
+            json={"name": "Scan", "workflow_kind": "audiobook", "source_language": "en"},
+            headers=self._headers(),
+        )
+        session_id = response.get_json()["id"]
+        upload = self.client.post(
+            "/api/v1/uploads",
+            data={"session_id": session_id, "file": (io.BytesIO(scan), "scan.pdf")},
+            headers=self._headers(),
+        )
+        self.assertEqual(201, upload.status_code, upload.get_json())
+        source_id = upload.get_json()["artifact_id"]
+        settings = {"pdf_ocr_mode": "off"}
+        with self.assertRaises(ValueError) as native:
+            self.extension["workflow_handlers"].clean_source(
+                {"session_id": session_id, "source_artifact_id": source_id, "settings": settings},
+                lambda *_args: None,
+                Event(),
+            )
+
+        created = self.client.post(
+            f"/api/v1/sessions/{session_id}/source-cleaning-dispatch-runs",
+            json={"source_artifact_id": source_id, **settings},
+            headers=self._headers("scan-without-text"),
+        )
+        self.assertEqual(202, created.status_code, created.get_json())
+        run_id = created.get_json()["run_id"]
+        with self.assertRaises(DispatchError) as raised:
+            self.extension["source_cleaning_dispatch"].prepare_run(
+                run_id, lambda _fraction, _message: None, Event()
+            )
+
+        self.assertIn("text recognition (OCR) is switched off", str(native.exception))
+        self.assertTrue(str(native.exception).startswith("scan.pdf has no text of its own"))
+        self.assertEqual(str(native.exception), str(raised.exception))
+        with self.extension["database"].session() as db_session:
+            run = db_session.get(SourceCleaningDispatchRun, run_id)
+            assert run is not None
+            self.assertEqual("failed", run.status)
+            self.assertEqual(str(native.exception), run.error_message)
+            self.assertIsNone(run.index_artifact_id)
+            self.assertFalse(
+                db_session.scalars(
+                    select(SourceCleaningDispatchBatch).where(
+                        SourceCleaningDispatchBatch.dispatch_run_id == run.id
+                    )
+                ).all()
+            )
+
     def test_leased_inspection_search_promotes_returned_blocks(self):
         session_id, source_id = self._source()
         created = self._create(session_id, source_id)
@@ -681,6 +790,32 @@ class SourceCleaningDispatchWebTests(unittest.TestCase):
             headers=self._headers("source-cleaning-inspect-claim"),
         ).get_json()
         self.assertNotIn("distant-defect", claim["batch"]["valid_block_ids"])
+        accepted = claim["task"]["inspection"]["arguments"]
+        self.assertEqual(
+            "start_line, end_line, before, after, around_hit_id, max_blocks", accepted["preview"]
+        )
+        self.assertIn("commands", accepted["batch"])
+
+        misnamed = self.client.post(
+            f"/api/v1/source-cleaning-dispatch-batches/{claim['batch_id']}/inspect",
+            json={
+                "lease_token": claim["lease_token"],
+                "action": "batch",
+                "arguments": {
+                    "commands": [
+                        {"action": "preview", "arguments": {"start": 100}},
+                        {"action": "inspect_block", "arguments": {"block_id": "block-1"}},
+                    ]
+                },
+                "view": "baseline",
+            },
+            headers=self._headers("source-cleaning-inspect-misnamed"),
+        ).get_json()
+        self.assertEqual(
+            [("preview", ["start"])],
+            [(item["action"], item["ignored"]) for item in misnamed["ignored_arguments"]],
+        )
+        self.assertIn("start_line", misnamed["ignored_arguments"][0]["accepted"])
 
         response = self.client.post(
             f"/api/v1/source-cleaning-dispatch-batches/{claim['batch_id']}/inspect",
@@ -696,6 +831,7 @@ class SourceCleaningDispatchWebTests(unittest.TestCase):
         inspected = response.get_json()
         self.assertEqual(["distant-defect"], inspected["promoted_block_ids"])
         self.assertEqual("distant-defect", inspected["observation"][0]["block_id"])
+        self.assertNotIn("ignored_arguments", inspected)
         replay = self.client.post(
             f"/api/v1/source-cleaning-dispatch-batches/{claim['batch_id']}/inspect",
             json={
@@ -712,7 +848,7 @@ class SourceCleaningDispatchWebTests(unittest.TestCase):
             self.assertIsNotNone(batch)
             assert batch is not None
             self.assertIn("distant-defect", batch.input_json["valid_block_ids"])
-            self.assertEqual(1, len(batch.input_json["inspection_log"]))
+            self.assertEqual(2, len(batch.input_json["inspection_log"]))
 
     def test_epub_source_inspection_is_read_only_and_does_not_promote_raw_ids(self):
         session_id, source_id = self._source()
@@ -1378,6 +1514,77 @@ class SourceCleaningDispatchWebTests(unittest.TestCase):
         self.assertEqual(phases, packets.call_count)
         self.assertEqual(phases, searches.call_count)
         self.assertEqual(1, results.call_count)
+
+    def _to_the_end(self, run_id, key):
+        phases = 0
+        while (claim := self._claim(run_id, f"{key}-claim-{phases}")).status_code == 200:
+            body = claim.get_json()
+            if "batch" not in body:
+                return body
+            phases += 1
+            answer = self._answer(body, f"{key}-answer-{phases}")
+            self.assertIn(answer.status_code, {200, 202}, answer.get_json())
+        return claim.get_json()
+
+    def test_another_name_for_the_book_changes_nothing(self):
+        for kept_the_revision in (False, True):
+            with self.subTest(kept_the_revision=kept_the_revision):
+                session_id, run_id, _document = self._prepared_long_run(5)
+                with self.extension["database"].session() as db_session:
+                    attached = db_session.scalar(
+                        select(SessionSource).where(SessionSource.session_id == session_id)
+                    )
+                    asset = db_session.get(SourceAsset, attached.source_asset_id)
+                    asset_id, revision = asset.id, asset.revision
+                    if kept_the_revision:
+                        # As runs were stored before 0.23.2.
+                        run = db_session.get(SourceCleaningDispatchRun, run_id)
+                        snapshot = json.loads(json.dumps(run.selection_snapshot_json))
+                        snapshot["source_attachments"][0]["asset_revision"] = revision
+                        run.selection_snapshot_json = snapshot
+                self.extension["source_library"].rename(asset_id, revision, "Another name")
+                self._to_the_end(run_id, f"renamed-{kept_the_revision}")
+                self.assertEqual("completed", self._run(run_id).status)
+
+    def test_a_changed_book_ends_the_run_at_the_next_claim(self):
+        _session_id, run_id, _document = self._prepared_long_run(5)
+        body = self._claim(run_id, "changed-book-claim-1").get_json()
+        self.assertEqual(200, self._answer(body, "changed-book-answer-1").status_code)
+        with self.extension["database"].session() as db_session:
+            run = db_session.get(SourceCleaningDispatchRun, run_id)
+            db_session.get(Artifact, run.source_artifact_id).state = "superseded"
+        refused = self._claim(run_id, "changed-book-claim-2")
+        self.assertEqual(409, refused.status_code, refused.get_json())
+        self.assertEqual("source_changed", refused.get_json()["error"]["code"])
+        self.assertEqual("failed", self._run(run_id).status)
+        late = self._claim(run_id, "changed-book-claim-3").get_json()["error"]
+        self.assertIn("create a new one", late["message"])
+
+    def test_a_batch_of_a_run_that_has_failed_is_not_given_out_again(self):
+        _session_id, run_id, _document = self._prepared_long_run(5)
+        self.assertEqual(200, self._claim(run_id, "failed-run-claim").status_code)
+        with self.extension["database"].session() as db_session:
+            db_session.get(SourceCleaningDispatchRun, run_id).status = "failed"
+        service = self.extension["source_cleaning_dispatch"]
+        with (
+            self.extension["database"].session() as db_session,
+            self.assertRaises(DispatchError) as refused,
+        ):
+            service.claim_in_session(
+                db_session, run_id=run_id, claim_key="failed-run-claim", lease_seconds=900
+            )
+        self.assertEqual("run_terminated", refused.exception.code)
+
+    def test_a_claim_writes_the_result_that_a_full_disk_prevented(self):
+        _session_id, run_id, _document = self._prepared_long_run(5)
+        service = self.extension["source_cleaning_dispatch"]
+        with patch.object(service, "_materialize", side_effect=OSError("No space left on device")):
+            receipt = self._to_the_end(run_id, "full-disk")
+        self.assertEqual("finalizing", receipt["run_status"])
+        finished = self._claim(run_id, "full-disk-again").get_json()
+        self.assertNotIn("batch", finished)
+        self.assertTrue(finished["finalized"])
+        self.assertTrue(finished["result_artifact_id"])
 
     def test_a_choice_made_meanwhile_cleans_the_book_again(self):
         session_id, run_id, _document = self._prepared_long_run(20)

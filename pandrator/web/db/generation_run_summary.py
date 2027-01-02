@@ -27,6 +27,7 @@ from pandrator.logic.tts_service_identity import normalize_service_id
 
 from ..jobs.resource_keys import tts_resource_keys
 from . import models as m
+from .packed_json import PackedJSON
 
 _MAX_SUMMARY_REQUEST_SEGMENT_IDS = 64
 _JSON_WHITESPACE = " \t\r\n"
@@ -73,7 +74,18 @@ def extract_generation_run_summary(
     audio_version: Any = None,
     existing_has_audio_version: bool = False,
 ) -> dict[str, Any]:
-    """Extract lightweight promoted columns from a run's snapshot and audio version."""
+    """Migration 0096 reads raw JSON, including settings packed by upstream."""
+    return _summary(
+        PackedJSON().process_result_value(snapshot, None),
+        audio_version=audio_version,
+        existing_has_audio_version=existing_has_audio_version,
+    )
+
+
+def _summary(
+    snapshot: Any, *, audio_version: Any, existing_has_audio_version: bool
+) -> dict[str, Any]:
+    """ORM events already receive the decoded settings."""
 
     mapping = snapshot if isinstance(snapshot, Mapping) else None
     pace = settings_pace_key(mapping) if mapping is not None else None
@@ -213,7 +225,7 @@ def _generation_run_populate_summary(_mapper, _connection, target: m.GenerationR
         snapshot = {}
     audio_version = state.dict.get("audio_version_json")
     existing_has_av = bool(state.dict.get("has_audio_version"))
-    summary = extract_generation_run_summary(
+    summary = _summary(
         snapshot,
         audio_version=audio_version,
         existing_has_audio_version=existing_has_av,
@@ -246,7 +258,7 @@ def _generation_run_sync_summary(_mapper, _connection, target: m.GenerationRun) 
         audio_version = (
             state.dict.get("audio_version_json") if "audio_version_json" not in unloaded else None
         )
-        summary = extract_generation_run_summary(
+        summary = _summary(
             snapshot,
             audio_version=audio_version,
             existing_has_audio_version=existing_has_av,

@@ -35,10 +35,11 @@ from . import (
 )
 from .maintenance_threads import MaintenanceThread
 from .model_base import new_ordered_id
+from .text_search import casefold_text
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_HEAD = "0105_join_shared_cues"
+SCHEMA_HEAD = "0106_join_review_link"
 MIGRATIONS = Path(__file__).parents[1] / "migrations"
 _WriteResult = TypeVar("_WriteResult")
 # How long a connection waits for SQLite's single write lock before the write fails.
@@ -258,7 +259,6 @@ class _TimedConnection(sqlite3.Connection):
     """
 
     write_measurement: _WriteMeasurement | None = None
-    post_commit_callbacks: list[Callable[[], None]] | None = None
     log_sync: _LogSync | None = None
     # Off for a transaction whose loss in a power cut would mean nothing.
     durable: bool = True
@@ -270,23 +270,14 @@ class _TimedConnection(sqlite3.Connection):
         if log_sync is not None:
             log_sync.require_working_disk()
         super().commit()
-        callbacks = self.post_commit_callbacks
-        self.post_commit_callbacks = None
         _close_write_measurement(self, "commit")
         self._synced_changes = changes
-        # Readers see the commit already, so listeners need not wait for the disk.
-        for callback in callbacks or ():
-            try:
-                callback()
-            except Exception:
-                logger.debug("Post-commit callback failed", exc_info=True)
         if log_sync is not None:
             started = time.perf_counter()
             log_sync()
             _log_slow_disk((time.perf_counter() - started) * 1000.0)
 
     def rollback(self) -> None:
-        self.post_commit_callbacks = None
         try:
             super().rollback()
             # The counter keeps undone changes, and there is nothing to store.
@@ -489,6 +480,10 @@ def create_database_engine(
             try:
                 # For rows copied inside the database (INSERT ... SELECT).
                 dbapi_connection.create_function("new_ordered_id", 0, new_ordered_id)
+                # Name searches compare the folded text of both sides (text_search.py).
+                dbapi_connection.create_function(
+                    "casefold_text", 1, casefold_text, deterministic=True
+                )
                 cursor.execute("PRAGMA foreign_keys = ON")
                 journal_mode = cursor.execute("PRAGMA journal_mode = WAL").fetchone()[0]
                 if str(journal_mode).lower() == "wal":
@@ -696,19 +691,6 @@ class Database:
             if session is not None:
                 session.close()
             connection.close()
-
-    def after_commit(self, session: Session, callback: Callable[[], None]) -> None:
-        """Schedule a callback to run strictly after the session's SQLite commit."""
-
-        connection = session.connection()
-        fairy = connection.connection
-        raw = getattr(fairy, "driver_connection", getattr(fairy, "dbapi_connection", None))
-        if isinstance(raw, _TimedConnection):
-            callbacks = raw.post_commit_callbacks
-            if callbacks is None:
-                raw.post_commit_callbacks = [callback]
-            elif callback not in callbacks:
-                callbacks.append(callback)
 
     def dispose(self) -> None:
         self._checkpoint_stop.set()

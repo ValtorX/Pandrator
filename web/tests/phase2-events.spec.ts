@@ -106,7 +106,7 @@ test('event cursor and batched invalidation avoid progress fan-out', async ({
   );
   expect(
     new URL(eventSourceUrl, 'http://127.0.0.1').searchParams.get('after')
-  ).toMatch(/^\d+$/);
+  ).toMatch(/^\d+\.[0-9a-f]+\.\d+$/);
 
   const requests: Request[] = [];
   page.on('request', (request) => requests.push(request));
@@ -315,6 +315,58 @@ test('progress alone reads neither the speech plan, the sources nor the language
   }
 });
 
+test('the Languages page never reads twice at once', async ({ page }) => {
+  await installControllableEventSource(page);
+  await signIn(page);
+  const csrf = (await (await page.request.get('/api/v1/auth/status')).json())
+    .csrf_token;
+  const created = await page.request.post('/api/v1/sessions', {
+    headers: { 'X-CSRF-Token': csrf },
+    data: { name: `One at a time ${crypto.randomUUID()}` }
+  });
+  expect(created.ok()).toBeTruthy();
+  const { id, name } = await created.json();
+  let slow = false;
+  let reads = 0;
+  let atOnce = 0;
+  let most = 0;
+  await page.route(
+    `**/api/v1/sessions/${id}/translation-project`,
+    async (route) => {
+      if (!slow) return route.fallback();
+      reads += 1;
+      atOnce += 1;
+      most = Math.max(most, atOnce);
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      atOnce -= 1;
+      await route.fallback();
+    }
+  );
+  await page.goto(`/sessions/${id}/languages`);
+  await expect(page.getByRole('heading', { name })).toBeVisible();
+  await page.waitForLoadState('networkidle');
+  slow = true;
+  for (let index = 0; index < 3; index += 1) {
+    await page.evaluate(
+      (session_id) =>
+        window.__emitPandratorEvent?.('job.succeeded', {
+          job_id: 'one-of-many',
+          session_id,
+          status: 'succeeded',
+          changed_entities: ['workflow']
+        }),
+      id
+    );
+    await page.waitForTimeout(300);
+  }
+  // One is under way and one follows it, for all that arrived meanwhile.
+  await expect.poll(() => reads).toBe(2);
+  await expect.poll(() => atOnce).toBe(0);
+  await page.waitForTimeout(500);
+  expect(reads).toBe(2);
+  expect(most).toBe(1);
+});
+
 test('directions can be read while a recording runs, and a draft outlives a change made elsewhere', async ({
   page
 }) => {
@@ -495,6 +547,37 @@ test('four live event-stream tabs leave request capacity available', async ({
   await Promise.all(tabs.slice(1).map((tab) => tab.close()));
 });
 
+test('a job that ends before the page hears of changes is shown as finished', async ({
+  page
+}) => {
+  await installControllableEventSource(page);
+  await signIn(page);
+  let status = 'running';
+  const record = () => ({
+    id: 'early-job',
+    kind: 'voice.publish',
+    status,
+    progress: 0.5,
+    created_at: '2027-01-01T12:00:00Z',
+    session_id: null
+  });
+  await page.route('**/api/v1/jobs?*', (route) =>
+    route.fulfill({ json: { items: [record()] } })
+  );
+  let answer = () => {};
+  const asked = new Promise<void>((resolve) => (answer = resolve));
+  await page.route('**/api/v1/events/snapshot*', async (route) => {
+    await asked;
+    await route.continue();
+  });
+  await page.goto('/activity');
+  const job = page.getByRole('button', { name: /^Voice upload/ });
+  await expect(job).toHaveAccessibleDescription(/^Running/);
+  status = 'succeeded';
+  answer();
+  await expect(job).toHaveAccessibleDescription(/^Finished/);
+});
+
 for (const when of [
   'expanded',
   'collapsed',
@@ -581,7 +664,12 @@ for (const when of [
     });
     await signIn(page);
     await page.goto('/activity');
-    const toggle = page.getByRole('button', { name: /voice\.publish/ });
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.__pandratorEventSources?.length ?? 0)
+      )
+      .toBeGreaterThan(0);
+    const toggle = page.getByRole('button', { name: /^Voice upload/ });
     const receipt = page.getByRole('region', {
       name: 'Provider operation receipt'
     });
@@ -608,7 +696,7 @@ for (const when of [
         changed_entities: ['jobs']
       })
     );
-    await expect(toggle).toContainText('succeeded');
+    await expect(toggle).toHaveAccessibleDescription(/^Finished/);
     if (when === 'loading') releaseDetails();
     if (when === 'collapsed') {
       // A collapsed job stays lazy: its details load again on reopening.

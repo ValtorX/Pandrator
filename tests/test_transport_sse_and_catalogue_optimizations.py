@@ -1,4 +1,4 @@
-"""Boundary regression tests for provider HTTP pooling, SSE broadcaster, and lazy audio.cpp metadata."""
+"""Boundary regression tests for provider HTTP pooling, event requests, and lazy audio.cpp metadata."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -23,7 +22,6 @@ from pandrator.logic import (
     xtts_catalogue_http,
 )
 from pandrator.web.api import create_app
-from pandrator.web.jobs.work import WorkService
 from pandrator_manager.components import catalog as manager_catalog
 from tests.web_test_support import append_job_log, latest_event_id
 
@@ -319,300 +317,49 @@ def test_thread_local_session_pool_isolates_threads_cookies_and_closes_cross_thr
 
 
 # ---------------------------------------------------------------------------
-# R15: Shared SSE broadcaster hub
-# ---------------------------------------------------------------------------
-
-
-def test_sse_broadcaster_shares_single_poll_loop_and_wakes_immediately_post_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+# R15: Each event request takes a fresh snapshot.
+def test_event_requests_preserve_access_reset_and_log_suppression(tmp_path: Path):
     app, headers = _make_app(tmp_path)
     services = app.extensions["pandrator"]["services"]
-    broadcaster = app.extensions["pandrator"]["event_broadcaster"]
-    assert not broadcaster.running  # Lazy start: no background thread before first subscriber
-
-    # Start with a short poll interval to measure shared O(1) polling across 3 idle tabs.
-    broadcaster.poll_interval = 0.05
-
-    bounds_calls = 0
-    bounds_threads: list[str] = []
-    events_after_calls = 0
-    original_bounds = WorkService.event_bounds_in_session
-    original_events_after = WorkService.events_after_in_session
-
-    def counted_bounds(db_session):
-        nonlocal bounds_calls
-        bounds_calls += 1
-        bounds_threads.append(threading.current_thread().name)
-        return original_bounds(db_session)
-
-    def counted_events_after(self, db_session, context, cursor, *, limit=250):
-        nonlocal events_after_calls
-        events_after_calls += 1
-        return original_events_after(self, db_session, context, cursor, limit=limit)
-
-    monkeypatch.setattr(WorkService, "event_bounds_in_session", staticmethod(counted_bounds))
-    monkeypatch.setattr(WorkService, "events_after_in_session", counted_events_after)
-
     try:
-        # Open 3 concurrent idle subscribers
-        responses = [
-            app.test_client().get("/api/v1/events", headers=headers, buffered=False)
-            for _ in range(3)
-        ]
-        try:
-            for resp in responses:
-                assert resp.status_code == 200
-                assert next(resp.response).decode() == ": heartbeat\n\n"
-            assert broadcaster.running
-            # Initial connects checked bounds once each, zero events_after while caught up.
-            assert events_after_calls == 0
 
-            # Actively consume 3 idle SSE streams across a periodic heartbeat while
-            # verifying shared O(1) polling and zero per-tab events_after_in_session calls.
-            idle_heartbeats: list[str] = []
+        def read(cursor, auth=headers):
+            response = app.test_client().get(f"/api/v1/events?after={cursor}", headers=auth)
+            assert response.status_code == 200
+            return response.get_data(as_text=True)
 
-            def read_idle_heartbeat(resp) -> None:
-                idle_heartbeats.append(next(resp.response).decode())
-
-            bounds_before_idle = bounds_calls
-            bounds_threads.clear()
-            idle_threads = [
-                threading.Thread(target=read_idle_heartbeat, args=(resp,), daemon=True)
-                for resp in responses
-            ]
-            for thread in idle_threads:
-                thread.start()
-            for thread in idle_threads:
-                thread.join(timeout=3.0)
-                assert not thread.is_alive(), "Idle subscriber did not emit periodic heartbeat"
-            assert idle_heartbeats == [": heartbeat\n\n"] * 3
-            idle_polls = bounds_calls - bounds_before_idle
-            # All idle bounds queries come strictly from the single shared broadcaster thread
-            # (zero per-tab SQLite polling or events_after_in_session queries while idle).
-            assert idle_polls >= 2
-            assert bounds_threads and set(bounds_threads) == {"pandrator-sse-broadcaster"}
-            assert events_after_calls == 0
-
-            # Switch to a long poll interval so wakeup must come from post-commit notify().
-            broadcaster.poll_interval = 10.0
-            # Let any in-flight 0.05s sleep finish so the next sleep uses 10.0s.
-            time.sleep(0.08)
-
-            # Rolled-back in-process JobEvent must NOT wake waiting subscribers.
-            received: list[tuple[int, str, float]] = []
-            start = time.monotonic()
-
-            def read_next(index: int, resp) -> None:
-                chunk = next(resp.response).decode()
-                received.append((index, chunk, time.monotonic() - start))
-
-            readers = [
-                threading.Thread(target=read_next, args=(idx, resp), daemon=True)
-                for idx, resp in enumerate(responses)
-            ]
-            for thread in readers:
-                thread.start()
-            time.sleep(0.05)
-
-            with pytest.raises(RuntimeError, match="rollback probe"):
-                with services.database.immediate_session() as db_session:
-                    services.jobs.enqueue_in_session(db_session, "noop")
-                    raise RuntimeError("rollback probe")
-            time.sleep(0.1)
-            assert received == [], "Rolled-back transaction must not wake SSE subscribers"
-
-            start = time.monotonic()
-            services.jobs.enqueue("noop")
-            for thread in readers:
-                thread.join(timeout=2.0)
-                assert not thread.is_alive(), "SSE subscriber did not wake immediately post-commit"
-
-            assert len(received) == 3
-            for _idx, chunk, elapsed in received:
-                assert "event: job.queued" in chunk
-                assert elapsed < 1.5
-        finally:
-            for resp in responses:
-                resp.close()
-
-        # Once all subscribers disconnect, the poller thread exits and stops querying SQLite.
-        broadcaster.poll_interval = 0.05
-        deadline = time.monotonic() + 1.5
-        while broadcaster.running and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert not broadcaster.running
-        bounds_after_disconnect = bounds_calls
-        time.sleep(0.15)
-        assert bounds_calls == bounds_after_disconnect
-    finally:
-        services.close()
-    assert not broadcaster.running
-
-
-def test_sse_broadcaster_detects_external_sqlite_commits_and_stops_on_close(tmp_path: Path):
-    app, headers = _make_app(tmp_path)
-    services = app.extensions["pandrator"]["services"]
-    broadcaster = app.extensions["pandrator"]["event_broadcaster"]
-    broadcaster.poll_interval = 0.05
-
-    job = services.jobs.enqueue("noop")
-    after_cursor = latest_event_id(services.database)
-
-    resp = app.test_client().get(
-        f"/api/v1/events?after={after_cursor}",
-        headers=headers,
-        buffered=False,
-    )
-    try:
-        assert resp.status_code == 200
-        assert next(resp.response).decode() == ": heartbeat\n\n"
-
-        # Simulate an external pandrator-web worker committing directly to SQLite.
-        external_chunks: list[str] = []
-
-        def read_external() -> None:
-            external_chunks.append(next(resp.response).decode())
-
-        reader = threading.Thread(target=read_external, daemon=True)
-        reader.start()
-        time.sleep(0.05)
-
-        conn = sqlite3.connect(str(services.paths.database))
-        try:
-            conn.execute(
-                "INSERT INTO job_events (job_id, event_type, payload_json, created_at) "
-                "VALUES (?, ?, ?, datetime('now'))",
-                (job.id, "job.progress", json.dumps({"progress": 0.5, "status": "running"})),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-        reader.join(timeout=2.0)
-        assert not reader.is_alive()
-        assert external_chunks and "event: job.progress" in external_chunks[0]
-
-        # Now prove ApplicationServices.close() wakes a waiting subscriber promptly.
-        closed_done = threading.Event()
-
-        def drain_until_close() -> None:
-            for _chunk in resp.response:
-                pass
-            closed_done.set()
-
-        closer = threading.Thread(target=drain_until_close, daemon=True)
-        closer.start()
-        time.sleep(0.05)
-        services.close()
-        assert closed_done.wait(timeout=2.0), "Waiting SSE stream did not exit on services.close()"
-        closer.join(timeout=2.0)
-    finally:
-        resp.close()
-        services.close()
-
-
-def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppression(tmp_path: Path):
-    app, headers = _make_app(tmp_path)
-    services = app.extensions["pandrator"]["services"]
-    broadcaster = app.extensions["pandrator"]["event_broadcaster"]
-    broadcaster.poll_interval = 0.05
-
-    try:
-        # 1. job.log suppression -> stream.cursor without leaking log text
         job = services.jobs.enqueue("noop")
-        after_cursor = latest_event_id(services.database)
-        resp = app.test_client().get(
-            f"/api/v1/events?after={after_cursor}",
-            headers=headers,
-            buffered=False,
-        )
-        try:
-            assert next(resp.response).decode() == ": heartbeat\n\n"
-            chunks: list[str] = []
-            reader = threading.Thread(
-                target=lambda: chunks.append(next(resp.response).decode()), daemon=True
-            )
-            reader.start()
-            time.sleep(0.05)
-            append_job_log(services.jobs, job.id, "secret-worker-log-line")
-            reader.join(timeout=2.0)
-            assert not reader.is_alive()
-            assert chunks and "event: stream.cursor" in chunks[0]
-            assert "secret-worker-log-line" not in chunks[0]
-        finally:
-            resp.close()
-
-        # 2. cursor expiration while open -> stream.reset
-        services.jobs.enqueue("noop")
+        cursor = latest_event_id(services.database)
+        append_job_log(services.jobs, job.id, "secret-worker-log-line")
+        answer = read(cursor)
+        assert "event: stream.cursor" in answer
+        assert "secret-worker-log-line" not in answer
         stale_cursor = latest_event_id(services.database)
-        resp_reset = app.test_client().get(
-            f"/api/v1/events?after={stale_cursor}",
-            headers=headers,
-            buffered=False,
-        )
-        try:
-            assert next(resp_reset.response).decode() == ": heartbeat\n\n"
-            reset_chunks: list[str] = []
-            reader = threading.Thread(
-                target=lambda: reset_chunks.append(next(resp_reset.response).decode()),
-                daemon=True,
-            )
-            reader.start()
-            time.sleep(0.05)
+        for progress in (0.2, 0.4):
             conn = sqlite3.connect(str(services.paths.database))
             try:
                 conn.execute(
-                    "INSERT INTO job_events (job_id, event_type, payload_json, created_at) "
-                    "VALUES (?, ?, ?, datetime('now'))",
-                    (job.id, "job.progress", json.dumps({"progress": 0.2})),
+                    "INSERT INTO job_events (job_id,event_type,payload_json,created_at) VALUES (?,?,?,datetime('now'))",
+                    (job.id, "job.progress", json.dumps({"progress": progress})),
                 )
-                conn.execute(
-                    "INSERT INTO job_events (job_id, event_type, payload_json, created_at) "
-                    "VALUES (?, ?, ?, datetime('now'))",
-                    (job.id, "job.progress", json.dumps({"progress": 0.4})),
-                )
-                conn.execute("DELETE FROM job_events WHERE id <= ?", (stale_cursor + 1,))
                 conn.commit()
+                if progress == 0.2:
+                    assert "event: job.progress" in read(stale_cursor)
+                else:
+                    conn.execute("DELETE FROM job_events WHERE id <= ?", (stale_cursor + 1,))
+                    conn.commit()
             finally:
                 conn.close()
-            reader.join(timeout=2.0)
-            assert not reader.is_alive()
-            assert reset_chunks and "event: stream.reset" in reset_chunks[0]
-            assert '"reason": "cursor_expired"' in reset_chunks[0]
-        finally:
-            resp_reset.close()
+        reset = read(stale_cursor)
+        assert "event: stream.reset" in reset and '"reason": "cursor_expired"' in reset
+        token_record, token = services.auth.create_api_token("revocable-sse", scopes=("app.read",))
+        auth = {"Authorization": f"Bearer {token}"}
+        read(stale_cursor, auth)
+        services.auth.revoke_token(token_record.id)
+        denied = app.test_client().get("/api/v1/events", headers=auth)
+        assert denied.status_code in (401, 403)
+        assert "job.queued" not in denied.get_data(as_text=True)
 
-        # 3. AccessDenied on revoked token disconnects cleanly when woken
-        token_record, revocable_token = services.auth.create_api_token(
-            "revocable-sse",
-            scopes=("app.read",),
-        )
-        resp_revoked = app.test_client().get(
-            "/api/v1/events",
-            headers={"Authorization": f"Bearer {revocable_token}"},
-            buffered=False,
-        )
-        try:
-            assert next(resp_revoked.response).decode() == ": heartbeat\n\n"
-            revoked_chunks: list[str] = []
-            reader = threading.Thread(
-                target=lambda: revoked_chunks.extend(
-                    chunk.decode() for chunk in resp_revoked.response
-                ),
-                daemon=True,
-            )
-            reader.start()
-            time.sleep(0.05)
-            services.auth.revoke_token(token_record.id)
-            services.jobs.enqueue("noop")
-            reader.join(timeout=2.0)
-            assert not reader.is_alive(), "Revoked subscriber did not disconnect on wakeup"
-            assert not any("job.queued" in chunk for chunk in revoked_chunks)
-        finally:
-            resp_revoked.close()
-
-        # 4. Concurrent multi-subscriber job_visibility_clause isolation on shared broadcaster
         from pandrator.web.accounts.credential_resources import default_personal_resources
         from pandrator.web.accounts.installation_mode import INSTALLATION_POLICY_KEY
         from pandrator.web.db.models import AppSetting
@@ -665,41 +412,13 @@ def test_sse_broadcaster_preserves_access_denied_stream_reset_and_log_suppressio
         assert owner_session.status_code == 201, owner_session.get_json()
         owner_session_id = owner_session.get_json()["id"]
 
-        owner_stream = app.test_client().get(
-            "/api/v1/events", headers=owner_headers, buffered=False
-        )
-        alice_stream = app.test_client().get(
-            "/api/v1/events", headers=alice_headers, buffered=False
-        )
-        try:
-            assert next(owner_stream.response).decode() == ": heartbeat\n\n"
-            assert next(alice_stream.response).decode() == ": heartbeat\n\n"
-            owner_chunks: list[str] = []
-            alice_chunks: list[str] = []
-            t_owner = threading.Thread(
-                target=lambda: owner_chunks.append(next(owner_stream.response).decode()),
-                daemon=True,
-            )
-            t_alice = threading.Thread(
-                target=lambda: alice_chunks.append(next(alice_stream.response).decode()),
-                daemon=True,
-            )
-            t_owner.start()
-            t_alice.start()
-            time.sleep(0.05)
-
-            services.jobs.enqueue("noop", session_id=owner_session_id)
-            t_owner.join(timeout=2.0)
-            t_alice.join(timeout=2.0)
-            assert not t_owner.is_alive() and not t_alice.is_alive()
-            assert owner_chunks and "event: job.queued" in owner_chunks[0]
-            assert owner_session_id in owner_chunks[0]
-            assert alice_chunks and "event: stream.cursor" in alice_chunks[0]
-            assert owner_session_id not in alice_chunks[0]
-            assert "job.queued" not in alice_chunks[0]
-        finally:
-            owner_stream.close()
-            alice_stream.close()
+        cursor = latest_event_id(services.database)
+        services.jobs.enqueue("noop", session_id=owner_session_id)
+        owner = read(cursor, owner_headers)
+        alice = read(cursor, alice_headers)
+        assert "event: job.queued" in owner and owner_session_id in owner
+        assert "event: stream.cursor" in alice
+        assert "job.queued" not in alice and owner_session_id not in alice
     finally:
         services.close()
 

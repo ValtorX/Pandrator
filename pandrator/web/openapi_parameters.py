@@ -52,7 +52,7 @@ _PARAMETERS: dict[tuple[str, str], tuple[dict, ...]] = {
         _query("refresh", "Look again instead of using the last answer.", type="boolean"),
     ),
     ("get", "/api/v1/events"): (
-        _query("after", "Only events later than this one.", type="integer", minimum=0),
+        _query("after", "Only what is new after this cursor, the last id of an earlier answer."),
     ),
     ("get", "/api/v1/generation-operations/{operationId}"): (
         _query(
@@ -62,7 +62,10 @@ _PARAMETERS: dict[tuple[str, str], tuple[dict, ...]] = {
     ("get", "/api/v1/generation-runs/{runId}/coverage"): (
         _query("audio_version_side", enum=["before", "after"], default="after"),
     ),
-    ("get", "/api/v1/jobs/{jobId}/logs"): (_limit(1000),),
+    ("get", "/api/v1/jobs/{jobId}/logs"): (
+        _limit(1000),
+        _query("include_progress", "Progress lines too.", type="boolean", default=False),
+    ),
     ("get", "/api/v1/manager/logs"): (
         _query("service_id", required=True),
         _query("bytes", "How much of the end of the log.", type="integer", default=65536),
@@ -77,6 +80,7 @@ _PARAMETERS: dict[tuple[str, str], tuple[dict, ...]] = {
         _query("language"),
         _query("status"),
         _query("scope"),
+        _query("cursor", "The next_cursor of the page before, to continue the list."),
         _limit(500),
     ),
     ("delete", "/api/v1/pronunciations/{entryId}"): (_query("workspace_id", _WORKSPACE),),
@@ -103,6 +107,7 @@ _PARAMETERS: dict[tuple[str, str], tuple[dict, ...]] = {
     ("get", "/api/v1/work/{jobId}/events"): (
         _query("after", "Only events later than this one.", type="integer", minimum=0),
         _limit(200),
+        _query("tail", "Only the newest events, this many.", type="integer", minimum=1),
     ),
 }
 
